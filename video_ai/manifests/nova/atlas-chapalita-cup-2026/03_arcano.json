@@ -1,0 +1,158 @@
+{
+  "schema_version": 1,
+  "dataset": "nova/atlas-chapalita-cup-2026",
+  "match_file": "03_arcano",
+  "date": "2026-10-13",
+  "own_team": {
+    "jersey_color": "#000000",
+    "secondary_color": "#d4af37",
+    "libero_color": null,
+    "number_color": "#bcbe64",
+    "description": "black with golden stripes and numbers; no libero"
+  },
+  "opponent": {
+    "name": "Arcano",
+    "jersey_color": "#000000",
+    "secondary_color": null,
+    "description": "black"
+  },
+  "net_height_m": null,
+  "sets": [
+    {
+      "index": 1,
+      "video_file": "Nova vs Arcano (primer set).mp4",
+      "youtube_url": "https://youtu.be/Ny45qEbqMgI",
+      "t_offset_s": 0.0,
+      "own_side_at_start": "near",
+      "side_changes": [],
+      "start_lineup": {
+        "1": "13",
+        "2": "2",
+        "3": "5",
+        "4": "22",
+        "5": "12",
+        "6": "8"
+      },
+      "liberos": [],
+      "final_score": "20-25",
+      "start_score": "0-0",
+      "court_calibration": {
+        "image_size": [
+          1280,
+          720
+        ],
+        "t": 2.6,
+        "points": [
+          {
+            "court": [
+              0.0,
+              0.0
+            ],
+            "image": [
+              -174.2,
+              591.2
+            ]
+          },
+          {
+            "court": [
+              9.0,
+              0.0
+            ],
+            "image": [
+              1836.4,
+              733.4
+            ]
+          },
+          {
+            "court": [
+              0.0,
+              6.0
+            ],
+            "image": [
+              306.8,
+              411.2
+            ]
+          },
+          {
+            "court": [
+              9.0,
+              6.0
+            ],
+            "image": [
+              1204.4,
+              454.0
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "index": 2,
+      "video_file": "Nova vs Arcano (segundo set).mp4",
+      "youtube_url": "https://youtu.be/VX8HlNNzCxo",
+      "t_offset_s": 0.0,
+      "own_side_at_start": "near",
+      "side_changes": [],
+      "start_lineup": {
+        "1": "8",
+        "2": "13",
+        "3": "2",
+        "4": "5",
+        "5": "22",
+        "6": "12"
+      },
+      "liberos": [],
+      "final_score": "20-25",
+      "start_score": "1-0",
+      "court_calibration": {
+        "image_size": [
+          1280,
+          720
+        ],
+        "t": 10.3,
+        "points": [
+          {
+            "court": [
+              0.0,
+              0.0
+            ],
+            "image": [
+              -409.4,
+              588.9
+            ]
+          },
+          {
+            "court": [
+              9.0,
+              0.0
+            ],
+            "image": [
+              1561.7,
+              575.0
+            ]
+          },
+          {
+            "court": [
+              0.0,
+              6.0
+            ],
+            "image": [
+              138.8,
+              389.5
+            ]
+          },
+          {
+            "court": [
+              9.0,
+              6.0
+            ],
+            "image": [
+              1044.7,
+              386.0
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

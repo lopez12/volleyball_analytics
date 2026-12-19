@@ -1,0 +1,216 @@
+"""Court geometry and the court <-> image homography (standard library only).
+
+Court coordinates are meters on the floor, fixed relative to the camera, not to a team:
+``x`` runs across the court, 0 = the sideline on the camera's left and 9 = the one on its
+right; ``y`` runs along it, 0 = the end line nearest the camera, 9 = the center line (under
+the net) and 18 = the far end line. A team on the ``far`` side therefore faces the camera.
+
+A set's ``court_calibration`` in the manifest pairs at least four court points with their
+pixel positions in that set's video; the homography is solved from them by least squares.
+"""
+
+import math
+
+COURT_WIDTH_M = 9.0
+COURT_LENGTH_M = 18.0
+CENTER_Y_M = 9.0
+ATTACK_LINE_FROM_NET_M = 3.0
+MIN_POINTS = 4
+
+# Named floor landmarks that are usually visible from a camera behind an end line.
+LANDMARKS = {
+    'near_left_corner': (0.0, 0.0),
+    'near_right_corner': (9.0, 0.0),
+    'near_attack_left': (0.0, 6.0),
+    'near_attack_right': (9.0, 6.0),
+    'center_left': (0.0, 9.0),
+    'center_right': (9.0, 9.0),
+    'far_attack_left': (0.0, 12.0),
+    'far_attack_right': (9.0, 12.0),
+    'far_left_corner': (0.0, 18.0),
+    'far_right_corner': (9.0, 18.0),
+}
+
+# The court lines as segments in court coordinates (for overlays).
+COURT_LINES = (
+    ((0.0, 0.0), (9.0, 0.0)),
+    ((0.0, 18.0), (9.0, 18.0)),
+    ((0.0, 0.0), (0.0, 18.0)),
+    ((9.0, 0.0), (9.0, 18.0)),
+    ((0.0, 9.0), (9.0, 9.0)),
+    ((0.0, 6.0), (9.0, 6.0)),
+    ((0.0, 12.0), (9.0, 12.0)),
+)
+
+
+def _solve(matrix, vector):
+    """Solve ``matrix @ x = vector`` by Gaussian elimination with partial pivoting."""
+    n = len(vector)
+    a = [list(row) + [vector[i]] for i, row in enumerate(matrix)]
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(a[r][col]))
+        if abs(a[pivot][col]) < 1e-12:
+            raise ValueError('degenerate calibration points (collinear or repeated)')
+        a[col], a[pivot] = a[pivot], a[col]
+        for row in range(col + 1, n):
+            factor = a[row][col] / a[col][col]
+            for k in range(col, n + 1):
+                a[row][k] -= factor * a[col][k]
+    x = [0.0] * n
+    for row in range(n - 1, -1, -1):
+        x[row] = (a[row][n] - sum(a[row][k] * x[k] for k in range(row + 1, n))) / a[row][row]
+    return x
+
+
+def _normalizer(points):
+    """Return a similarity (3x3) that centers points and scales their mean radius to sqrt(2)."""
+    cx = sum(p[0] for p in points) / len(points)
+    cy = sum(p[1] for p in points) / len(points)
+    mean = sum(math.hypot(p[0] - cx, p[1] - cy) for p in points) / len(points)
+    s = math.sqrt(2) / mean if mean > 1e-12 else 1.0
+    return [[s, 0.0, -s * cx], [0.0, s, -s * cy], [0.0, 0.0, 1.0]]
+
+
+def _matmul(a, b):
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def invert(h):
+    """Return the inverse of a 3x3 matrix.
+
+    Raises:
+        ValueError: The matrix is singular.
+    """
+    (a, b, c), (d, e, f), (g, i, j) = h
+    det = a * (e * j - f * i) - b * (d * j - f * g) + c * (d * i - e * g)
+    if abs(det) < 1e-15:
+        raise ValueError('singular homography')
+    return [
+        [(e * j - f * i) / det, (c * i - b * j) / det, (b * f - c * e) / det],
+        [(f * g - d * j) / det, (a * j - c * g) / det, (c * d - a * f) / det],
+        [(d * i - e * g) / det, (b * g - a * i) / det, (a * e - b * d) / det],
+    ]
+
+
+def apply(h, x, y):
+    """Map a point through a homography; None when it maps to infinity."""
+    u = h[0][0] * x + h[0][1] * y + h[0][2]
+    v = h[1][0] * x + h[1][1] * y + h[1][2]
+    w = h[2][0] * x + h[2][1] * y + h[2][2]
+    if abs(w) < 1e-12:
+        return None
+    return u / w, v / w
+
+
+def solve_homography(pairs):
+    """Least-squares homography from ``[((x_src, y_src), (x_dst, y_dst)), ...]``.
+
+    Points are normalized first (Hartley), then the 8 unknowns (h33 = 1) are solved from the
+    normal equations.
+
+    Raises:
+        ValueError: Fewer than four pairs, or degenerate points.
+    """
+    if len(pairs) < MIN_POINTS:
+        raise ValueError(f'need at least {MIN_POINTS} point pairs, got {len(pairs)}')
+    src_n = _normalizer([p[0] for p in pairs])
+    dst_n = _normalizer([p[1] for p in pairs])
+    rows, rhs = [], []
+    for src, dst in pairs:
+        x, y = apply(src_n, *src)
+        u, v = apply(dst_n, *dst)
+        rows.append([x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y])
+        rhs.append(u)
+        rows.append([0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y])
+        rhs.append(v)
+    ata = [[sum(r[i] * r[j] for r in rows) for j in range(8)] for i in range(8)]
+    atb = [sum(r[i] * b for r, b in zip(rows, rhs, strict=True)) for i in range(8)]
+    h = _solve(ata, atb)
+    normalized = [h[0:3], h[3:6], [h[6], h[7], 1.0]]
+    result = _matmul(_matmul(invert(dst_n), normalized), src_n)
+    scale = result[2][2]
+    if abs(scale) < 1e-12:
+        raise ValueError('degenerate calibration points')
+    return [[value / scale for value in row] for row in result]
+
+
+class Court:
+    """A calibrated court view: court meters <-> image pixels for one set's video."""
+
+    def __init__(self, calibration):
+        """Build from a manifest ``court_calibration`` object.
+
+        Raises:
+            ValueError: Fewer than four points or degenerate points.
+        """
+        self.image_size = tuple(calibration['image_size'])
+        self.points = [
+            (tuple(map(float, p['court'])), tuple(map(float, p['image'])))
+            for p in calibration['points']
+        ]
+        self.to_image = solve_homography(self.points)
+        self.to_court = invert(self.to_image)
+
+    def image_point(self, x, y):
+        """Court meters -> image pixels (None at infinity)."""
+        return apply(self.to_image, x, y)
+
+    def court_point(self, u, v):
+        """Image pixels -> court meters (None at infinity)."""
+        return apply(self.to_court, u, v)
+
+    def reprojection_errors(self):
+        """Pixel distance between each calibration point and its projection."""
+        errors = []
+        for court, image in self.points:
+            projected = self.image_point(*court)
+            errors.append(
+                math.inf if projected is None else math.dist(projected, image),
+            )
+        return errors
+
+    def horizon_y(self):
+        """Image row of the vanishing line at the image center (camera-facing direction).
+
+        Points on the floor plane above this row are behind the horizon, so anything a
+        detector puts there cannot be standing on the court.
+        """
+        (a, b, c), (d, e, f), (g, h, i) = self.to_court
+        u = self.image_size[0] / 2.0
+        # w(u, v) = g*u + h*v + i = 0 is the horizon line in the image.
+        if abs(h) < 1e-12:
+            return None
+        return -(g * u + i) / h
+
+
+def side_of(court_y):
+    """'near' or 'far' half for a court ``y`` (the center line belongs to neither; 'near')."""
+    return 'near' if court_y <= CENTER_Y_M else 'far'
+
+
+def team_frame(x, y, side):
+    """Convert court meters to a team's own frame for the half it defends.
+
+    Returns:
+        tuple[float, float]: ``(across, depth)``, where ``across`` runs from the team's left
+        sideline (0) to its right (9) while facing the net, and ``depth`` is the distance
+        from the team's own end line (0) toward the net (9).
+    """
+    if side == 'near':
+        return x, y
+    return COURT_WIDTH_M - x, COURT_LENGTH_M - y
+
+
+def zone_of(x, y, side):
+    """Return the rotation zone (1-6) of a floor point inside a team's half, else None.
+
+    Zones follow the usual numbering seen from that team, facing the net: front row
+    4-3-2 (left to right) within 3 m of the net, back row 5-6-1.
+    """
+    across, depth = team_frame(x, y, side)
+    if not (0.0 <= across <= COURT_WIDTH_M and 0.0 <= depth <= CENTER_Y_M):
+        return None
+    column = min(int(across // 3.0), 2)
+    if depth >= CENTER_Y_M - ATTACK_LINE_FROM_NET_M:
+        return (4, 3, 2)[column]
+    return (5, 6, 1)[column]

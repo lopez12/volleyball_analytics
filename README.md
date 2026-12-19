@@ -443,6 +443,8 @@ Pytest is pinned in `requirements-dev.txt` and is **dev-only**. Generation, depl
 
 The suite covers parsing and metadata alignment, player/team aggregation, roster configuration, shared-value team ratings and clamps, role-based player ratings, per-action grades, efficiency, phase sequences, explicit outcomes, legacy win inference, and earned/gifted points. Tests use synthetic inputs and temporary files, not production match logs or generated output. The existing log validator and smoke build remain separate QA checks; unit tests do not replace them.
 
+`pytest.ini` also collects `video_ai/tests/`, the standard-library tests of the optional video package.
+
 ## Linting & formatting (ruff)
 
 Python code is linted and formatted with [ruff](https://docs.astral.sh/ruff/), configured in `ruff.toml` (Python 3.12, line length 100, single quotes). Ruff is a **dev-only** tool — nothing in the build imports it, and CI installs it on its own.
@@ -481,6 +483,17 @@ For each dataset, three files are written next to its database in `data/<team_sl
 
 > **Note:** Run `python generate.py` first to make sure the databases are up to date before exporting.
 
+## Video AI (experimental)
+
+`video_ai/` is an optional, offline package for the automated match analysis from video epic (#71). It holds Phase 1 (#72): per-rally ball-contact detection and player (jersey) identification from the set videos, with confidences and review flags. It also includes manifest and `contacts.json` validators, human corrections, a seeded rally sampler for per-rally development checks, and evaluation tools. The computer-vision steps need the optional `requirements-video.txt`, installed in a separate virtual environment; machine profiles (`cpu-low` / `cpu` / `gpu`) let the same commands run on a stronger machine. The site build never imports the package, and it never writes to `teams/`, `data/` or `docs/`. Videos, model weights and `video_ai/work/` are git-ignored.
+
+```bash
+python -m video_ai --help
+python -m video_ai sample-rallies --phase 1 --purpose tune
+```
+
+See [video_ai/README.md](video_ai/README.md) for setup, the workflow, file formats and current results.
+
 ## Project Structure
 
 ```
@@ -493,6 +506,7 @@ volleyball_analytics/
 ├── styles.css                   # Shared CSS for all generated pages
 ├── validate_logs.py             # Match-log format validator (PR QA gate)
 ├── tests/                       # Synthetic engine regression tests
+├── video_ai/                    # Optional offline video analysis (experimental; see its README)
 ├── pytest.ini                   # pytest discovery and strict configuration
 ├── requirements-dev.txt         # Pinned dev-only pytest dependency
 ├── ruff.toml                    # ruff lint + format config (dev-only tool)

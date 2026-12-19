@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "dataset": "nova/atlas-chapalita-cup-2026",
+  "development": ["01_atlas_a", "03_arcano", "04_cuervas", "05_atlas_b"],
+  "held_out": ["07_omega", "08_cedi", "09_unidep"],
+  "excluded": [
+    {
+      "match": "02_tacs",
+      "reason": "Recorded from a different camera angle; no usable video for development or testing."
+    },
+    {
+      "match": "06_teletubbies",
+      "reason": "Recorded from a different camera angle; no usable video for development or testing."
+    }
+  ]
+}

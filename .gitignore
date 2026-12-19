@@ -18,3 +18,18 @@ __pycache__/
 *.pyo
 .venv/
 venv/
+
+# Video AI (optional pipeline): local footage, model weights and work artifacts are never committed
+.venv-video/
+video_ai/videos/
+video_ai/models/
+video_ai/work/
+*.mp4
+*.mov
+*.m4v
+*.mkv
+*.avi
+*.pt
+*.pth
+*.onnx
+*.safetensors

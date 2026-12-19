@@ -1,0 +1,260 @@
+# Video AI (experimental)
+
+Offline tooling for the **automated match analysis from video** epic
+([#71](https://github.com/lopez12/volleyball_analytics/issues/71)). This folder holds
+**Phase 1: ball contact & player identification**
+([#72](https://github.com/lopez12/volleyball_analytics/issues/72)). For each rally it finds the
+ball contacts in the set video and names our player who made each one, with a confidence and
+review flags. It never assigns a grade, an action letter or an outcome; those belong to Phase 3.
+
+Nothing in the static-site build imports this package (enforced by
+`tests/test_video_ai_layering.py`), and it never writes to `teams/`, `data/` or `docs/`. Its
+standard-library parts (contracts, validators, sampler, decoder, evaluation) run anywhere; the
+computer-vision steps need the optional packages in `requirements-video.txt`. Videos, model
+weights and everything under `video_ai/work/` are git-ignored.
+
+## Layout
+
+```
+video_ai/
+├── cli.py           # python -m video_ai <command>
+├── common.py        # paths, JSON helpers, line-style issues
+├── manifest.py      # per-match manifest: videos, sides, lineups, colors, calibration
+├── manifests/       # COMMITTED manifests: <dataset>/<match>.json
+├── court.py         # court coordinates + court <-> image homography
+├── calibrate.py     # calib-frame: median background frame with the court overlay
+├── rotation.py      # serving team, server and on-court positions per rally, from the log
+├── rallies.py       # split.json + seeded rally sampler (sample-rallies)
+├── contacts.py      # contacts.json contract, human corrections, CSV export
+├── runtime.py       # model registry, machine profiles, verified downloads (env, fetch-models)
+├── detect.py        # contact model on a rally window (OpenCV + onnxruntime)
+├── camera.py        # camera drift correction for the calibration
+├── tracking.py      # player tracks across frames (stdlib)
+├── jersey.py        # closed-set jersey-number reader (OCR model + CTC scoring)
+├── phase1.py        # decoder: detections + log priors -> contacts (stdlib)
+├── pipeline.py      # run-rallies: detections -> contacts.json -> review sheet
+├── review.py        # review sheet: one tile per contact
+├── compare.py       # compare-rallies: human log vs model, rally_review.csv
+├── evaluation.py    # gold-clip P/R/F1 + identity metrics, weak labels vs the human log
+├── probe.py         # video quality check (needs ffprobe)
+├── models.json      # registered model weights: URL, license, size, SHA-256
+├── profiles.json    # machine profiles (cpu-low / cpu / gpu)
+├── split.json       # development / held-out / excluded matches
+├── tests/           # stdlib unit tests (run by `python -m pytest`)
+├── videos/          # GIT-IGNORED: local set videos (or $VIDEO_AI_VIDEOS_DIR)
+├── models/          # GIT-IGNORED: downloaded weights (or $VIDEO_AI_MODELS_DIR)
+└── work/            # GIT-IGNORED: samples, cached detections, contacts, review sheets
+```
+
+## Setup on a machine
+
+The video steps use a separate virtual environment, so the site build stays dependency-free.
+The commands are for bash (Git Bash or MSYS2 on Windows; on Linux/macOS use `.venv-video/bin/python`).
+
+```bash
+python -m venv .venv-video
+PY=.venv-video/Scripts/python                          # Linux/macOS: PY=.venv-video/bin/python
+$PY -m pip install -r requirements-video.txt           # pick ONE onnxruntime build, see below
+$PY -m video_ai fetch-models                           # downloads + verifies the weights
+$PY -m video_ai env                                    # machine, packages, profile, models
+```
+
+`requirements-video.txt` installs the CPU build of onnxruntime. Replace it with exactly one of
+`onnxruntime-directml` (Windows, any DirectX 12 GPU) or `onnxruntime-gpu` (NVIDIA, CUDA 12).
+Copy the set videos into `video_ai/videos/` (or point `VIDEO_AI_VIDEOS_DIR` at their folder);
+the file names are the `video_file` values in the manifests.
+
+### Machine profiles
+
+`profiles.json` sets how much work a run does, so the same commands run on a laptop, a stronger
+workstation or a cloud VM. Pick one with `--profile NAME` or `VIDEO_AI_PROFILE=NAME`; the default
+`auto` takes the first available onnxruntime provider (CUDA or DirectML → `gpu`, else `cpu`).
+
+| Profile | Providers | Frames | Use |
+| --- | --- | --- | --- |
+| `cpu-low` | CPU | every 2nd | slow or shared CPU; about half the time, coarser contact timing |
+| `cpu` | CPU | every frame | any modern CPU (about 40 fps on an 8-core laptop) |
+| `gpu` | CUDA, DirectML, CPU fallback | every frame | NVIDIA or DirectX 12 GPU |
+
+Each profile also names its contact and jersey models (ids from `models.json`), so a stronger
+machine can get a bigger model by adding a profile; nothing else changes. `env` prints the
+resolved profile and whether each model file is present and verified.
+
+## Commands
+
+Run from the repository root. Commands that only read logs and JSON work with the system Python;
+`run-rallies`, `calib-frame`, `env` and `fetch-models` are meant for the video environment.
+
+```bash
+python -m video_ai init-manifest --dataset nova/atlas-chapalita-cup-2026 --match 07_omega
+python -m video_ai validate-manifest video_ai/manifests/nova/atlas-chapalita-cup-2026/07_omega.json
+python -m video_ai rotations --dataset nova/atlas-chapalita-cup-2026 --match 07_omega
+$PY -m video_ai calib-frame --dataset nova/atlas-chapalita-cup-2026 --match 07_omega --set 1 --grid
+python -m video_ai probe --manifest video_ai/manifests/nova/atlas-chapalita-cup-2026/07_omega.json --set 1
+python -m video_ai sample-rallies --phase 1 --purpose tune            # 10 rallies, prints its seed
+$PY -m video_ai run-rallies --sample video_ai/work/nova/atlas-chapalita-cup-2026/samples/phase1-tune-seed7.json
+python -m video_ai compare-rallies --sample video_ai/work/nova/atlas-chapalita-cup-2026/samples/phase1-tune-seed7.json
+python -m video_ai validate-contacts path/to/contacts.json             # merges *.corrections.json
+python -m video_ai contacts-csv path/to/contacts.json --out contacts.csv
+python -m video_ai eval-contacts --gold video_ai/gold/clipA.csv --pred path/to/contacts.json
+python -m video_ai weak-labels --pred path/to/contacts.json            # whole-set run vs the log
+```
+
+`python -m video_ai <command> --help` lists every option. `run-rallies` caches detections and
+jersey reads per rally (`--redetect` ignores the cache), takes decoder overrides as
+`--param key=JSON` (e.g. `--param ocr_window_s=1.0`), `--rally 07_omega:s1-r5` to run a single
+rally, `--no-jersey` to skip number reading and `--no-sheet` to skip review images. Commands never
+overwrite an existing output file without `--force`. Validators print issues in
+`validate_logs.py`'s style (`file:json.path: [ERROR] message`) and exit with 1 on an error.
+
+## Inputs
+
+**Manifests** (`video_ai/manifests/<dataset>/<match>.json`, committed): what the match log does
+not know. `init-manifest` prefills the date and one entry per set (YouTube URL, final and start
+scores, the deciding set's side switch); a person fills in the rest:
+
+| Field | Meaning |
+| --- | --- |
+| `own_team.jersey_color`, `secondary_color`, `libero_color` | `#rrggbb`, documentation of our kit |
+| `own_team.number_color` | `#rrggbb` of our jersey numbers **as they appear on camera**; turns on jersey reading (Nova's gold numbers measure `#bcbe64`) |
+| `opponent.name`, `jersey_color`, `secondary_color` | the opponent's kit |
+| `*.description` | free text, e.g. "black with golden stripes and numbers; no libero" |
+| `sets[].video_file` | file name, looked up beside the manifest, then in `video_ai/videos/` (the tool never downloads) |
+| `sets[].t_offset_s` | local-file time = `@t:` time + offset (0 when the file is the uploaded video) |
+| `sets[].own_side_at_start` | `near` or `far`: our side as seen from the camera at t = 0 |
+| `sets[].side_changes` | video times (s) when the teams change sides, e.g. at 8 points in set 3 |
+| `sets[].start_lineup` | our six at **0-0**, court positions `"1"`–`"6"` → jersey (also when the video starts mid-set) |
+| `sets[].liberos` | libero jerseys (not in the lineup) |
+| `sets[].start_score`, `final_score` | from the log's `@start:` and `@set:` lines |
+| `sets[].court_calibration` | `image_size`, a frame time `t` and at least four `{court, image}` point pairs |
+| `net_height_m` | optional, e.g. 2.24 |
+
+Every jersey must exist in the dataset's `team.json`, which stays the roster authority.
+
+`rotations` replays the log from `start_lineup`: we rotate on every side-out, the previous
+rally's winner serves, and when the video starts mid-set the rotations already played are voted
+from the servers seen. It warns when the serve order does not fit the lineup.
+
+**Court calibration.** Court coordinates are meters fixed to the camera: `x` 0–9 from the
+camera's left sideline to its right, `y` 0 = the near end line, 9 = the center line, 18 = the far
+end line. `calib-frame` writes a median background frame (players averaged out) with the current
+calibration drawn on it; `--grid` adds a labeled pixel grid for reading off image points. Points
+may lie outside the image (extrapolated corners). The near half is reliable; far-half depths are
+extrapolated and only coarse.
+
+**`split.json`**: development matches (`01`, `03`, `04`, `05`) are used for tuning and checks;
+held-out matches (`07`, `08`, `09`) are kept for the final evaluation. `02_tacs` and
+`06_teletubbies` were recorded from a different camera angle and are excluded.
+
+## Outputs and the Phase 1 contract
+
+**`contacts.json`** (one per rally in `work/<dataset>/<match>/rallies/<sN-rM>.contacts.json`):
+a time-sorted list of contacts with `t` (seconds, same base as `@t:`), `frame`, `team`
+(`own`/`opponent`/`unknown`), `jersey` (a roster number or `null`), `contact_confidence`,
+`id_confidence`, `confidence` (= the minimum of the two), top-k `candidates`, `track_id`,
+`needs_review` and `review_reasons`. `generator` records the decoder version, the models, every
+decoder parameter and their hash (`config_sha`), so a run can be reproduced. The validator
+enforces the rules from #72: **grades,
+action letters, outcomes, zones and coordinates are forbidden**, and every contact below
+`review_threshold` must be flagged with at least one reason (`low_contact_confidence`,
+`low_id_confidence`, `occluded_number`, `simultaneous_contact`, `near_miss`, `ball_lost`,
+`unknown_team`, `camera_moved`, `inferred_contact`).
+
+A **review sheet** (`<sN-rM>.review.jpg`) beside it shows one tile per contact: the frame with
+the chosen player's box (green own, red opponent, grey unknown), the runner-up candidates, the
+detected ball and a caption with time, team, jersey and confidences (orange when flagged).
+
+**`*.corrections.json`** (beside a contacts file): reviewer fixes, merged on load with
+`source: "human"` provenance; the model output itself is never edited.
+
+```json
+{"schema_version": 1, "corrections": [
+  {"id": 5, "jersey": "5", "note": "number hidden by the arm"},
+  {"id": 7, "delete": true},
+  {"add": {"t": 21.4, "team": "own", "jersey": "12"}}
+]}
+```
+
+**Gold clips** (`video_ai/gold/<clip>.csv`, committed; footage stays outside git): one row per
+contact, header exactly `set,t,team,jersey` (`jersey` empty for opponent contacts), annotated
+frame by frame.
+
+## How Phase 1 works
+
+1. **Contacts.** One open model, RAVEL-VB-013 (see [MODELS.md](MODELS.md)), runs on 9-frame clips
+   of the rally window and returns player boxes, the ball and a per-player touch score. Players
+   are tracked across frames (`tracking.py`), touch-score peaks become contact candidates,
+   candidates off the court (referee, benches) are dropped, and each score is scaled by how well
+   the apparent ball size fits a ball at that player's distance.
+2. **Serve and sequence.** The serve is the serving team's last touch at its end line before the
+   first reply. After it, the decoder keeps the best sequence that follows the rules of play:
+   possessions alternate, at most three touches per side, nobody touches twice in a row, and a
+   long silence ends the rally.
+3. **Who touched it.** *Assisted mode* uses log facts that say nothing about the touches: the
+   rally's `@t:` window, which team served, and the rotation (server and court positions). The
+   rally's play tokens are never read; only `compare-rallies` uses them afterwards. The server
+   comes from the rotation. Other own touches combine the formation at the serve, an identity
+   carried along each player track, role priors (setter on second touches, front row on third
+   touches) and **jersey-number reads**: a text recognizer reads crops of the number color on
+   each own player box, scored only against the roster's numbers (`13` vs `11`, `2` vs `02`). Reads
+   of the touching player's track within ±1.5 s vote for the jersey.
+4. **Flags.** A touch without number reads near it is flagged `occluded_number` and its identity
+   confidence is capped at 0.55, because the formation and the carried identity alone were right
+   only about a quarter of the time.
+
+All decoder numbers are in `phase1.DEFAULT_PARAMS`; `run-rallies --param` overrides them.
+
+## Current results (tune sample, not an evaluation)
+
+Tune sample `phase1-tune-seed101` (10 development rallies), `gpu` profile. The "gold" rows use
+the contacts of 4 of those rallies, checked frame by frame during tuning (not yet a committed
+gold clip); the other rows compare against the human log. The Phase 1 targets are not met yet.
+
+| Metric | Result | Target (#72) |
+| --- | --- | --- |
+| Contact precision / recall / F1 (gold) | 0.58 / 0.90 / 0.70 | F1 ≥ 0.80 |
+| Top-1 jersey on own touches (gold) | 9/15 (0.60); 4/15 without number reads | ≥ 0.85 |
+| Wrong identities flagged for review | 13 of 15 (87%) | ≥ 90% |
+| Own-touch jerseys matching the log, in order | 11/29 | — |
+| Rallies with the logged own-touch count | 3/10 | — |
+
+With cached detections a rally takes about 2 s (decoding plus its review sheet).
+
+## Known limits
+
+- **Numbers are readable only on the near side, front-facing.** Far-court players (third sets
+  after the side switch, Atlas A in 01 set 2) and back-turned players get few or no reads. Their
+  touches are flagged `occluded_number`.
+- **Post-rally pickups** (players catching or collecting the ball after the point) are the main
+  source of false contacts. Neither ball height nor ball speed separates them; that needs the
+  floor-contact detection of Phase 2.
+- **Log timing:** a `@t:` start lags the serve by 0.5–6.5 s and its end can be up to ~8 s after
+  the last contact, so run windows are padded (3 s before, 2 s after).
+- **Far-half calibration** is extrapolated; depths beyond the net are coarse.
+- **Lineups:** 01 set 2 and the 05 Atlas B sets have no `start_lineup` yet (the rotation is
+  inferred from the serve order).
+
+## Development checks (per rally first)
+
+Model output is checked by hand on random rallies before it is run on a whole set. These checks
+are a development and tuning tool, not a CI job.
+
+1. `sample-rallies --phase 1 --purpose tune` draws 10 certified rallies from the development
+   matches, spread over matches, sets, outcomes, rally length and side. Drawn rallies are
+   remembered per phase in `work/<dataset>/drawn_rallies.json` and not drawn again (`--no-record`
+   skips that). Each rally gets a `run_window` = `@t:` window with 3 s before and 2 s after.
+2. `run-rallies` runs only those windows and writes a contacts file and a review sheet per rally.
+3. `compare-rallies` prints the human jersey order next to the model's contacts and pre-fills
+   `rally_review.csv`. The reviewer watches each clip and fills `verdict`, `error_category`
+   (`missed_contact`, `false_contact`, `timing`, `wrong_team`, `wrong_jersey_unflagged`,
+   `wrong_jersey_flagged`, `ball_lost`) and `note`.
+4. Tune and repeat with new tune samples. Then freeze the settings and run
+   `--purpose check` (20 new rallies). Only that final check is recorded in `EVALUATION.md`.
+5. After the check passes: one whole set, then one whole match (`weak-labels`), then the gold
+   clips (`eval-contacts`) and the held-out matches.
+
+## Tests
+
+`python -m pytest -q` runs `video_ai/tests/` with the rest of the suite. They need only the
+standard library and use synthetic fixtures (plus read-only checks of the committed Nova logs,
+manifests and `split.json`); no video, model or onnxruntime is needed.

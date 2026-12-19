@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "dataset": "nova/atlas-chapalita-cup-2026",
+  "match_file": "09_unidep",
+  "date": "2026-11-24",
+  "own_team": {
+    "jersey_color": "#000000",
+    "secondary_color": "#d4af37",
+    "libero_color": null,
+    "number_color": "#bcbe64",
+    "description": "black with golden stripes and numbers; no libero"
+  },
+  "opponent": {
+    "name": "Unidep",
+    "jersey_color": "#000000",
+    "secondary_color": null,
+    "description": "black"
+  },
+  "net_height_m": null,
+  "sets": [
+    {
+      "index": 1,
+      "video_file": null,
+      "youtube_url": "https://youtu.be/nayTLImI2Jo",
+      "t_offset_s": 0.0,
+      "own_side_at_start": "near",
+      "side_changes": [],
+      "start_lineup": {
+        "1": "13",
+        "2": "2",
+        "3": "7",
+        "4": "22",
+        "5": "5",
+        "6": "12"
+      },
+      "liberos": [],
+      "final_score": "17-25",
+      "start_score": "0-0"
+    },
+    {
+      "index": 2,
+      "video_file": null,
+      "youtube_url": "https://youtu.be/Dr7LTP7Hbhc",
+      "t_offset_s": 0.0,
+      "own_side_at_start": "near",
+      "side_changes": [],
+      "start_lineup": {
+        "1": "13",
+        "2": "7",
+        "3": "5",
+        "4": "22",
+        "5": "12",
+        "6": "2"
+      },
+      "liberos": [],
+      "final_score": "12-25",
+      "start_score": "0-0"
+    }
+  ]
+}

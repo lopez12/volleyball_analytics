@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "dataset": "nova/atlas-chapalita-cup-2026",
+  "match_file": "07_omega",
+  "date": "2026-11-10",
+  "own_team": {
+    "jersey_color": "#000000",
+    "secondary_color": "#d4af37",
+    "libero_color": null,
+    "number_color": "#bcbe64",
+    "description": "black with golden stripes and numbers; no libero"
+  },
+  "opponent": {
+    "name": "Omega",
+    "jersey_color": "#6a1b9a",
+    "secondary_color": null,
+    "description": "purple"
+  },
+  "net_height_m": null,
+  "sets": [
+    {
+      "index": 1,
+      "video_file": null,
+      "youtube_url": "https://youtu.be/mMha0kqQKC0",
+      "t_offset_s": 0.0,
+      "own_side_at_start": "near",
+      "side_changes": [],
+      "start_lineup": {
+        "1": "13",
+        "2": "7",
+        "3": "2",
+        "4": "11",
+        "5": "12",
+        "6": "5"
+      },
+      "liberos": [],
+      "final_score": "25-18",
+      "start_score": "0-0"
+    },
+    {
+      "index": 2,
+      "video_file": null,
+      "youtube_url": "https://youtu.be/GTFs2ILR7IE",
+      "t_offset_s": 0.0,
+      "own_side_at_start": "near",
+      "side_changes": [],
+      "start_lineup": {
+        "1": "8",
+        "2": "13",
+        "3": "2",
+        "4": "5",
+        "5": "11",
+        "6": "7"
+      },
+      "liberos": [],
+      "final_score": "25-18",
+      "start_score": "3-1"
+    }
+  ]
+}

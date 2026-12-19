@@ -1,0 +1,528 @@
+"""Command-line interface: ``python -m video_ai <command> ...`` (run from the repo root)."""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from video_ai import __version__
+from video_ai.common import (
+    ERROR,
+    MANIFESTS_DIR,
+    SPLIT_PATH,
+    WORK_DIR,
+    format_issues,
+    has_errors,
+    load_roster,
+    read_json,
+    write_json,
+)
+
+
+def _print_issues(source, issues):
+    for line in format_issues(source, issues):
+        print(line)
+
+
+def _write_text(path, text, force):
+    path = Path(path)
+    if path.exists() and not force:
+        print(f'{path} already exists; pass --force to overwrite it', file=sys.stderr)
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(text)
+    return True
+
+
+def cmd_validate_manifest(args):
+    from video_ai.manifest import load_manifest
+
+    _, issues = load_manifest(args.manifest, check_video=not args.no_video_check)
+    _print_issues(args.manifest, issues)
+    print('manifest OK' if not has_errors(issues) else 'manifest has errors')
+    return 1 if has_errors(issues) else 0
+
+
+def cmd_init_manifest(args):
+    from video_ai.manifest import default_manifest_path, init_manifest
+
+    data = init_manifest(args.dataset, args.match)
+    out = Path(args.out) if args.out else default_manifest_path(args.dataset, args.match)
+    text = json.dumps(data, indent=2, ensure_ascii=False) + '\n'
+    if not _write_text(out, text, args.force):
+        return 1
+    print(f'wrote {out}')
+    print('fill in jersey colors and own_side_at_start for each set; add video_file,')
+    print('start_lineup (0-0 lineup) and court_calibration when you have them,')
+    print(f'then run: python -m video_ai validate-manifest {out.as_posix()}')
+    return 0
+
+
+def cmd_probe(args):
+    from video_ai.manifest import get_set, load_manifest, resolve_video
+    from video_ai.probe import ProbeError, check_probe, format_probe, probe_video
+
+    if args.video:
+        video = Path(args.video)
+    else:
+        manifest, issues = load_manifest(args.manifest, check_video=False)
+        if manifest is None or has_errors(issues):
+            _print_issues(args.manifest, issues)
+            return 1
+        entry = get_set(manifest, args.set)
+        if entry is None:
+            print(f'the manifest has no set {args.set}', file=sys.stderr)
+            return 1
+        video = resolve_video(Path(args.manifest).parent, entry)
+        if video is None:
+            print(f'set {args.set} has no video_file', file=sys.stderr)
+            return 1
+    try:
+        summary = probe_video(video)
+    except ProbeError as exc:
+        print(f'probe failed: {exc}', file=sys.stderr)
+        return 1
+    issues = check_probe(summary, args.min_short_side, args.min_fps)
+    print(video)
+    print(format_probe(summary, issues))
+    return 0
+
+
+def _load_contacts_or_report(path, use_corrections):
+    from video_ai.contacts import load_contacts
+
+    data, issues = load_contacts(path, use_corrections=use_corrections)
+    _print_issues(path, issues)
+    return data, issues
+
+
+def cmd_validate_contacts(args):
+    data, issues = _load_contacts_or_report(args.contacts, not args.no_corrections)
+    if data is None or has_errors(issues):
+        print('contacts have errors')
+        return 1
+    flagged = sum(c['needs_review'] for c in data['contacts'])
+    merged = ' (corrections merged)' if 'corrections_applied' in data else ''
+    print(f'contacts OK{merged}: {len(data["contacts"])} contacts, {flagged} need review')
+    return 0
+
+
+def cmd_contacts_csv(args):
+    from video_ai.contacts import contacts_to_csv
+
+    data, issues = _load_contacts_or_report(args.contacts, not args.no_corrections)
+    if data is None or has_errors(issues):
+        return 1
+    text = contacts_to_csv(data)
+    if not args.out:
+        sys.stdout.write(text)
+        return 0
+    if not _write_text(args.out, text, args.force):
+        return 1
+    print(f'wrote {args.out}')
+    return 0
+
+
+def cmd_sample_rallies(args):
+    from video_ai.rallies import (
+        default_sample_path,
+        drawn_path,
+        load_drawn,
+        load_split,
+        record_drawn,
+        sample_rallies,
+    )
+
+    split, issues = load_split(args.split)
+    _print_issues(args.split, issues)
+    if split is None:
+        return 1
+    dataset = split['dataset']
+    drawn_file = drawn_path(dataset, args.work_dir)
+    try:
+        sample = sample_rallies(
+            dataset,
+            split,
+            args.phase,
+            args.purpose,
+            count=args.count,
+            seed=args.seed,
+            pre_roll_s=args.pre_roll,
+            tail_s=args.tail,
+            drawn=load_drawn(drawn_file),
+            matches=args.match,
+            manifests_dir=args.manifests_dir,
+        )
+    except ValueError as exc:
+        print(f'sample-rallies: {exc}', file=sys.stderr)
+        return 1
+    out = (
+        Path(args.out)
+        if args.out
+        else default_sample_path(dataset, args.phase, args.purpose, sample['seed'], args.work_dir)
+    )
+    text = json.dumps(sample, indent=2, ensure_ascii=False) + '\n'
+    if not _write_text(out, text, args.force):
+        return 1
+    if not args.no_record:
+        record_drawn(drawn_file, dataset, sample)
+    print(
+        f'seed {sample["seed"]}: {len(sample["rallies"])} of {sample["pool_size"]} undrawn rallies'
+    )
+    for rally in sample['rallies']:
+        tokens = ' '.join(rally['human_tokens']) or '(no own touches)'
+        lo, hi = rally['run_window']
+        print(f'  {rally["rally_id"]:<22} run {lo:.1f}-{hi:.1f}  {tokens}')
+    for skipped in sample['skipped_sets']:
+        print(f'  skipped {skipped["match_file"]} set {skipped["set"]} (not certified):')
+        for reason in skipped['diagnostics']:
+            print(f'    - {reason}')
+    recorded = 'not recorded (--no-record)' if args.no_record else f'recorded in {drawn_file}'
+    print(f'wrote {out}; drawn rallies {recorded}')
+    return 0
+
+
+def cmd_eval_contacts(args):
+    from video_ai.evaluation import evaluate_contacts, format_contacts_report, load_gold
+
+    data, issues = _load_contacts_or_report(args.pred, not args.no_corrections)
+    if data is None or has_errors(issues):
+        return 1
+    rows, gold_issues = load_gold(args.gold, load_roster(data['dataset']))
+    _print_issues(args.gold, gold_issues)
+    if has_errors(gold_issues):
+        return 1
+    try:
+        report = evaluate_contacts(rows, data, tuple(args.window) if args.window else None)
+    except ValueError as exc:
+        print(f'eval-contacts: {exc}', file=sys.stderr)
+        return 1
+    print(format_contacts_report(report))
+    if args.json:
+        write_json(args.json, report)
+        print(f'wrote {args.json}')
+    return 0
+
+
+def cmd_weak_labels(args):
+    from video_ai.evaluation import format_weak_label_report, weak_label_report
+
+    data, issues = _load_contacts_or_report(args.pred, not args.no_corrections)
+    if data is None or has_errors(issues):
+        return 1
+    try:
+        report = weak_label_report(data, margin_s=args.margin)
+    except ValueError as exc:
+        print(f'weak-labels: {exc}', file=sys.stderr)
+        return 1
+    print(format_weak_label_report(report))
+    if args.json:
+        write_json(args.json, report)
+        print(f'wrote {args.json}')
+    return 0
+
+
+def cmd_compare_rallies(args):
+    from video_ai.compare import compare_sample, review_csv
+
+    sample = read_json(args.sample)
+    sheet, rows, issues = compare_sample(sample, work_dir=args.work_dir)
+    _print_issues(args.sample, issues)
+    print(sheet, end='')
+    out = (
+        Path(args.out)
+        if args.out
+        else Path(args.sample).with_name(Path(args.sample).stem + '.rally_review.csv')
+    )
+    if not _write_text(out, review_csv(rows), args.force):
+        return 1
+    print(f'wrote {out} ({len(rows)} rows to review)')
+    return 1 if any(severity == ERROR for severity, _, _ in issues) else 0
+
+
+def cmd_rotations(args):
+    from video_ai.common import match_log_path
+    from video_ai.manifest import default_manifest_path, load_manifest
+    from video_ai.rotation import analyze_match
+
+    path = Path(args.manifest) if args.manifest else default_manifest_path(args.dataset, args.match)
+    manifest = None
+    if path.is_file():
+        manifest, issues = load_manifest(path, check_video=False)
+        if manifest is None or has_errors(issues):
+            _print_issues(path, issues)
+            return 1
+    else:
+        print(f'no manifest at {path}; lineups are inferred from the serve order')
+    text = match_log_path(args.dataset, args.match).read_text(encoding='utf-8')
+    for result in analyze_match(text, manifest):
+        lineup = ', '.join(j or '?' for j in result['lineup'])
+        print(
+            f'set {result["set"]}: lineup ({result["lineup_source"]}) {lineup}; '
+            f'rotations before the recording r0={result["r0"]}'
+        )
+        for sub in result['substitutions']:
+            print(f'  rally {sub["rally"]}: #{sub["in"]} in for #{sub["out"]} ({sub["evidence"]})')
+        if args.verbose:
+            for row in result['rallies']:
+                positions = row['positions'] or {}
+                court = ' '.join(f'{p}:{positions.get(p) or "?"}' for p in sorted(positions))
+                print(
+                    f'  r{row["number"]:<3} serve={row["serving"] or "?":<8} '
+                    f'rot={row["rotation"]} {court}  {" ".join(row["tokens"])}'
+                )
+        _print_issues(f'{args.match} set {result["set"]}', result['issues'])
+    return 0
+
+
+def cmd_calib_frame(args):
+    from video_ai import calibrate
+    from video_ai.common import match_log_path
+    from video_ai.manifest import default_manifest_path, get_set, load_manifest, resolve_video
+
+    path = Path(args.manifest) if args.manifest else default_manifest_path(args.dataset, args.match)
+    manifest, issues = load_manifest(path, check_video=True)
+    if manifest is None or has_errors(issues):
+        _print_issues(path, issues)
+        return 1
+    entry = get_set(manifest, args.set)
+    video = resolve_video(path.parent, entry) if entry else None
+    if video is None:
+        print(f'set {args.set} has no video in {path}', file=sys.stderr)
+        return 1
+    calibration = entry.get('court_calibration')
+    t = args.t
+    if t is None and calibration:
+        t = calibration.get('t', 0.0)
+    if t is None:
+        from analytics import parse_log
+
+        replay = parse_log(match_log_path(args.dataset, args.match).read_text(encoding='utf-8'))
+        rallies = replay['replay']['sets'][args.set - 1]['source']['rallies']
+        stamps = [r['timestamps'][0]['start'] for r in rallies if r['timestamps']]
+        t = max(0.0, stamps[0] - 1.0) if stamps else 0.0
+    frame = calibrate.background_frame(video, t, args.median, args.span)
+    image = calibrate.draw_grid(frame) if args.grid else frame
+    if calibration:
+        image = calibrate.draw_court(image, calibration)
+    out = (
+        Path(args.out)
+        if args.out
+        else WORK_DIR / args.dataset / args.match / f's{args.set}-calib.jpg'
+    )
+    out.parent.mkdir(parents=True, exist_ok=True)
+    calibrate.write_image(out, image)
+    print(f'wrote {out} (t={t:.1f}s, median of {args.median} frames over {args.span:.0f}s)')
+    return 0
+
+
+def cmd_env(args):
+    from video_ai.runtime import environment_report
+
+    print(environment_report(args.profile))
+    return 0
+
+
+def cmd_fetch_models(args):
+    from video_ai.runtime import fetch_models
+
+    try:
+        fetch_models(args.model, force=args.force)
+    except (OSError, ValueError) as exc:
+        print(f'fetch-models: {exc}', file=sys.stderr)
+        return 1
+    return 0
+
+
+def _parse_params(pairs):
+    params = {}
+    for pair in pairs or ():
+        key, sep, value = pair.partition('=')
+        if not sep:
+            raise ValueError(f'--param expects KEY=VALUE, got {pair!r}')
+        try:
+            params[key] = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f'--param {key}: {value!r} is not a JSON value') from exc
+    return params
+
+
+def cmd_run_rallies(args):
+    from video_ai.phase1 import params_with
+    from video_ai.pipeline import run_sample
+
+    try:
+        params = params_with(_parse_params(args.param))
+    except ValueError as exc:
+        print(f'run-rallies: {exc}', file=sys.stderr)
+        return 1
+    try:
+        results = run_sample(
+            args.sample,
+            profile=args.profile,
+            params=params,
+            redetect=args.redetect,
+            sheet=not args.no_sheet,
+            only=set(args.rally) if args.rally else None,
+            work_dir=args.work_dir,
+            jersey=not args.no_jersey,
+        )
+    except (ImportError, FileNotFoundError, ValueError) as exc:
+        print(f'run-rallies: {exc}', file=sys.stderr)
+        return 1
+    contacts = sum(len(r['contacts']) for r in results)
+    flagged = sum(c['needs_review'] for r in results for c in r['contacts'])
+    print(f'{len(results)} rallies, {contacts} contacts, {flagged} flagged for review')
+    print(f'next: python -m video_ai compare-rallies --sample {Path(args.sample).as_posix()}')
+    return 0
+
+
+def build_parser():
+    """Return the argparse parser for every command."""
+    parser = argparse.ArgumentParser(
+        prog='python -m video_ai',
+        description='Offline video analysis for volleyball_analytics (Video AI epic #71).',
+    )
+    parser.add_argument('--version', action='version', version=f'video_ai {__version__}')
+    sub = parser.add_subparsers(dest='command', required=True, metavar='command')
+
+    p = sub.add_parser('init-manifest', help='scaffold manifest.json from a match log')
+    p.add_argument('--dataset', required=True, help='e.g. nova/atlas-chapalita-cup-2026')
+    p.add_argument('--match', required=True, help='log name without .txt, e.g. 03_arcano')
+    p.add_argument('--out', help='default: video_ai/manifests/<dataset>/<match>.json')
+    p.add_argument('--force', action='store_true', help='overwrite an existing file')
+    p.set_defaults(func=cmd_init_manifest)
+
+    p = sub.add_parser('validate-manifest', help='check a manifest against team.json')
+    p.add_argument('manifest')
+    p.add_argument('--no-video-check', action='store_true', help='do not require video files')
+    p.set_defaults(func=cmd_validate_manifest)
+
+    p = sub.add_parser('probe', help='check video resolution, fps, VFR and audio (needs ffprobe)')
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument('--video', help='a video file')
+    source.add_argument('--manifest', help='a manifest; use with --set')
+    p.add_argument('--set', type=int, default=1, help='set index in the manifest (default 1)')
+    p.add_argument('--min-short-side', type=int, default=1080)
+    p.add_argument('--min-fps', type=float, default=30.0)
+    p.set_defaults(func=cmd_probe)
+
+    p = sub.add_parser('validate-contacts', help='check a contacts.json (+ corrections)')
+    p.add_argument('contacts')
+    p.add_argument('--no-corrections', action='store_true', help='ignore *.corrections.json')
+    p.set_defaults(func=cmd_validate_contacts)
+
+    p = sub.add_parser('contacts-csv', help='export contacts as CSV for spreadsheet review')
+    p.add_argument('contacts')
+    p.add_argument('--out', help='output CSV (default: stdout)')
+    p.add_argument('--force', action='store_true')
+    p.add_argument('--no-corrections', action='store_true')
+    p.set_defaults(func=cmd_contacts_csv)
+
+    p = sub.add_parser('sample-rallies', help='seeded random sample of development rallies')
+    p.add_argument('--phase', type=int, required=True, choices=(1, 2, 3))
+    p.add_argument('--purpose', required=True, choices=('tune', 'check'))
+    p.add_argument('--count', type=int, help='default 10 for tune, 20 for check')
+    p.add_argument('--seed', type=int, help='random seed (a random one is printed if omitted)')
+    p.add_argument('--split', default=str(SPLIT_PATH))
+    p.add_argument(
+        '--match',
+        action='append',
+        help='only this development match (repeatable), e.g. the ones with video',
+    )
+    p.add_argument(
+        '--pre-roll',
+        type=float,
+        default=7.0,
+        help='seconds before each @t: start (stops at the previous rally end; default 7)',
+    )
+    p.add_argument('--tail', type=float, default=2.0, help='seconds after each rally')
+    p.add_argument(
+        '--out', help='default: <work>/<dataset>/samples/phase<N>-<purpose>-seed<S>.json'
+    )
+    p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.add_argument('--manifests-dir', default=str(MANIFESTS_DIR))
+    p.add_argument('--no-record', action='store_true', help='do not remember the drawn rallies')
+    p.add_argument('--force', action='store_true')
+    p.set_defaults(func=cmd_sample_rallies)
+
+    p = sub.add_parser('compare-rallies', help='human log vs model contacts for a rally sample')
+    p.add_argument('--sample', required=True, help='a sample written by sample-rallies')
+    p.add_argument('--out', help='review CSV (default: beside the sample)')
+    p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.add_argument('--force', action='store_true')
+    p.set_defaults(func=cmd_compare_rallies)
+
+    p = sub.add_parser('eval-contacts', help='score contacts against a gold CSV')
+    p.add_argument('--gold', required=True)
+    p.add_argument('--pred', required=True, help='contacts.json of one set')
+    p.add_argument('--window', type=float, nargs=2, metavar=('START', 'END'))
+    p.add_argument('--json', help='also write the report as JSON')
+    p.add_argument('--no-corrections', action='store_true')
+    p.set_defaults(func=cmd_eval_contacts)
+
+    p = sub.add_parser('weak-labels', help='compare a whole-set run with the human log')
+    p.add_argument('--pred', required=True, help='contacts.json of one whole set')
+    p.add_argument('--margin', type=float, default=2.0, help='seconds around each @t: window')
+    p.add_argument('--json', help='also write the report as JSON')
+    p.add_argument('--no-corrections', action='store_true')
+    p.set_defaults(func=cmd_weak_labels)
+
+    p = sub.add_parser('rotations', help='serve order, rotation and substitutions from the log')
+    p.add_argument('--dataset', required=True)
+    p.add_argument('--match', required=True)
+    p.add_argument('--manifest', help='default: video_ai/manifests/<dataset>/<match>.json')
+    p.add_argument('-v', '--verbose', action='store_true', help='print every rally')
+    p.set_defaults(func=cmd_rotations)
+
+    p = sub.add_parser(
+        'calib-frame', help='background frame + court overlay for calibration (needs OpenCV)'
+    )
+    p.add_argument('--dataset', required=True)
+    p.add_argument('--match', required=True)
+    p.add_argument('--set', type=int, required=True)
+    p.add_argument('--manifest', help='default: video_ai/manifests/<dataset>/<match>.json')
+    p.add_argument('--t', type=float, help='seconds (default: calibration t, else first rally)')
+    p.add_argument('--median', type=int, default=15, help='frames in the median (1 = raw frame)')
+    p.add_argument('--span', type=float, default=60.0, help='seconds the median frames cover')
+    p.add_argument('--grid', action='store_true', help='draw a labeled pixel grid')
+    p.add_argument('--out', help='default: <work>/<dataset>/<match>/s<N>-calib.jpg')
+    p.set_defaults(func=cmd_calib_frame)
+
+    p = sub.add_parser('env', help='machine, optional dependencies, profile and model status')
+    p.add_argument('--profile', help='profile to resolve (default: $VIDEO_AI_PROFILE or auto)')
+    p.set_defaults(func=cmd_env)
+
+    p = sub.add_parser('fetch-models', help='download and verify the registered model weights')
+    p.add_argument('--model', action='append', help='only this model id (repeatable)')
+    p.add_argument('--force', action='store_true', help='download again even when verified')
+    p.set_defaults(func=cmd_fetch_models)
+
+    p = sub.add_parser(
+        'run-rallies', help='Phase 1 contacts for a rally sample (needs the video extras)'
+    )
+    p.add_argument('--sample', required=True, help='a sample written by sample-rallies')
+    p.add_argument('--profile', help='machine profile (default: $VIDEO_AI_PROFILE or auto)')
+    p.add_argument(
+        '--param',
+        action='append',
+        metavar='KEY=VALUE',
+        help='decoder parameter override, VALUE as JSON (repeatable), e.g. ocr_window_s=1.0',
+    )
+    p.add_argument('--rally', action='append', help='only this rally id (repeatable)')
+    p.add_argument('--redetect', action='store_true', help='ignore cached detections and reads')
+    p.add_argument('--no-jersey', action='store_true', help='skip jersey-number reading')
+    p.add_argument('--no-sheet', action='store_true', help='do not render review sheets')
+    p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.set_defaults(func=cmd_run_rallies)
+    return parser
+
+
+def main(argv=None):
+    """Run the CLI; returns the process exit code."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
+    args = build_parser().parse_args(argv)
+    return args.func(args)
