@@ -317,6 +317,84 @@ def cmd_calib_frame(args):
     return 0
 
 
+def cmd_camera_check(args):
+    from video_ai.camera_model import Camera, camera_report, resolve_focal
+    from video_ai.manifest import (
+        default_manifest_path,
+        get_set,
+        load_manifest,
+        net_height,
+        resolve_video,
+    )
+
+    path = Path(args.manifest) if args.manifest else default_manifest_path(args.dataset, args.match)
+    manifest, issues = load_manifest(path, check_video=False)
+    if manifest is None or has_errors(issues):
+        _print_issues(path, issues)
+        return 1
+    focal = resolve_focal(manifest)
+    estimates = ', '.join(
+        f's{index} ' + ('-' if f is None else f'{f:.0f}') for index, f in focal['estimates'].items()
+    )
+    value = '-' if focal['focal_px'] is None else f'{focal["focal_px"]:.0f}'
+    print(
+        f'focal: {value} px ({focal["source"] or "unknown"}); '
+        f'per-set estimates: {estimates or "none"}'
+    )
+    if focal['warning']:
+        print(f'WARN: {focal["warning"]}')
+    if focal['focal_px'] is None:
+        return 1
+    height = net_height(manifest)
+    origin = 'manifest' if manifest.get('net_height_m') else 'default'
+    print(f'net height: {height:.2f} m ({origin})')
+    for entry in manifest['sets']:
+        if args.set and entry['index'] != args.set:
+            continue
+        calibration = entry.get('court_calibration')
+        if not calibration:
+            print(f'set {entry["index"]}: no court_calibration')
+            continue
+        report = camera_report(calibration, focal['focal_px'], height)
+        x, y, z = report['center_m']
+        tape = report['net_tape_px'][1]
+        gap_at = report['gap_at_m']
+        print(
+            f'set {entry["index"]}: camera at x {x:.2f} y {y:.2f} z {z:.2f} m, '
+            f'tilt {report["tilt_deg"]:.1f} deg; calibration residual max '
+            f'{report["residual_max_px"]:.1f} px; camera vs homography gap near '
+            f'{report["gap_near_max_px"]:.1f} / far {report["gap_far_max_px"]:.1f} px'
+            + (f' (max at {gap_at[0]:.1f},{gap_at[1]:.1f} m)' if gap_at else '')
+            + (f'; net tape center at {tape[0]},{tape[1]} px' if tape else '')
+        )
+        if report['residual_max_px'] > args.max_residual:
+            print(f'WARN: set {entry["index"]} residual above {args.max_residual:.0f} px')
+        if not args.overlay:
+            continue
+        from video_ai import calibrate
+
+        video = resolve_video(path.parent, get_set(manifest, entry['index']))
+        if video is None:
+            print(f'  no video for set {entry["index"]}; overlay skipped')
+            continue
+        frame = calibrate.background_frame(
+            video,
+            max(0.0, float(calibration.get('t', 0.0)) - args.span / 2),
+            args.median,
+            args.span,
+        )
+        image = calibrate.draw_court(frame, calibration)
+        camera = Camera.from_calibration(calibration, focal['focal_px'])
+        image = calibrate.draw_camera(image, camera, height)
+        out = WORK_DIR / args.dataset / args.match / f's{entry["index"]}-camera.jpg'
+        if args.out_dir:
+            out = Path(args.out_dir) / f'{args.match}-s{entry["index"]}-camera.jpg'
+        out.parent.mkdir(parents=True, exist_ok=True)
+        calibrate.write_image(out, image)
+        print(f'  wrote {out}')
+    return 0
+
+
 def cmd_env(args):
     from video_ai.runtime import environment_report
 
@@ -489,6 +567,26 @@ def build_parser():
     p.add_argument('--grid', action='store_true', help='draw a labeled pixel grid')
     p.add_argument('--out', help='default: <work>/<dataset>/<match>/s<N>-calib.jpg')
     p.set_defaults(func=cmd_calib_frame)
+
+    p = sub.add_parser(
+        'camera-check',
+        help='3D camera per set from the calibration and focal length (overlay needs OpenCV)',
+    )
+    p.add_argument('--dataset', required=True)
+    p.add_argument('--match', required=True)
+    p.add_argument('--set', type=int, help='only this set')
+    p.add_argument('--manifest', help='default: video_ai/manifests/<dataset>/<match>.json')
+    p.add_argument('--max-residual', type=float, default=8.0, help='warn above this residual (px)')
+    p.add_argument(
+        '--overlay',
+        action='store_true',
+        help='write the calibration frame with the homography court (red) and the camera '
+        'court, net and antennae (green, cyan, magenta)',
+    )
+    p.add_argument('--median', type=int, default=9, help='frames in the overlay median')
+    p.add_argument('--span', type=float, default=20.0, help='seconds the median frames cover')
+    p.add_argument('--out-dir', help='default: <work>/<dataset>/<match>/s<N>-camera.jpg')
+    p.set_defaults(func=cmd_camera_check)
 
     p = sub.add_parser('env', help='machine, optional dependencies, profile and model status')
     p.add_argument('--profile', help='profile to resolve (default: $VIDEO_AI_PROFILE or auto)')

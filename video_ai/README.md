@@ -28,7 +28,8 @@ video_ai/
 ├── contacts.py      # contacts.json contract, human corrections, CSV export
 ├── runtime.py       # model registry, machine profiles, verified downloads (env, fetch-models)
 ├── detect.py        # contact model on a rally window (OpenCV + onnxruntime)
-├── camera.py        # camera drift correction for the calibration
+├── camera.py        # camera drift correction for the calibration (+ per-rally sidecar)
+├── camera_model.py  # 3D pinhole camera from the floor calibration + focal length (stdlib)
 ├── tracking.py      # player tracks across frames (stdlib)
 ├── jersey.py        # closed-set jersey-number and shirt-name reader (OCR model + CTC scoring)
 ├── phase1.py        # decoder: detections + log priors -> contacts (stdlib)
@@ -104,6 +105,7 @@ python -m video_ai init-manifest --dataset nova/atlas-chapalita-cup-2026 --match
 python -m video_ai validate-manifest video_ai/manifests/nova/atlas-chapalita-cup-2026/07_omega.json
 python -m video_ai rotations --dataset nova/atlas-chapalita-cup-2026 --match 07_omega
 $PY -m video_ai calib-frame --dataset nova/atlas-chapalita-cup-2026 --match 07_omega --set 1 --grid
+python -m video_ai camera-check --dataset nova/atlas-chapalita-cup-2026 --match 03_arcano   # --overlay: $PY
 python -m video_ai probe --manifest video_ai/manifests/nova/atlas-chapalita-cup-2026/07_omega.json --set 1
 python -m video_ai sample-rallies --phase 1 --purpose tune            # 10 rallies, prints its seed
 $PY -m video_ai run-rallies --sample video_ai/work/nova/atlas-chapalita-cup-2026/samples/phase1-tune-seed7.json
@@ -115,7 +117,9 @@ python -m video_ai weak-labels --pred path/to/contacts.json            # whole-s
 ```
 
 `python -m video_ai <command> --help` lists every option. `run-rallies` caches detections and
-jersey reads per rally (`--redetect` ignores the cache), takes decoder overrides as
+jersey reads per rally (`--redetect` ignores the cache), and stores the rally's camera drift in
+`detections/<sN-rM>.camera.json` so later stages need neither the video nor OpenCV. It takes
+decoder overrides as
 `--param key=JSON` (e.g. `--param ocr_window_s=1.0`), `--rally 07_omega:s1-r5` to run a single
 rally, `--no-jersey` to skip number reading and `--no-sheet` to skip review images. Commands never
 overwrite an existing output file without `--force`. Validators print issues in
@@ -142,7 +146,8 @@ scores, the deciding set's side switch); a person fills in the rest:
 | `sets[].liberos` | libero jerseys (not in the lineup) |
 | `sets[].start_score`, `final_score` | from the log's `@start:` and `@set:` lines |
 | `sets[].court_calibration` | `image_size`, a frame time `t` and at least four `{court, image}` point pairs |
-| `net_height_m` | optional, e.g. 2.24 |
+| `net_height_m` | optional, e.g. 2.24; when null the women's 2.24 m is used |
+| `camera.focal_px` | optional focal length in pixels for every set of the match (same camera and zoom); when absent, `camera-check` and Phase 2 use the median estimate from the set calibrations |
 
 Every jersey must exist in the dataset's `team.json`, which stays the roster authority.
 
@@ -160,6 +165,19 @@ end line. `calib-frame` writes a median background frame (players averaged out) 
 calibration drawn on it; `--grid` adds a labeled pixel grid for reading off image points. Points
 may lie outside the image (extrapolated corners). The near half is reliable; far-half depths are
 extrapolated and only coarse.
+
+**3D camera.** The calibration only maps the floor; an airborne ball needs a camera.
+`camera_model.py` recovers one from the floor homography and a focal length (principal point at
+the image center, no lens distortion). The focal length is estimated per set from the
+homography (equal-norm constraint) and pinned per match; the pose is then fitted to the
+calibration points. `camera-check` prints, per set, the focal length, the camera position, the
+residual at the calibration points and the gap between the camera and the homography over the
+visible court; `--overlay` (video environment) draws the homography court in red and the
+camera's court, net tape, net bottom and antennae in green, cyan and magenta on the calibration
+frame. In our footage f ≈ 1072–1108 px (spread under 5 % per match), the camera stands about
+4.7 m behind the near end line and 1.6–1.8 m high, residuals are at most 5.7 px, and the net tape
+lands on the real tape. The camera and the homography differ only along the lines, by at most
+0.17 m on the floor (the near end line, whose corners are extrapolated off-screen).
 
 **`split.json`**: development matches (`01`, `03`, `04`, `05`) are used for tuning and checks;
 held-out matches (`07`, `08`, `09`) are kept for the final evaluation. `02_tacs` and

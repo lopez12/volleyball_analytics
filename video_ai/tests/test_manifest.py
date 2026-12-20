@@ -5,10 +5,12 @@ import pytest
 
 from analytics import parse_log
 from video_ai.common import ERROR, VIDEOS_DIR_ENV, WARN, read_json, write_json
+from video_ai.court import NET_HEIGHT_M
 from video_ai.manifest import (
     deciding_set_switch,
     init_manifest,
     load_manifest,
+    net_height,
     own_side_at,
     resolve_video,
     validate_manifest,
@@ -65,6 +67,16 @@ def _errors(data, base_dir, teams_dir, check_video=True):
 
 def test_valid_manifest_passes(manifest, tmp_path, teams_dir):
     assert validate_manifest(manifest, tmp_path, True, teams_dir) == []
+
+
+def test_camera_focal_and_net_height(manifest, tmp_path, teams_dir):
+    manifest['camera'] = {'focal_px': 1080, 'description': 'phone on a tripod'}
+    assert validate_manifest(manifest, tmp_path, True, teams_dir) == []
+    assert net_height(manifest) == 2.24
+    manifest['net_height_m'] = None
+    assert net_height(manifest) == NET_HEIGHT_M
+    manifest['net_height_m'] = 2.43
+    assert net_height(manifest) == 2.43
 
 
 def _lineup_not_in_roster(m):
@@ -141,6 +153,18 @@ def _collinear_points(m):
     }
 
 
+def _camera_not_object(m):
+    m['camera'] = 1080
+
+
+def _focal_out_of_range(m):
+    m['camera'] = {'focal_px': 5}
+
+
+def _camera_unknown_key(m):
+    m['camera'] = {'focal_px': 1080, 'fov': 60}
+
+
 @pytest.mark.parametrize(
     ('mutate', 'where', 'text'),
     [
@@ -161,6 +185,9 @@ def _collinear_points(m):
         (_empty_video, 'sets[0].video_file', 'a file name or null'),
         (_three_points, 'sets[0].court_calibration.points', 'at least 4'),
         (_collinear_points, 'sets[0].court_calibration.points', 'degenerate'),
+        (_camera_not_object, 'camera', 'expected an object'),
+        (_focal_out_of_range, 'camera.focal_px', 'focal length in pixels'),
+        (_camera_unknown_key, 'camera.fov', 'unknown key'),
     ],
 )
 def test_manifest_rejects(manifest, tmp_path, teams_dir, mutate, where, text):

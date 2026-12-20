@@ -9,7 +9,7 @@ image positions of four court points until the projected lines sit on bright, un
 
 import math
 
-from video_ai.court import COURT_LINES, Court, solve_homography
+from video_ai.court import ANTENNA_HEIGHT_ABOVE_NET_M, COURT_LINES, Court, solve_homography
 
 PARAM_POINTS = ((0.0, 0.0), (9.0, 0.0), (0.0, 18.0), (9.0, 18.0))
 SAMPLE_STEP_M = 0.1
@@ -181,6 +181,43 @@ def draw_court(frame, calibration, color=(0, 0, 255), thickness=2):
     for point in calibration['points']:
         u, v = point['image']
         cv2.circle(out, (int(round(u)), int(round(v))), 5, (0, 255, 255), -1)
+    return out
+
+
+def draw_camera(frame, camera, net_height_m, color=(0, 220, 0), thickness=1):
+    """Return a copy of ``frame`` with the 3D camera's court, net and antennae drawn on it.
+
+    The court lines come from the camera (not the homography), so drawing both shows where
+    they disagree; the net tape (cyan), the bottom of the 1 m net and the antennae (magenta,
+    0.8 m above the tape) check the camera's heights against the video.
+    """
+    cv2, np = _deps()
+    out = frame.copy()
+
+    def polyline(points3d, line_color, width):
+        pts = []
+        for x, y, z in points3d:
+            p = camera.project(x, y, z)
+            if p is not None:
+                pts.append((int(round(p[0])), int(round(p[1]))))
+        if len(pts) > 1:
+            cv2.polylines(out, [np.array(pts, dtype=np.int32)], False, line_color, width)
+
+    n = 60
+    for (x0, y0), (x1, y1) in COURT_LINES:
+        polyline(
+            [(x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n, 0.0) for i in range(n + 1)],
+            color,
+            thickness,
+        )
+    polyline([(-0.5, 9.0, net_height_m), (9.5, 9.0, net_height_m)], (255, 255, 0), 2)
+    polyline([(-0.5, 9.0, net_height_m - 1.0), (9.5, 9.0, net_height_m - 1.0)], (255, 255, 0), 1)
+    for x in (0.0, 9.0):
+        polyline(
+            [(x, 9.0, net_height_m - 1.0), (x, 9.0, net_height_m + ANTENNA_HEIGHT_ABOVE_NET_M)],
+            (255, 0, 255),
+            2,
+        )
     return out
 
 

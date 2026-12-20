@@ -7,7 +7,8 @@ For every rally of a sample (``sample-rallies``) this module
    ``work/<dataset>/<match>/detections/``; optional deps, see ``requirements-video.txt``),
    then reads own-team jersey numbers on the player boxes (``jersey.py``; cached beside the
    detections, skipped when the manifest has no ``own_team.number_color``),
-3. corrects the calibration for camera drift at the rally (``camera.DriftTracker``),
+3. corrects the calibration for camera drift at the rally (``camera.DriftTracker``) and stores
+   the measurement beside the detections (``<sN-rM>.camera.json``) for later stages,
 4. decodes contacts (``phase1.decode_rally``), validates them against the contract and writes
    ``work/<dataset>/<match>/rallies/<sN-rM>.contacts.json``,
 5. renders a review sheet (one tile per contact) beside it.
@@ -210,6 +211,45 @@ def jersey_reads_path(dataset, rally_id, work_dir=None):
     return path.with_name(path.name.replace('.json.gz', '.jersey.json.gz'))
 
 
+def camera_record_path(dataset, rally_id, work_dir=None):
+    """Return the rally's camera-drift sidecar beside its detections."""
+    path = detections_path(dataset, rally_id, work_dir)
+    return path.with_name(path.name.replace('.json.gz', '.camera.json'))
+
+
+def ensure_drift(dataset, rally, video, calibration, recompute=False, work_dir=None, log=print):
+    """Return ``(court, drift info)`` for a rally, from its sidecar or by measuring drift.
+
+    The measurement (``camera.DriftTracker``) is stored in ``<sN-rM>.camera.json`` so later
+    stages can rebuild the drift-corrected calibration without the video. A stored record is
+    reused while it belongs to the same rally start and set calibration.
+    """
+    from video_ai.camera import (
+        IDENTITY_WARP,
+        DriftTracker,
+        court_from_record,
+        drift_record,
+        record_matches,
+    )
+    from video_ai.court import Court
+
+    path = camera_record_path(dataset, rally['rally_id'], work_dir)
+    if path.is_file() and not recompute:
+        record = read_json(path)
+        if record_matches(record, rally['start'], calibration):
+            return court_from_record(calibration, record)
+    error = None
+    try:
+        court, drift = DriftTracker(video, calibration).court_at(rally['start'])
+    except ValueError as exc:
+        log(f'  drift correction failed ({exc}); using the set calibration')
+        error = str(exc)
+        court = Court(calibration)
+        drift = {'shift_px': 0.0, 'correlation': 0.0, 'warp': IDENTITY_WARP}
+    write_json(path, drift_record(rally['rally_id'], rally['start'], calibration, drift, error))
+    return court, drift
+
+
 def ensure_jersey_reads(
     context, rally, video, detections, loader, reread=False, work_dir=None, log=print
 ):
@@ -312,9 +352,6 @@ def run_rally(
     Returns:
         dict: ``{'rally_id', 'contacts', 'path', 'debug', 'seconds'}``.
     """
-    from video_ai.camera import DriftTracker
-    from video_ai.court import Court
-
     started = time.perf_counter()
     dataset = context.dataset
     entry = context.set_entry(rally['set'])
@@ -323,11 +360,7 @@ def run_rally(
     calibration = entry.get('court_calibration')
     if not calibration:
         raise ValueError(f'{rally["rally_id"]}: the set has no court_calibration')
-    try:
-        court, drift = DriftTracker(video, calibration).court_at(rally['start'])
-    except ValueError as exc:
-        log(f'  drift correction failed ({exc}); using the set calibration')
-        court, drift = Court(calibration), {'correlation': 0.0}
+    court, drift = ensure_drift(dataset, rally, video, calibration, redetect, work_dir, log)
     priors = context.priors(rally['set'], rally['rally'])
     own_side = own_side_at(entry, rally['start'])
     reads = None

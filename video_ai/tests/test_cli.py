@@ -106,3 +106,18 @@ def test_run_rallies_rejects_bad_decoder_params_before_touching_video(
     sample = tmp_path / 'missing.json'
     assert main(['run-rallies', '--sample', str(sample), '--param', param]) == 1
     assert text in capsys.readouterr().err
+
+
+def test_camera_check_reports_each_calibrated_set(capsys):
+    args = ['camera-check', '--dataset', 'nova/atlas-chapalita-cup-2026']
+    assert main([*args, '--match', '04_cuervas']) == 0
+    out = capsys.readouterr().out
+    assert 'focal: ' in out and '(estimate)' in out
+    assert [line.split(':')[0] for line in out.splitlines() if line.startswith('set ')] == [
+        'set 1',
+        'set 2',
+        'set 3',
+    ]
+    # No calibrated set yet: no focal length, exit 1.
+    assert main([*args, '--match', '07_omega']) == 1
+    assert 'no focal length' in capsys.readouterr().out
