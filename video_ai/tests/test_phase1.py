@@ -5,6 +5,8 @@ import math
 import pytest
 
 from video_ai.phase1 import (
+    base_likelihood,
+    base_spots,
     commit_identity,
     decode_sequence,
     find_serve,
@@ -14,7 +16,7 @@ from video_ai.phase1 import (
     pin_identities,
     track_reads,
 )
-from video_ai.pipeline import assisted_priors
+from video_ai.pipeline import assisted_priors, set_roles
 
 P = params_with()
 ON_COURT = ['2', '5', '7', '11', '12', '13']
@@ -92,6 +94,36 @@ def test_identify_uses_role_priors_and_lets_consistent_reads_overrule_carried_id
     assert ranked[0][0] == '12'
     ranked = identify({'touch_index': 1}, ('12', 0.9), ON_COURT, [], '12', P, {'7': 0.8})
     assert ranked[0][0] == '7'
+
+
+ROLES = {'2': 'OH', '5': 'OH', '7': 'OPP', '12': 'S', '13': 'MB', '22': 'MB'}
+LINEUP = {'1': '13', '2': '2', '3': '7', '4': '22', '5': '5', '6': '12'}
+
+
+@pytest.mark.parametrize(
+    ('where', 'expected'),
+    [((1.5, 7.0), '2'), ((1.5, 2.5), '5'), ((4.5, 7.5), '22'), ((7.5, 2.0), '12')],
+)
+def test_base_lanes_favour_the_player_whose_role_and_row_fit_the_touch(where, expected):
+    on_court = sorted(LINEUP.values())
+    base = base_likelihood(where, base_spots(LINEUP, ROLES), on_court, P)
+    assert max(base, key=base.get) == expected
+    assert min(base.values()) >= 1.0 - P['base_weight']
+    ranked = identify({'touch_index': 1}, None, on_court, [], '12', P, None, base)
+    assert ranked[0][0] == expected
+
+
+def test_base_lanes_are_off_without_weight_position_or_roles():
+    spots = base_spots(LINEUP, ROLES)
+    on_court = sorted(LINEUP.values())
+    assert base_likelihood((1.5, 7.0), spots, on_court, params_with({'base_weight': 0})) is None
+    assert base_likelihood(None, spots, on_court, P) is None
+    assert base_spots(LINEUP, {}) == {}
+
+
+def test_set_roles_reads_role_overrides_per_set():
+    log = '3S+ @won\n@set: 25-20\n---\n@role: 2=S, 12=MB\n3S- @lost\n@set: 20-25\n'
+    assert set_roles(log) == {1: {}, 2: {'2': 'S', '12': 'MB'}}
 
 
 @pytest.mark.parametrize(

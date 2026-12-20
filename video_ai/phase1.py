@@ -42,7 +42,7 @@ import math
 from video_ai.court import CENTER_Y_M, COURT_LENGTH_M, COURT_WIDTH_M, side_of
 from video_ai.tracking import track_players
 
-DECODER_VERSION = '0.2.0'
+DECODER_VERSION = '0.3.0'
 DEFAULT_PARAMS = {
     # touch peaks
     'smooth_s': 0.17,
@@ -95,6 +95,10 @@ DEFAULT_PARAMS = {
     'id_cross_decay': 0.85,
     'setter_prior': 0.65,
     'front_row_prior': 0.75,
+    # base lanes after the serve (``BASE_LANES``); 0 turns the prior off
+    'base_weight': 0.9,
+    'base_lane_sigma_m': 1.0,
+    'base_row_sigma_m': 2.5,
     'max_candidates': 3,
     # jersey reads (optional, ``jersey.py``)
     'ocr_min_logp': -6.0,
@@ -131,6 +135,9 @@ POSITION_CENTERS = {
 FRONT_BACK_PAIRS = (('4', '5'), ('3', '6'), ('2', '1'))
 LEFT_RIGHT_PAIRS = (('4', '3'), ('3', '2'), ('5', '6'), ('6', '1'))
 FRONT_ROW = ('2', '3', '4')
+# Base lanes after the serve, across in the team's frame: setter and opposite on the right,
+# middles in the middle, outsides on the left, in both rows (owner's system; no libero).
+BASE_LANES = {'S': 7.5, 'OPP': 7.5, 'MB': 4.5, 'OH': 1.5}
 CENTER_WEIGHT = 0.5
 OVERLAP_WEIGHT = 3.0
 OVERLAP_TOL_M = 0.3
@@ -870,12 +877,61 @@ def pin_identities(identity, votes, allowed, params):
     return updated
 
 
-def identify(contact, known, on_court, front_row, setter, params, reads=None):
+def base_spots(positions, roles):
+    """Each on-court jersey's base spot ``(across, depth)`` in the team's frame.
+
+    The lane comes from the player's role (``BASE_LANES``), the row from the rotation
+    (positions 2-4 play in front).
+
+    Args:
+        positions (dict): Court position -> jersey (``rotation.analyze_set`` row).
+        roles (dict): Jersey -> role (roster position with per-set ``@role:`` overrides).
+
+    Returns:
+        dict: ``jersey -> (across, depth)`` for jerseys whose role has a lane.
+    """
+    spots = {}
+    for position, jersey in positions.items():
+        lane = BASE_LANES.get((roles.get(jersey) or '').upper()) if jersey else None
+        if lane is not None:
+            row = '3' if position in FRONT_ROW else '6'
+            spots[jersey] = (lane, POSITION_CENTERS[row][1])
+    return spots
+
+
+def base_likelihood(where, spots, on_court, params):
+    """How well a touch at ``where`` (team frame) fits each jersey's base spot.
+
+    Returns ``(1 - base_weight) + base_weight * fit`` per on-court jersey, ``fit`` being a
+    Gaussian of the distance to the spot relative to the best-fitting jersey, so the factor
+    stays in ``[1 - base_weight, 1]``; None when the prior is off or nothing fits.
+    """
+    weight = params['base_weight']
+    if weight <= 0 or where is None or not spots:
+        return None
+    across, depth = where
+    fit = {}
+    for jersey in on_court:
+        if jersey not in spots:
+            continue
+        lane, row = spots[jersey]
+        d2 = ((across - lane) / params['base_lane_sigma_m']) ** 2 + (
+            (depth - row) / params['base_row_sigma_m']
+        ) ** 2
+        fit[jersey] = math.exp(-0.5 * d2)
+    top = max(fit.values(), default=0.0)
+    if top <= 0:
+        return None
+    return {j: (1.0 - weight) + weight * fit.get(j, 0.0) / top for j in on_court}
+
+
+def identify(contact, known, on_court, front_row, setter, params, reads=None, base=None):
     """Jersey scores for one own-team contact.
 
     Combines the carried identity ``known`` (``(jersey, confidence)`` or None) with role
-    priors (the setter for second touches, the front row for third touches) and, when given,
-    the jersey-read posterior of the contact's own track (``reads``, jersey -> probability).
+    priors (the setter for second touches, the front row for third touches), the base-lane
+    fit ``base`` (``base_likelihood``, jersey -> factor) and, when given, the jersey-read
+    posterior of the contact's own track (``reads``, jersey -> probability).
 
     Returns:
         list[tuple[str, float]]: ``(jersey, probability)`` sorted, highest first.
@@ -900,6 +956,8 @@ def identify(contact, known, on_court, front_row, setter, params, reads=None):
         likelihood = {j: (conf if j == jersey else rest) for j in on_court}
     else:
         likelihood = {j: 1.0 for j in on_court}
+    if base:
+        likelihood = {j: likelihood[j] * base.get(j, 1.0) for j in on_court}
     if reads:
         floor, power = params['ocr_floor'], params['ocr_power']
         likelihood = {j: likelihood[j] * (floor + reads.get(j, 0.0)) ** power for j in on_court}
@@ -954,7 +1012,9 @@ def decode_rally(
         rotation_row (dict | None): ``rotation.analyze_set`` row (``serving``, ``server``,
             ``positions``); None disables the serve and identity priors.
         own_side (str): 'near' or 'far' at the rally.
-        roster_positions (dict): Jersey -> roster position (``team.json``), for the setter.
+        roster_positions (dict): Jersey -> role for this set (``team.json`` positions with the
+            set's ``@role:`` overrides, ``MatchContext.roles``): picks the setter and the
+            base lanes (``BASE_LANES``).
         drift (dict | None): ``camera.DriftTracker`` info (``correlation``).
         params (dict | None): Decoder parameters (``params_with``).
         jersey_reads (dict | None): A ``jersey.read_rally`` document for these detections.
@@ -1007,6 +1067,7 @@ def decode_rally(
     on_court = sorted({j for j in positions.values() if j}, key=lambda j: (len(j), j))
     front_row = [positions[p] for p in FRONT_ROW if positions.get(p)]
     setter = next((j for j in on_court if (roster_positions.get(j) or '').upper() == 'S'), None)
+    spots = base_spots(positions, roster_positions)
     identity, carried = {}, {}
     per_track = track_reads(frames, (jersey_reads or {}).get('reads'), fps, params)
     anchor = serve if serve is not None else next((c for c in path if c.get('i') is not None), None)
@@ -1033,8 +1094,13 @@ def decode_rally(
     )
     threshold = params['review_threshold']
     contacts = []
+    own_possessions, last_team = 0, None
     for cand in path:
         team = cand['team']
+        if team == 'own' and last_team != 'own':
+            own_possessions += 1
+        if team != 'unknown':
+            last_team = team
         contact_conf = _clamp(cand['score'], 0.0, 1.0)
         jersey, id_conf, candidates_out = None, None, []
         reasons = []
@@ -1046,7 +1112,12 @@ def decode_rally(
             else:
                 known = carried.get((cand['i'], cand['tid']))
                 reads = jersey_votes(per_track.get(cand['tid']), cand['t'], params)
-                ranked = identify(cand, known, on_court, front_row, setter, params, reads)
+                # Players reach their base lanes once the serve is away: at once when we
+                # serve, after our first attack when we receive.
+                in_base = serving == 'own' or own_possessions >= 2
+                where = _team_coords(cand['pos'], own_side) if cand.get('pos') else None
+                base = base_likelihood(where, spots, on_court, params) if in_base else None
+                ranked = identify(cand, known, on_court, front_row, setter, params, reads, base)
                 unread = reads is None
             jersey, id_conf, reasons = commit_identity(ranked, unread, params)
             candidates_out = [

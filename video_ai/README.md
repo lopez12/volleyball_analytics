@@ -80,6 +80,20 @@ Each profile also names its contact and jersey models (ids from `models.json`), 
 machine can get a bigger model by adding a profile; nothing else changes. `env` prints the
 resolved profile and whether each model file is present and verified.
 
+A GPU makes runs faster, not more accurate: both profiles run the same models, and a test rally
+gave the same number of contacts with both. Measured on a laptop with an NVIDIA T1200 (4 GB) and
+Intel UHD graphics (`onnxruntime-directml`, 270 frames of 1280x720):
+
+| Provider | Contact model | Number reader |
+| --- | --- | --- |
+| CPU | 38 fps | 4.9 ms per crop |
+| DirectML, NVIDIA T1200 (the default adapter) | 118 fps | 28.8 ms per crop |
+| DirectML, Intel UHD (`device_id` 0) | 28 fps | 39.5 ms per crop |
+
+One 26 s rally window end to end took 38.9 s with `cpu` and 24.5 s with `gpu`. The number and
+name reader always runs on the CPU (number crops vary in width, which is slow on DirectML). A
+stronger GPU pays off for whole sets and for fine-tuning models on reviewed rallies.
+
 ## Commands
 
 Run from the repository root. Commands that only read logs and JSON work with the system Python;
@@ -117,7 +131,7 @@ scores, the deciding set's side switch); a person fills in the rest:
 | --- | --- |
 | `own_team.jersey_color`, `secondary_color`, `libero_color` | `#rrggbb`, documentation of our kit |
 | `own_team.number_color` | `#rrggbb` of our jersey numbers **as they appear on camera**; turns on jersey reading (Nova's gold numbers measure `#bcbe64`) |
-| `own_team.shirt_names` | optional, jersey → the name **printed on the back of the shirt** (e.g. `"5": "Medina"`), which can differ from the `team.json` name (`Eva`); read with the numbers. Accents and case are ignored. Leave out players whose printed name is unknown |
+| `own_team.shirt_names` | optional, jersey → the name **printed on the back of the shirt** (e.g. `"5": "MEDINA"`), which can differ from the `team.json` name; read with the numbers. Accents and case are ignored. Leave out players whose printed name is unknown |
 | `opponent.name`, `jersey_color`, `secondary_color` | the opponent's kit |
 | `*.description` | free text, e.g. "black with golden stripes and numbers; no libero" |
 | `sets[].video_file` | file name, looked up beside the manifest, then in `video_ai/videos/` (the tool never downloads) |
@@ -200,8 +214,14 @@ frame by frame.
    rally's play tokens are never read; only `compare-rallies` uses them afterwards. The server
    comes from the rotation. Other own touches combine the formation at the serve, an identity
    carried along each player track, role priors (setter on second touches, front row on third
-   touches) and **jersey-number reads**: a text recognizer reads crops of the number color on
-   each own player box, scored only against the roster's numbers (`13` vs `11`, `2` vs `02`).
+   touches), **base lanes** and **jersey-number reads**. Roles are the `team.json` positions with
+   the set's `@role:` lines on top. Base lanes follow the team's system: once we are in base (from
+   our serve, or from our second possession when we receive) the setter and opposite stand on the
+   right, the middles in the middle and the outsides on the left, the rotation's front row near the
+   net. A touch's court position is scored against each player's spot (`base_weight` 0.9,
+   `base_lane_sigma_m` 1.0, `base_row_sigma_m` 2.5). The number reader reads crops of the number
+   color on each own player box, scored only against the roster's numbers (`13` vs `11`, `2` vs
+   `02`).
    When the manifest lists `shirt_names`, the band of letters above a back number is read too
    and scored only against those names, whole or in part (`VALE…`, `…AYU`). A fragment that
    fits several names (`SA` starts SARI, SAYU and SALCEDO) does not count, and letters that fit
@@ -213,33 +233,57 @@ frame by frame.
 
 All decoder numbers are in `phase1.DEFAULT_PARAMS`; `run-rallies --param` overrides them.
 
-## Current results (tune sample, not an evaluation)
+## Current results (tune samples, not an evaluation)
 
-Tune sample `phase1-tune-seed101` (10 development rallies), `gpu` profile. The "gold" rows use
-the contacts of 4 of those rallies, checked frame by frame and corrected after the team owner's
-review (not yet a committed gold clip); the other rows compare against the human log. The
-Phase 1 targets are not met yet.
+Tune samples `phase1-tune-seed101` (10 development rallies) and `phase1-tune-seed202` (20 rallies
+of 01, 03 and 04), `gpu` profile. The "gold" rows use the contacts of 4 seed-101 rallies, checked
+frame by frame and corrected after the team owner's review (not yet a committed gold clip); the
+other rows align our touches with the human log's 102 own touches, in order. "Before" is decoder
+0.2.0; "now" (0.3.0) adds the `@role:` roles and base lanes. The Phase 1 targets are not met yet.
 
-| Metric | Result | Target (#72) |
-| --- | --- | --- |
-| Contact precision / recall / F1 (gold) | 0.62 / 0.91 / 0.74 | F1 ≥ 0.80 |
-| Top-1 jersey on own touches (gold) | 8/15 (0.53); 3/15 without number reads | ≥ 0.85 |
-| Wrong identities flagged for review | 13 of 15 (87%) | ≥ 90% |
-| Own-touch jerseys matching the log, in order | 11/29 | — |
-| Rallies with the logged own-touch count | 3/10 | — |
+| Metric | Before | Now | Target (#72) |
+| --- | --- | --- | --- |
+| Contact precision / recall / F1 (gold) | 0.62 / 0.91 / 0.74 | same | F1 ≥ 0.80 |
+| Top-1 jersey on own touches (gold) | 8/15 | 9/15 (0.60) | ≥ 0.85 |
+| … without number reads | 3/15 | 5/15 | — |
+| Log touches with the logged jersey | 39 | 47 | — |
+| … of them not flagged for review | 20 | 19 | — |
+| Log touches with another jersey (flagged) | 19 (12) | 23 (15) | ≥ 90% flagged |
+| Log touches with no jersey (flagged) | 32 | 20 | — |
+| Log touches missed / extra own touches | 12 / 38 | same | — |
+| Rallies with the logged own-touch count | 9/30 | same | — |
 
-With cached detections a rally takes about 2 s (decoding plus its review sheet). Reading numbers
-and names again (after new detections, a new number color or new names) took 76 s for the 10
-rallies.
+The base lanes mostly name touches that stay flagged for review: net 12 fewer unnamed touches,
+8 more with the logged jersey and 4 more with another. The unflagged answers barely change.
+Without number reads, the logged jersey goes from 30 to 37 of 102.
 
-**Shirt names** leave every row above unchanged. They are read correctly: on the same player
+With cached detections a rally takes about 2 s (decoding plus its review sheet). The whole
+20-rally sample, detections and reads included, took 358 s with the `gpu` profile.
+
+**Tried and dropped** (measured on the same 30 rallies, no gain):
+
+- *Track-level reads.* Of the 51 log touches where we named nobody or another player, the
+  touching track's reads over the whole rally named another jersey in 27 and nothing in 21; they
+  named the logged player in only 3. Re-pinning a track's identity from its confident reads
+  gave 38–39 matches (thresholds 0.4–0.7), no better than without it.
+- *Team by shirt color.* The share of gold pixels on the torso overlaps between Nova and the
+  opponents on the same side (01: a tenth of Nova's near-side tracks score below 0.004, a tenth
+  of Atlas A's near-side tracks above 0.007) and is about 0 on the far side (04 set 3: Nova's
+  median 0.000).
+- *An "ambiguous touch" flag* when another own player is next to the ball: another own box
+  within 0.6 box heights fired on 17 of 51 wrong or unnamed touches and on 20 of 38 right ones.
+
+**Shirt names** leave the rows above unchanged. They are read correctly: on the same player
 track, 79 of 87 confident name reads agree with the number reads, and 7 of the 8 disagreements
 are VALENCIA on #22, whose half-hidden number read as `2`. Names only adjust confidences, e.g.
-#22's attack in 03 set 2 rally 34 rises from 0.80 to 0.83. The remaining identity errors are
-not reading errors: the touch is given to the wrong player track (a neighbour's, e.g. #5's
-track for #8's dig in 03 set 2 rally 34, or the player who only moved for the ball), or the
-name and number are hidden (by hair, an arm or another player). Short names (GIO, GIS) count
-only when read whole, because their fragments fit other names.
+#22's attack in 03 set 2 rally 34 rises from 0.80 to 0.83. Short names (GIO, GIS) count only
+when read whole, because their fragments fit other names.
+
+The remaining identity errors are not reading errors: the touch is given to the wrong player
+track (a neighbour's, e.g. #5's track for #8's dig in 03 set 2 rally 34, or the player who only
+moved for the ball), or the name and number are hidden (by hair, an arm or another player) or
+too small to read on the far side. The next lever is the ball path of Phase 2: the player whose
+box the ball changes direction at.
 
 ## Known limits
 

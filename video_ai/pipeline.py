@@ -19,7 +19,7 @@ a machine without the video extras.
 import time
 from pathlib import Path
 
-from analytics import load_team_config
+from analytics import load_team_config, parse_log
 from video_ai.common import (
     WORK_DIR,
     dataset_dir,
@@ -83,6 +83,14 @@ def assisted_priors(rows, number):
     return {'serving': serving, 'server': server, 'positions': positions}
 
 
+def set_roles(log_text):
+    """Per-set ``@role:`` overrides of a match log: ``{set number: {jersey: role}}``."""
+    return {
+        replay_set['number']: dict(replay_set['source'].get('roles') or {})
+        for replay_set in parse_log(log_text)['replay']['sets']
+    }
+
+
 class MatchContext:
     """Per-match data shared by the rallies of a run (manifest, rotation, roster)."""
 
@@ -97,8 +105,13 @@ class MatchContext:
         self.base_dir = path.parent
         log_text = match_log_path(dataset, match_file, teams_dir).read_text(encoding='utf-8')
         self.rotation = analyze_match(log_text, manifest)
+        self.set_roles = set_roles(log_text)
         config = load_team_config(dataset_dir(dataset, teams_dir) / 'team.json')
         self.roster_positions = dict(config['positions'])
+
+    def roles(self, set_index):
+        """Jersey -> role for one set: roster positions with the set's ``@role:`` overrides."""
+        return {**self.roster_positions, **self.set_roles.get(set_index, {})}
 
     def set_entry(self, set_index):
         entry = get_set(self.manifest, set_index)
@@ -328,7 +341,7 @@ def run_rally(
         rally,
         priors,
         own_side,
-        context.roster_positions,
+        context.roles(rally['set']),
         drift,
         params,
         reads,
