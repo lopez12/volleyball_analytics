@@ -117,7 +117,7 @@ scores, the deciding set's side switch); a person fills in the rest:
 | --- | --- |
 | `own_team.jersey_color`, `secondary_color`, `libero_color` | `#rrggbb`, documentation of our kit |
 | `own_team.number_color` | `#rrggbb` of our jersey numbers **as they appear on camera**; turns on jersey reading (Nova's gold numbers measure `#bcbe64`) |
-| `own_team.shirt_names` | optional, jersey → the name **printed on the back of the shirt** (e.g. `"11": "Chacón"`), not the `team.json` name; read with the numbers. Accents and case are ignored. Leave out players whose printed name is unknown |
+| `own_team.shirt_names` | optional, jersey → the name **printed on the back of the shirt** (e.g. `"5": "Medina"`), which can differ from the `team.json` name (`Eva`); read with the numbers. Accents and case are ignored. Leave out players whose printed name is unknown |
 | `opponent.name`, `jersey_color`, `secondary_color` | the opponent's kit |
 | `*.description` | free text, e.g. "black with golden stripes and numbers; no libero" |
 | `sets[].video_file` | file name, looked up beside the manifest, then in `video_ai/videos/` (the tool never downloads) |
@@ -233,11 +233,13 @@ and names again (after new detections, a new number color or new names) took 76 
 rallies.
 
 **Shirt names** leave every row above unchanged. They are read correctly: on the same player
-track, 80 of 88 confident name reads agree with the number reads, and 7 of the 8 disagreements
+track, 79 of 87 confident name reads agree with the number reads, and 7 of the 8 disagreements
 are VALENCIA on #22, whose half-hidden number read as `2`. Names only adjust confidences, e.g.
-#22's attack in 03 set 2 rally 34 rises from 0.80 to 0.85. The remaining identity errors are
-not reading errors: the touch is given to the wrong player track (a neighbour's or the player
-who only moved for the ball), the player's printed name is not listed, or the player is hidden.
+#22's attack in 03 set 2 rally 34 rises from 0.80 to 0.83. The remaining identity errors are
+not reading errors: the touch is given to the wrong player track (a neighbour's, e.g. #5's
+track for #8's dig in 03 set 2 rally 34, or the player who only moved for the ball), or the
+name and number are hidden (by hair, an arm or another player). Short names (GIO, GIS) count
+only when read whole, because their fragments fit other names.
 
 ## Known limits
 
