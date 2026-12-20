@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "dataset": "nova/atlas-chapalita-cup-2026",
+  "match_file": "08_cedi",
+  "date": "2026-11-17",
+  "own_team": {
+    "jersey_color": "#000000",
+    "secondary_color": "#d4af37",
+    "libero_color": null,
+    "number_color": "#bcbe64",
+    "shirt_names": {
+      "2": "SARI",
+      "5": "MEDINA",
+      "7": "GIO",
+      "8": "GIS",
+      "11": "CHACON",
+      "12": "SALCEDO",
+      "13": "SAYU",
+      "18": "YURIS",
+      "22": "VALENCIA"
+    },
+    "description": "black with golden stripes and numbers; no libero"
+  },
+  "opponent": {
+    "name": "Cedi",
+    "jersey_color": "#000000",
+    "secondary_color": null,
+    "description": "black"
+  },
+  "net_height_m": null,
+  "sets": [
+    {
+      "index": 1,
+      "video_file": null,
+      "youtube_url": "https://youtu.be/o2poBosLOKA",
+      "t_offset_s": 0.0,
+      "own_side_at_start": "near",
+      "side_changes": [],
+      "start_lineup": {
+        "1": "11",
+        "2": "2",
+        "3": "7",
+        "4": "13",
+        "5": "5",
+        "6": "12"
+      },
+      "liberos": [],
+      "final_score": "18-25",
+      "start_score": "0-0"
+    },
+    {
+      "index": 2,
+      "video_file": null,
+      "youtube_url": "https://youtu.be/nsJVSz84V1Q",
+      "t_offset_s": 0.0,
+      "own_side_at_start": "near",
+      "side_changes": [],
+      "start_lineup": {
+        "1": "13",
+        "2": "12",
+        "3": "2",
+        "4": "11",
+        "5": "7",
+        "6": "8"
+      },
+      "liberos": [],
+      "final_score": "25-18",
+      "start_score": "0-1"
+    },
+    {
+      "index": 3,
+      "video_file": null,
+      "youtube_url": "https://youtu.be/4lbtHIDzTAc",
+      "t_offset_s": 0.0,
+      "own_side_at_start": "near",
+      "side_changes": [
+        162.4
+      ],
+      "start_lineup": {
+        "1": "5",
+        "2": "11",
+        "3": "12",
+        "4": "2",
+        "5": "22",
+        "6": "7"
+      },
+      "liberos": [],
+      "final_score": "15-12",
+      "start_score": "6-3"
+    }
+  ]
+}

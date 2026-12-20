@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "dataset": "nova/atlas-chapalita-cup-2026",
+  "match_file": "05_atlas_b",
+  "date": "2026-10-27",
+  "own_team": {
+    "jersey_color": "#000000",
+    "secondary_color": "#d4af37",
+    "libero_color": null,
+    "number_color": "#bcbe64",
+    "shirt_names": {
+      "2": "SARI",
+      "5": "MEDINA",
+      "7": "GIO",
+      "8": "GIS",
+      "11": "CHACON",
+      "12": "SALCEDO",
+      "13": "SAYU",
+      "18": "YURIS",
+      "22": "VALENCIA"
+    },
+    "description": "black with golden stripes and numbers; no libero"
+  },
+  "opponent": {
+    "name": "Atlas B",
+    "jersey_color": "#000000",
+    "secondary_color": "#c62828",
+    "description": "black with red"
+  },
+  "net_height_m": null,
+  "sets": [
+    {
+      "index": 1,
+      "video_file": null,
+      "youtube_url": "https://youtu.be/Uw9wlc-3WYg",
+      "t_offset_s": 0.0,
+      "own_side_at_start": "near",
+      "side_changes": [],
+      "start_lineup": {
+        "1": "13",
+        "2": "2",
+        "3": "7",
+        "4": "11",
+        "5": "5",
+        "6": "12"
+      },
+      "liberos": [],
+      "final_score": "25-6",
+      "start_score": "0-0"
+    },
+    {
+      "index": 2,
+      "video_file": null,
+      "youtube_url": "https://youtu.be/URXtVfunSn4",
+      "t_offset_s": 0.0,
+      "own_side_at_start": "near",
+      "side_changes": [],
+      "start_lineup": {
+        "1": "12",
+        "2": "13",
+        "3": "8",
+        "4": "7",
+        "5": "22",
+        "6": "5"
+      },
+      "liberos": [],
+      "final_score": "25-17",
+      "start_score": "0-0"
+    }
+  ]
+}

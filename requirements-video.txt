@@ -1,0 +1,10 @@
+# Optional dependencies of the video pipeline (video_ai/, Video AI epic #71).
+# The site generator and validate_logs.py never import these; install them in a separate
+# virtual environment:  python -m venv .venv-video && .venv-video/Scripts/pip install -r requirements-video.txt
+numpy>=1.26
+opencv-python-headless>=4.9
+# Pick exactly ONE onnxruntime build for the machine (see video_ai/README.md, "Machine profiles"):
+#   CPU only (any OS):            onnxruntime>=1.18
+#   Windows, any DirectX 12 GPU:  onnxruntime-directml>=1.18
+#   NVIDIA GPU with CUDA 12:      onnxruntime-gpu>=1.18
+onnxruntime>=1.18

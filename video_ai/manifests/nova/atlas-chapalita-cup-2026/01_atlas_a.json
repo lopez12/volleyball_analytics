@@ -1,0 +1,169 @@
+{
+  "schema_version": 1,
+  "dataset": "nova/atlas-chapalita-cup-2026",
+  "match_file": "01_atlas_a",
+  "date": "2026-09-29",
+  "own_team": {
+    "jersey_color": "#000000",
+    "secondary_color": "#d4af37",
+    "libero_color": null,
+    "number_color": "#bcbe64",
+    "shirt_names": {
+      "2": "SARI",
+      "5": "MEDINA",
+      "7": "GIO",
+      "8": "GIS",
+      "11": "CHACON",
+      "12": "SALCEDO",
+      "13": "SAYU",
+      "18": "YURIS",
+      "22": "VALENCIA"
+    },
+    "description": "black with golden stripes and numbers; no libero"
+  },
+  "opponent": {
+    "name": "Atlas A",
+    "jersey_color": "#000000",
+    "secondary_color": "#c62828",
+    "description": "black with red"
+  },
+  "net_height_m": null,
+  "sets": [
+    {
+      "index": 1,
+      "video_file": "Novas vs Atlas A (primer set).mp4",
+      "youtube_url": "https://youtu.be/Gv8Bra2GlEc",
+      "t_offset_s": 0.0,
+      "own_side_at_start": "near",
+      "side_changes": [],
+      "start_lineup": {
+        "1": "13",
+        "2": "7",
+        "3": "5",
+        "4": "11",
+        "5": "12",
+        "6": "8"
+      },
+      "liberos": [],
+      "final_score": "20-25",
+      "start_score": "0-0",
+      "court_calibration": {
+        "image_size": [
+          1280,
+          720
+        ],
+        "t": 12.2,
+        "points": [
+          {
+            "court": [
+              0.0,
+              0.0
+            ],
+            "image": [
+              -249.5,
+              658.3
+            ]
+          },
+          {
+            "court": [
+              9.0,
+              0.0
+            ],
+            "image": [
+              1808.0,
+              688.9
+            ]
+          },
+          {
+            "court": [
+              0.0,
+              6.0
+            ],
+            "image": [
+              268.6,
+              455.0
+            ]
+          },
+          {
+            "court": [
+              9.0,
+              6.0
+            ],
+            "image": [
+              1178.0,
+              458.0
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "index": 2,
+      "video_file": "Nova vs Atlas A (segundo set).mp4",
+      "youtube_url": "https://youtu.be/XoMZ7SvdLtA",
+      "t_offset_s": 0.0,
+      "own_side_at_start": "far",
+      "side_changes": [],
+      "start_lineup": {
+        "1": "5",
+        "2": "11",
+        "3": "12",
+        "4": "8",
+        "5": "22",
+        "6": "7"
+      },
+      "liberos": [],
+      "final_score": "13-25",
+      "start_score": "4-6",
+      "court_calibration": {
+        "image_size": [
+          1280,
+          720
+        ],
+        "t": 12.6,
+        "points": [
+          {
+            "court": [
+              0.0,
+              0.0
+            ],
+            "image": [
+              -216.7,
+              651.4
+            ]
+          },
+          {
+            "court": [
+              9.0,
+              0.0
+            ],
+            "image": [
+              1859.3,
+              686.2
+            ]
+          },
+          {
+            "court": [
+              0.0,
+              6.0
+            ],
+            "image": [
+              294.5,
+              450.0
+            ]
+          },
+          {
+            "court": [
+              9.0,
+              6.0
+            ],
+            "image": [
+              1209.6,
+              453.1
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

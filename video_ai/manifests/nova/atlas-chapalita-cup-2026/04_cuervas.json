@@ -1,0 +1,239 @@
+{
+  "schema_version": 1,
+  "dataset": "nova/atlas-chapalita-cup-2026",
+  "match_file": "04_cuervas",
+  "date": "2026-10-20",
+  "own_team": {
+    "jersey_color": "#000000",
+    "secondary_color": "#d4af37",
+    "libero_color": null,
+    "number_color": "#bcbe64",
+    "shirt_names": {
+      "2": "SARI",
+      "5": "MEDINA",
+      "7": "GIO",
+      "8": "GIS",
+      "11": "CHACON",
+      "12": "SALCEDO",
+      "13": "SAYU",
+      "18": "YURIS",
+      "22": "VALENCIA"
+    },
+    "description": "black with golden stripes and numbers; no libero"
+  },
+  "opponent": {
+    "name": "Cuervas",
+    "jersey_color": "#808080",
+    "secondary_color": null,
+    "description": "grey"
+  },
+  "net_height_m": null,
+  "sets": [
+    {
+      "index": 1,
+      "video_file": "Novas vs Cuervas (primer set).mp4",
+      "youtube_url": "https://youtu.be/ybO9huSMuQM",
+      "t_offset_s": 0.0,
+      "own_side_at_start": "near",
+      "side_changes": [],
+      "start_lineup": {
+        "1": "11",
+        "2": "7",
+        "3": "5",
+        "4": "22",
+        "5": "12",
+        "6": "8"
+      },
+      "liberos": [],
+      "final_score": "25-22",
+      "start_score": "0-0",
+      "court_calibration": {
+        "image_size": [
+          1280,
+          720
+        ],
+        "t": 14.8,
+        "points": [
+          {
+            "court": [
+              0.0,
+              0.0
+            ],
+            "image": [
+              -273.4,
+              645.8
+            ]
+          },
+          {
+            "court": [
+              9.0,
+              0.0
+            ],
+            "image": [
+              1748.0,
+              647.4
+            ]
+          },
+          {
+            "court": [
+              0.0,
+              6.0
+            ],
+            "image": [
+              245.5,
+              426.0
+            ]
+          },
+          {
+            "court": [
+              9.0,
+              6.0
+            ],
+            "image": [
+              1148.3,
+              416.7
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "index": 2,
+      "video_file": "Nova vs Cuervas (segundo set).mp4",
+      "youtube_url": "https://youtu.be/pqznEBjC8mo",
+      "t_offset_s": 0.0,
+      "own_side_at_start": "near",
+      "side_changes": [],
+      "start_lineup": {
+        "1": "13",
+        "2": "7",
+        "3": "5",
+        "4": "22",
+        "5": "12",
+        "6": "2"
+      },
+      "liberos": [],
+      "final_score": "23-25",
+      "start_score": "7-5",
+      "court_calibration": {
+        "image_size": [
+          1280,
+          720
+        ],
+        "t": 17.6,
+        "points": [
+          {
+            "court": [
+              0.0,
+              0.0
+            ],
+            "image": [
+              -333.9,
+              544.7
+            ]
+          },
+          {
+            "court": [
+              9.0,
+              0.0
+            ],
+            "image": [
+              1656.0,
+              552.5
+            ]
+          },
+          {
+            "court": [
+              0.0,
+              6.0
+            ],
+            "image": [
+              200.7,
+              348.2
+            ]
+          },
+          {
+            "court": [
+              9.0,
+              6.0
+            ],
+            "image": [
+              1096.4,
+              351.4
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "index": 3,
+      "video_file": "Nova vs Cuervas (tercer set).mp4",
+      "youtube_url": "https://youtu.be/vmP2DjWsocc",
+      "t_offset_s": 0.0,
+      "own_side_at_start": "near",
+      "side_changes": [
+        455.4
+      ],
+      "start_lineup": {
+        "1": "11",
+        "2": "7",
+        "3": "5",
+        "4": "22",
+        "5": "12",
+        "6": "8"
+      },
+      "liberos": [],
+      "final_score": "15-12",
+      "start_score": "0-0",
+      "court_calibration": {
+        "image_size": [
+          1280,
+          720
+        ],
+        "t": 13.7,
+        "points": [
+          {
+            "court": [
+              0.0,
+              0.0
+            ],
+            "image": [
+              -337.2,
+              528.5
+            ]
+          },
+          {
+            "court": [
+              9.0,
+              0.0
+            ],
+            "image": [
+              1654.8,
+              531.6
+            ]
+          },
+          {
+            "court": [
+              0.0,
+              6.0
+            ],
+            "image": [
+              192.3,
+              333.0
+            ]
+          },
+          {
+            "court": [
+              9.0,
+              6.0
+            ],
+            "image": [
+              1091.9,
+              333.0
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "models": {
+    "ravel-vb-013": {
+      "role": "players_ball_touch",
+      "description": "RAVEL-VB-013-9f: player boxes, ball and a per-player touch probability from 9-frame RGB clips at 640x360.",
+      "license": "MIT",
+      "source": "https://github.com/asigatchov/fast-volleyball-tracking-inference",
+      "revision": "c3864156a4dfbd5af3f00f427ab0fc4bfe7af5b5",
+      "files": [
+        {
+          "name": "RAVEL-VB-013-9f.onnx",
+          "url": "https://raw.githubusercontent.com/asigatchov/fast-volleyball-tracking-inference/c3864156a4dfbd5af3f00f427ab0fc4bfe7af5b5/models/RAVEL-VB-013-9f.onnx",
+          "sha256": "f67a693ba2defee7ff245aef738c7f958b0bcf8a51680be3f5494c7aa904e340",
+          "size": 8651596
+        },
+        {
+          "name": "RAVEL-VB-013-9f.json",
+          "url": "https://raw.githubusercontent.com/asigatchov/fast-volleyball-tracking-inference/c3864156a4dfbd5af3f00f427ab0fc4bfe7af5b5/models/RAVEL-VB-013-9f.json",
+          "sha256": "7b97f1d3941a2fa057593e7e3e59e09d91931663eac928c6f33f81f6b800cf52",
+          "size": 6272
+        }
+      ]
+    },
+    "pp-ocrv4-rec-en": {
+      "role": "text_recognition",
+      "description": "PaddleOCR PP-OCRv4 English mobile text-line recognizer (CTC, character list in the ONNX metadata), as converted by RapidOCR. Used as a closed-set jersey-number reader.",
+      "license": "Apache-2.0",
+      "source": "https://github.com/RapidAI/RapidOCR (python/rapidocr/default_models.yaml, v3.10.0)",
+      "revision": "v3.10.0",
+      "files": [
+        {
+          "name": "en_PP-OCRv4_rec_mobile.onnx",
+          "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/rec/en_PP-OCRv4_rec_mobile.onnx",
+          "sha256": "e8770c967605983d1570cdf5352041dfb68fa0c21664f49f47b155abd3e0e318",
+          "size": 7653044
+        }
+      ]
+    }
+  }
+}

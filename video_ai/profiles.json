@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "default": "auto",
+  "auto": [
+    ["CUDAExecutionProvider", "gpu"],
+    ["DmlExecutionProvider", "gpu"],
+    ["CPUExecutionProvider", "cpu"]
+  ],
+  "profiles": {
+    "cpu-low": {
+      "description": "Slow or shared CPU: every second frame (about half the time, coarser contact timing).",
+      "providers": ["CPUExecutionProvider"],
+      "threads": 0,
+      "frame_step": 2,
+      "contact_model": "ravel-vb-013",
+      "jersey_model": "pp-ocrv4-rec-en"
+    },
+    "cpu": {
+      "description": "Any modern CPU: every frame (about 40 fps on an 8-core laptop).",
+      "providers": ["CPUExecutionProvider"],
+      "threads": 0,
+      "frame_step": 1,
+      "contact_model": "ravel-vb-013",
+      "jersey_model": "pp-ocrv4-rec-en"
+    },
+    "gpu": {
+      "description": "NVIDIA GPU (onnxruntime-gpu, CUDA) or any DirectX 12 GPU on Windows (onnxruntime-directml): every frame.",
+      "providers": ["CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"],
+      "threads": 0,
+      "frame_step": 1,
+      "contact_model": "ravel-vb-013",
+      "jersey_model": "pp-ocrv4-rec-en"
+    }
+  }
+}
