@@ -66,6 +66,69 @@ def test_detection_and_identity_metrics():
         evaluate_contacts(gold, {**doc, 'set_index': 3})
 
 
+def test_wrong_team_on_an_own_contact_is_wrong_not_abstained():
+    gold = [
+        {'line': 2, 'set': 1, 't': 10.0, 'team': 'own', 'jersey': '2'},
+        {'line': 3, 'set': 1, 't': 12.0, 'team': 'own', 'jersey': '5'},
+        {'line': 4, 'set': 1, 't': 14.0, 'team': 'own', 'jersey': '8'},
+        {'line': 5, 'set': 1, 't': 16.0, 'team': 'own', 'jersey': '12'},
+        {'line': 6, 'set': 1, 't': 18.0, 'team': 'opponent', 'jersey': None},
+    ]
+    doc = {
+        'set_index': 1,
+        'contacts': [
+            _c(1, 10.0, jersey='2'),
+            _c(2, 12.0),
+            _c(3, 14.0, team='opponent'),
+            _c(4, 16.0, team='unknown', needs_review=True),
+            _c(5, 18.0, jersey='7'),
+        ],
+    }
+    ident = evaluate_contacts(gold, doc)['identity']
+    assert (ident['matched'], ident['matched_own']) == (5, 4)
+    assert ident['team_accuracy'] == 0.4
+    assert ident['committed_jersey_accuracy'] == 1.0
+    assert ident['abstain_rate'] == 0.25
+    assert ident['own_wrong_team'] == 2
+    assert ident['top1_jersey_accuracy'] == 0.25
+    assert (ident['wrong_identities'], ident['review_coverage']) == (4, 0.25)
+    assert [item['id'] for item in ident['unflagged_wrong']] == [2, 3, 5]
+
+
+def test_f1_comes_from_raw_counts():
+    # One gold contact and six predictions: P 1/6 and R 1 round to an F1 of 0.2858 when it is
+    # computed from the rounded ratios; from the counts it is 2 / 7 = 0.2857.
+    gold = [{'line': 2, 'set': 1, 't': 10.0, 'team': 'own', 'jersey': '2'}]
+    times = (9.1, 9.4, 9.7, 10.0, 10.4, 10.7)
+    doc = {'set_index': 1, 'contacts': [_c(i, t, jersey='2') for i, t in enumerate(times, 1)]}
+    for det in evaluate_contacts(gold, doc)['detection'].values():
+        assert (det['tp'], det['precision'], det['recall'], det['f1']) == (1, 0.1667, 1.0, 0.2857)
+
+    empty = evaluate_contacts(gold, doc, window=(30.0, 40.0))['detection']['0.15']
+    assert (empty['precision'], empty['recall'], empty['f1']) == (None, None, None)
+    no_gold = evaluate_contacts(gold, doc, window=(9.0, 9.5))['detection']['0.15']
+    assert (no_gold['precision'], no_gold['recall'], no_gold['f1']) == (0.0, None, 0.0)
+
+
+@pytest.mark.parametrize('window', [(20.0, 10.0), (float('nan'), 10.0)])
+def test_evaluate_contacts_rejects_a_reversed_window(window):
+    gold = [{'line': 2, 'set': 1, 't': 10.0, 'team': 'own', 'jersey': '2'}]
+    with pytest.raises(ValueError, match='is after its end'):
+        evaluate_contacts(gold, {'set_index': 1, 'contacts': []}, window=window)
+
+
+def test_load_gold_accepts_an_excel_bom(tmp_path):
+    path = tmp_path / 'clip.csv'
+    path.write_text('set,t,team,jersey\n1,10.0,own,2\n1,11.5,opponent,\n', encoding='utf-8-sig')
+    assert path.read_bytes().startswith(b'\xef\xbb\xbf')
+    rows, issues = load_gold(path, ROSTER)
+    assert issues == []
+    assert [(r['t'], r['team'], r['jersey']) for r in rows] == [
+        (10.0, 'own', '2'),
+        (11.5, 'opponent', None),
+    ]
+
+
 def test_load_gold(tmp_path):
     path = tmp_path / 'clip.csv'
     path.write_text(

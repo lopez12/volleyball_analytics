@@ -123,7 +123,12 @@ def check_probe(
         )
     if summary['vfr']:
         issues.append(
-            (INFO, 'vfr', 'variable frame rate: timing uses frame timestamps, not frame/fps')
+            (
+                INFO,
+                'vfr',
+                'variable frame rate: times are computed as frame/fps and may drift slightly; '
+                're-encode at a constant frame rate for exact timing',
+            )
         )
     if not summary['has_audio']:
         issues.append(
@@ -133,8 +138,15 @@ def check_probe(
 
 
 def _run(args):
+    """Run a command and return its stdout as text (undecodable bytes are replaced).
+
+    Raises:
+        ProbeError: The command cannot start or exits with a non-zero status.
+    """
     try:
-        result = subprocess.run(args, capture_output=True, text=True, check=False, encoding='utf-8')
+        result = subprocess.run(
+            args, capture_output=True, text=True, check=False, encoding='utf-8', errors='replace'
+        )
     except OSError as exc:
         raise ProbeError(f'cannot run ffprobe: {exc}') from exc
     if result.returncode != 0:
@@ -146,17 +158,22 @@ def probe_video(path, ffprobe=None):
     """Run ffprobe on a video and return its summary (see ``summarize_probe``).
 
     Raises:
-        ProbeError: ffprobe is missing or the file cannot be read.
+        ProbeError: ffprobe is missing, the file cannot be read or ffprobe's output is not
+            valid JSON.
     """
     ffprobe = ffprobe or shutil.which('ffprobe')
     if not ffprobe:
         raise ProbeError(INSTALL_HINT)
     path = str(path)
-    info = json.loads(
-        _run(
-            [ffprobe, '-v', 'error', '-print_format', 'json', '-show_streams', '-show_format', path]
-        )
+    output = _run(
+        [ffprobe, '-v', 'error', '-print_format', 'json', '-show_streams', '-show_format', path]
     )
+    try:
+        info = json.loads(output)
+    except json.JSONDecodeError as exc:
+        raise ProbeError(f'ffprobe printed invalid JSON for {path}: {exc}') from exc
+    if not isinstance(info, dict):
+        raise ProbeError(f'ffprobe printed unexpected JSON for {path}')
     packets = _run(
         [
             ffprobe,

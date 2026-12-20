@@ -1,9 +1,10 @@
 """Per-rally review sheets: one annotated frame per contact (optional deps: numpy, OpenCV).
 
 A reviewer checks a rally by eye in seconds: each tile is the frame at a contact with the
-chosen player's box (green = own team, red = opponent, grey = unknown), the runner-up
-candidates (thin), the detected ball (magenta circle) and a caption with the time, team,
-jersey and confidences. Flagged contacts get an orange caption.
+chosen player's box (green = own team, red = opponent, grey = unknown), the detected ball
+(magenta circle, when confident) and a caption with the time, team, jersey and confidences;
+an unnamed own touch also lists its candidate jerseys. Flagged contacts get an orange
+caption. ``draw_tile`` can draw extra thin boxes, but the pipeline passes only the chosen one.
 """
 
 from pathlib import Path

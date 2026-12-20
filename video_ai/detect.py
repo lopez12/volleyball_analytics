@@ -18,6 +18,8 @@ Pixel values are in the source video's resolution.
 
 import gzip
 import json
+import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -28,6 +30,9 @@ PLAYER_THRESHOLD = 0.35
 BALL_THRESHOLD = 0.15
 NMS_IOU = 0.5
 MAX_PLAYERS = 16
+# The outputs ``decode_outputs`` reads; the session computes only these.
+REQUIRED_OUTPUTS = ('logits', 'boxes')
+OPTIONAL_OUTPUTS = ('ball_grid', 'ball_size', 'action_logits')
 
 
 def _deps():
@@ -136,7 +141,15 @@ def decode_outputs(outputs, width, height, touch_channel=0):
 
 
 class ContactModel:
-    """A RAVEL-VB release loaded on the providers of a machine profile."""
+    """A RAVEL-VB release loaded on the providers of a machine profile.
+
+    Attributes:
+        providers (list[str]): The session's active providers, in onnxruntime's order.
+        active_provider (str): The provider that runs the model (``providers[0]``), e.g.
+            ``CPUExecutionProvider`` after a silent CUDA fallback.
+        output_names (list[str]): The outputs requested per clip (only those
+            ``decode_outputs`` reads).
+    """
 
     def __init__(self, model_id, providers, threads=0, registry=None, directory=None):
         problems = verify_model(model_id, registry, directory)
@@ -151,11 +164,17 @@ class ContactModel:
         self.channels = int(config['input_channels'])
         self.clip_length = int(config['clip_length'])
         self.input_name = self.metadata.get('input_name', 'frames')
-        self.output_names = list(self.metadata['output_names'])
+        available = list(self.metadata['output_names'])
+        missing = [name for name in REQUIRED_OUTPUTS if name not in available]
+        if missing:
+            raise ValueError(f'{onnx.name}: the model has no {", ".join(missing)} output')
+        used = REQUIRED_OUTPUTS + OPTIONAL_OUTPUTS
+        self.output_names = [name for name in available if name in used]
         names = self.metadata.get('action_names') or []
         self.touch_channel = names.index('Touch') if 'Touch' in names else 0
         self.model_id = model_id
         self.session, self.providers = create_session(onnx, providers, threads)
+        self.active_provider = self.providers[0] if self.providers else 'unknown'
 
     def preprocess(self, frame):
         """BGR frame -> model tensor [C, H, W] in [0, 1] (INTER_AREA when shrinking)."""
@@ -232,10 +251,7 @@ def detect_window(video_path, t0, t1, model, frame_step=1, log=None):
     if not records:
         raise ValueError(f'no frames read from {video_path} at {t0:.2f}-{t1:.2f}s')
     if log:
-        elapsed = time.perf_counter() - started
-        log(
-            f'  detected {len(records)} frames in {elapsed:.1f}s ({len(records) / elapsed:.0f} fps)'
-        )
+        log(_speed_line(len(records), time.perf_counter() - started, model))
     return {
         'schema_version': SCHEMA_VERSION,
         'video': Path(video_path).name,
@@ -246,6 +262,13 @@ def detect_window(video_path, t0, t1, model, frame_step=1, log=None):
         'window': [round(float(t0), 3), round(float(t1), 3)],
         'frames': records,
     }
+
+
+def _speed_line(frames, elapsed, model):
+    """The detection log line: frames, time, speed and the provider that ran the model."""
+    speed = f'{frames / elapsed:.0f} fps' if elapsed > 0 else 'fps n/a'
+    provider = getattr(model, 'active_provider', None) or 'unknown'
+    return f'  detected {frames} frames in {elapsed:.1f}s ({speed}, provider {provider})'
 
 
 def _with_index(frames, indices):
@@ -261,8 +284,18 @@ def read_detections(path):
 
 
 def write_detections(path, doc):
-    """Write a detections document as compact gzip JSON."""
+    """Write a detections document as compact gzip JSON, atomically.
+
+    The document goes to a temporary file in the target folder first and replaces ``path``
+    only when complete, so an interrupted run never leaves a truncated cache behind.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(path, 'wt', encoding='utf-8') as f:
-        json.dump(doc, f, separators=(',', ':'))
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'wb') as raw, gzip.open(raw, 'wt', encoding='utf-8') as f:
+            json.dump(doc, f, separators=(',', ':'))
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)

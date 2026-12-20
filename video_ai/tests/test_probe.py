@@ -1,3 +1,6 @@
+import json
+import sys
+
 import pytest
 
 from video_ai import probe
@@ -84,3 +87,41 @@ def test_missing_video_stream_and_missing_ffprobe(monkeypatch):
     monkeypatch.setattr(probe.shutil, 'which', lambda name: None)
     with pytest.raises(ProbeError, match='winget install Gyan.FFmpeg'):
         probe.probe_video('set1.mp4')
+
+
+def test_vfr_note_describes_frame_over_fps_timing():
+    summary = summarize_probe(FFPROBE_1080P60)
+    summary['vfr'] = True
+    [(severity, field, message)] = check_probe(summary)
+    assert (severity, field) == (INFO, 'vfr')
+    assert 'frame/fps' in message
+    assert 'timestamps' not in message
+
+
+def test_run_replaces_undecodable_output_bytes():
+    # Not valid UTF-8 (e.g. a cp1252 file name in ffprobe's output) must not raise.
+    script = 'import sys; sys.stdout.buffer.write(b"caf\\xe9 ok")'
+    assert probe._run([sys.executable, '-c', script]) == 'caf\ufffd ok'
+    with pytest.raises(ProbeError, match='boom'):
+        probe._run([sys.executable, '-c', 'import sys; sys.exit("boom")'])
+
+
+def test_probe_video_with_a_fake_ffprobe(monkeypatch):
+    outputs = [json.dumps(FFPROBE_1080P60), '\n'.join(f'{i / 59.94:.6f},' for i in range(300))]
+    calls = []
+
+    def fake_run(args):
+        calls.append(args)
+        return outputs[len(calls) - 1]
+
+    monkeypatch.setattr(probe, '_run', fake_run)
+    summary = probe.probe_video('set1.mp4', ffprobe='ffprobe')
+    assert (summary['fps'], summary['vfr'], summary['width']) == (59.94, False, 1920)
+    assert [args[0] for args in calls] == ['ffprobe', 'ffprobe']
+
+
+@pytest.mark.parametrize('output', ['', 'not json', '{"streams": [', '[1, 2]'])
+def test_probe_video_reports_unreadable_ffprobe_json_as_probe_error(monkeypatch, output):
+    monkeypatch.setattr(probe, '_run', lambda args: output)
+    with pytest.raises(ProbeError, match='ffprobe printed'):
+        probe.probe_video('set1.mp4', ffprobe='ffprobe')

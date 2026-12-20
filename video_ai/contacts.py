@@ -91,6 +91,20 @@ def corrections_path(contacts_path):
     return path.with_name(f'{stem}.corrections.json')
 
 
+def forbidden_keys(value, where='$'):
+    """Find Phase 2-3 fields (``FORBIDDEN_FIELDS``) anywhere in a parsed JSON value.
+
+    Shared with other Phase 1 sidecars (e.g. the assisted logger's feedback file, #77) so the
+    "no grades, actions or outcomes" rule has one definition.
+
+    Returns:
+        list[tuple[str, str, str]]: One ``(ERROR, JSON path, message)`` per forbidden key.
+    """
+    issues = []
+    _forbidden_keys(value, where, issues)
+    return issues
+
+
 def _forbidden_keys(value, where, issues):
     if isinstance(value, dict):
         for key, child in value.items():
@@ -233,6 +247,10 @@ def _check_contact(contact, roster, threshold, where, issues):
         issues.append(
             (ERROR, f'{where}.review_reasons', 'a flagged contact needs at least one reason')
         )
+    if team == 'own' and jersey is None and not needs_review:
+        issues.append(
+            (ERROR, f'{where}.needs_review', 'an own-team contact without a jersey needs review')
+        )
 
 
 def validate_contacts(data, teams_dir=None):
@@ -350,7 +368,9 @@ def _check_identity(team, jersey, roster, where, issues):
     if team not in TEAMS:
         issues.append((ERROR, f'{where}.team', f'expected one of {", ".join(TEAMS)}, got {team!r}'))
         return False
-    if team == 'own' and (jersey is None or (roster is not None and jersey not in roster)):
+    if team == 'own' and (
+        not isinstance(jersey, str) or (roster is not None and jersey not in roster)
+    ):
         issues.append(
             (ERROR, f'{where}.jersey', f'own-team contact needs a roster jersey, got {jersey!r}')
         )
@@ -375,7 +395,9 @@ def apply_corrections(data, corrections, source_name='corrections', teams_dir=No
         ]}
 
     Overridden and added contacts become ``source: "human"`` with confidence 1.0 and no review
-    flag; overridden ones keep the model's values under ``original``. Deleted contacts move to
+    flag; overridden ones keep the model's values under ``original``. This is intentional: a
+    reviewer's decision is final for later phases, and ``original`` keeps the model's guess
+    so the pair can be used as feedback for tuning. Deleted contacts move to
     ``deleted_contacts``. Each entry may carry a free-text ``note``.
 
     Args:
@@ -388,7 +410,8 @@ def apply_corrections(data, corrections, source_name='corrections', teams_dir=No
         tuple[dict | None, list]: The merged document (None on correction errors) and issues.
     """
     issues = []
-    if not isinstance(corrections, dict) or corrections.get('schema_version') != SCHEMA_VERSION:
+    version = corrections.get('schema_version') if isinstance(corrections, dict) else None
+    if type(version) is not int or version != SCHEMA_VERSION:
         return None, [
             (ERROR, 'schema_version', f'corrections need schema_version {SCHEMA_VERSION}')
         ]
@@ -421,6 +444,12 @@ def apply_corrections(data, corrections, source_name='corrections', teams_dir=No
             new = entry['add']
             if len(entry) != 1 + ('note' in entry) or not isinstance(new, dict):
                 issues.append((ERROR, where, '"add" must be the only action of its entry'))
+                continue
+            unknown = set(new) - {'t', 'team', 'jersey'}
+            if unknown:
+                issues.append(
+                    (ERROR, f'{where}.add', f'unknown field(s): {", ".join(sorted(unknown))}')
+                )
                 continue
             t = new.get('t')
             if not is_number(t) or t < 0:

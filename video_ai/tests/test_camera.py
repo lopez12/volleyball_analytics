@@ -2,7 +2,7 @@ import pytest
 
 from video_ai import pipeline
 from video_ai.camera import drift_record, drifted_calibration, record_matches
-from video_ai.common import write_json
+from video_ai.common import read_json, write_json
 
 CALIBRATION = {
     'image_size': [1280, 720],
@@ -42,6 +42,25 @@ def test_a_failed_estimate_keeps_the_set_calibration(tmp_path):
     )
     assert drift['correlation'] == 0.0
     assert court.image_point(0.0, 9.0) == pytest.approx((411.0, 376.0), abs=1e-6)
+
+
+def test_an_untrusted_record_keeps_the_set_calibration_and_follows_the_threshold(tmp_path):
+    info = {'warp': WARP, 'correlation': 0.4, 'shift_px': 6.7}
+    path = pipeline.camera_record_path('nova/cup', RALLY['rally_id'], tmp_path)
+    write_json(path, drift_record(RALLY['rally_id'], RALLY['start'], CALIBRATION, info, None, 0.45))
+    court, drift = pipeline.ensure_drift(
+        'nova/cup', RALLY, None, CALIBRATION, work_dir=tmp_path, log=None, min_correlation=0.45
+    )
+    assert drift['correlation'] == 0.4
+    assert court.image_point(0.0, 9.0) == pytest.approx((411.0, 376.0), abs=1e-6)
+
+    # A lower threshold is written into the record without the video, and the warp applies.
+    court, _ = pipeline.ensure_drift(
+        'nova/cup', RALLY, None, CALIBRATION, work_dir=tmp_path, log=None, min_correlation=0.3
+    )
+    assert read_json(path)['min_correlation'] == 0.3
+    expected = drifted_calibration(CALIBRATION, WARP)['points'][2]['image']
+    assert court.image_point(0.0, 9.0) == pytest.approx(expected, abs=1e-6)
 
 
 def test_records_belong_to_one_rally_start_and_calibration():

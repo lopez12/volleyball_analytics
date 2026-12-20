@@ -4,22 +4,40 @@ import math
 
 import pytest
 
+from video_ai.court import Court
 from video_ai.phase1 import (
     base_likelihood,
     base_spots,
+    build_candidates,
     commit_identity,
+    decode_rally,
     decode_sequence,
     find_serve,
+    formation_players,
+    ground_all,
     identify,
+    in_play_area,
     jersey_votes,
     params_with,
     pin_identities,
     track_reads,
 )
 from video_ai.pipeline import assisted_priors, set_roles
+from video_ai.tracking import track_players
 
 P = params_with()
 ON_COURT = ['2', '5', '7', '11', '12', '13']
+# Synthetic 1280x720 view from behind the near end line.
+CALIBRATION = {
+    'image_size': [1280, 720],
+    'points': [
+        {'court': [0, 0], 'image': [300, 600]},
+        {'court': [9, 0], 'image': [980, 600]},
+        {'court': [9, 18], 'image': [800, 220]},
+        {'court': [0, 18], 'image': [480, 220]},
+    ],
+}
+COURT = Court(CALIBRATION)
 
 
 def _read(f, k, g, scores, other=None, ratio=0.2):
@@ -175,6 +193,74 @@ def test_decode_sequence_keeps_three_touches_per_side_and_ends_after_a_long_sile
     ]
     path = decode_sequence(items, serve, P)
     assert [(c['t'], c['touch_index']) for c in path] == [(0.0, 1), (1.5, 1), (2.5, 2), (3.5, 3)]
+    assert path[0]['is_serve'] and not any(c.get('is_serve') for c in path[1:])
+
+
+def test_decode_sequence_without_a_serve_keeps_no_weak_touches():
+    weak = [_cand(1.0, 'near', score=0.3, tid=1), _cand(2.0, 'far', score=0.3, tid=2)]
+    assert decode_sequence(weak, None, P) == []
+
+
+def test_find_serve_judges_serve_like_touches_by_their_raw_touch_score():
+    serve = dict(_cand(1.0, 'near', score=0.1, serve_like=True), touch=0.9)
+    assert find_serve([serve], 'near', 1.2, P) is serve
+
+
+def _box(x, y, height, touch=0.05):
+    u, v = COURT.image_point(x, y)
+    return [u - 0.2 * height, v - height, u + 0.2 * height, v, 0.9, touch]
+
+
+def _scene(people, seconds=4.0, fps=30.0, step=3):
+    """Detections for static people ``(x, y, height_px, touch_times)`` (touch 0.9 at ±0.1 s)."""
+    frames = []
+    for f in range(0, int(seconds * fps), step):
+        t = f / fps
+        boxes = []
+        for x, y, height, touches in people:
+            touch = 0.9 if any(abs(t - tt) <= 0.1 + 1e-9 for tt in touches) else 0.05
+            boxes.append(_box(x, y, height, touch))
+        frames.append({'f': f, 'p': boxes})
+    return {'fps': fps, 'frame_step': step, 'image_size': [1280, 720], 'frames': frames}
+
+
+def test_decode_rally_names_our_server_from_the_rotation_without_an_occlusion_flag():
+    detections = _scene([(4.5, -0.5, 160, [1.0]), (4.5, 14.0, 70, [2.5])])
+    rally = {'start': 1.2, 'end': 3.5, 'run_window': [0.0, 4.0]}
+    positions = dict(zip('123456', ON_COURT[::-1], strict=True))
+    row = {'serving': 'own', 'server': '13', 'positions': positions}
+    contacts = decode_rally(detections, COURT, rally, row, 'near', {}, None, P)['contacts']
+    serve = contacts[0]
+    assert (serve['team'], serve['jersey']) == ('own', '13')
+    assert serve['id_confidence'] == P['server_id_confidence']
+    assert 'occluded_number' not in serve['review_reasons']
+    assert contacts[1]['team'] == 'opponent'
+
+
+def test_serve_like_touches_keep_the_ball_size_check_in_their_score():
+    detections = _scene([(4.5, -0.5, 160, [1.0])])
+    frames = detections['frames']
+    for record in frames:  # a ball far too small for the server's distance
+        record['b'] = [640, 300, 0.9, 2.0]
+    scene = build_candidates(frames, 30.0, 3, COURT, 720, 'near', P)
+    (cand,) = scene['candidates']
+    assert cand['serve_like'] and cand['score'] < cand['touch'] * P['ball_unseen']
+
+
+def test_ground_all_leaves_feet_above_the_horizon_without_a_court_position():
+    horizon = COURT.horizon_y()
+    frames = [{'f': 0, 'p': [[600, horizon - 90, 640, horizon - 10, 0.9, 0.1]]}]
+    grounded = ground_all(track_players(frames), COURT, 720, 30.0, 1, P)
+    assert grounded[(0, 0)] == (None, False)
+    assert not in_play_area((4.5, P['min_y_m'] - 0.1), 'near', P)
+
+
+def test_formation_players_never_count_a_clipped_near_box_for_the_far_team():
+    clipped = [600, 560, 700, 720, 0.9, 0.1]
+    frames = [{'f': 0, 'p': [_box(4.5, 14.0, 70), clipped]}]
+    grounded = ground_all(track_players(frames), COURT, 720, 30.0, 1, P)
+    assert [tid for tid, _ in formation_players(frames, 0, grounded, 'far', None, P)] == [0]
+    assert [tid for tid, _ in formation_players(frames, 0, grounded, 'near', None, P)] == [1]
 
 
 def test_assisted_priors_take_the_server_from_the_previous_outcome():

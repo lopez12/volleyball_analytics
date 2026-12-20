@@ -42,7 +42,7 @@ import math
 from video_ai.court import CENTER_Y_M, COURT_LENGTH_M, COURT_WIDTH_M, side_of
 from video_ai.tracking import track_players
 
-DECODER_VERSION = '0.3.0'
+DECODER_VERSION = '0.4.0'
 DEFAULT_PARAMS = {
     # touch peaks
     'smooth_s': 0.17,
@@ -54,6 +54,9 @@ DEFAULT_PARAMS = {
     'ground_s': 0.5,
     'max_off_x_m': 1.5,
     'far_max_off_x_m': 2.5,
+    # No far-side ceiling: near the horizon one pixel of foot error moves a far server by
+    # meters (a real serve in 04_cuervas s2-r8 grounds at y = 29-56 m).
+    'min_y_m': -6.0,
     'post_zone_x_m': 0.3,
     'post_zone_y_m': 1.5,
     # ball fit: observed width / expected width of a 0.21 m ball at a 1.75 m player's scale
@@ -225,9 +228,11 @@ def ground_all(tracks, court, image_height, fps, frame_step, params):
     Returns:
         dict: ``(record index, track id) -> ((x, y) or None, clipped)``; ``clipped`` means
             the feet are cut off by the bottom of the image, so the player stands closer to
-            the camera than ``y``.
+            the camera than ``y``. Feet at or above the floor's horizon have no court position
+            (the homography would wrap them through infinity), so they map to ``None``.
     """
     reach = _records_for(params['ground_s'], fps, frame_step)
+    horizon = court.horizon_y()
     grounded = {}
     for track in tracks:
         points = track['frames']
@@ -240,6 +245,9 @@ def ground_all(tracks, court, image_height, fps, frame_step, params):
                 hi += 1
             best = max((box for _, _, box in points[lo : hi + 1]), key=lambda box: box[3])
             clipped = best[3] >= image_height - 3
+            if horizon is not None and best[3] <= horizon:
+                grounded[(i, track['id'])] = (None, clipped)
+                continue
             grounded[(i, track['id'])] = (
                 court.court_point((best[0] + best[2]) / 2.0, best[3]),
                 clipped,
@@ -248,8 +256,10 @@ def ground_all(tracks, court, image_height, fps, frame_step, params):
 
 
 def in_play_area(pos, side, params):
-    """False for people beside the court or at the referee stands by the net posts."""
+    """False for people beside the court, far in front of it, or at the referee stands."""
     x, y = pos
+    if y < params['min_y_m']:
+        return False
     margin = params['max_off_x_m'] if side == 'near' else params['far_max_off_x_m']
     if x < -margin or x > COURT_WIDTH_M + margin:
         return False
@@ -356,8 +366,9 @@ def build_candidates(frames, fps, frame_step, court, image_height, own_side, par
             serve_like = rank <= params['serve_far_max_rank']
         cand['serve_like'] = serve_like
         # The serving arm makes the box tall and the server's box is often cut off by the
-        # image edge, so the ball-size check would punish real serves.
-        cand['score'] = cand['touch'] * (1.0 if serve_like else factor)
+        # image edge, so the ball-size check would punish real serves: ``find_serve`` judges
+        # serve-like candidates by their raw ``touch`` and the chosen serve keeps it.
+        cand['score'] = cand['touch'] * factor
         candidates.append(cand)
     return {'candidates': candidates, 'tracks': tracks_by_id, 'grounded': grounded}
 
@@ -390,7 +401,7 @@ def find_serve(candidates, serving_side, start_log, params):
         if cand['serve_like']
         and cand['side'] == serving_side
         and cand['t'] <= latest
-        and cand['score'] >= params['serve_min_score']
+        and cand.get('touch', cand['score']) >= params['serve_min_score']
     ]
     for cand in serve_like:
         reply = next(
@@ -483,7 +494,8 @@ def decode_sequence(items, serve, params):
                 if total > best[k][nc]:
                     best[k][nc] = total
                     back[k][nc] = (j, c)
-    end, top = None, neg
+    # Without a serve anchor an empty path (total 0) beats a chain of negative rewards.
+    end, top = None, (neg if serve is not None else 0.0)
     for k in range(n):
         for c in range(1, 5):
             if best[k][c] > top:
@@ -493,6 +505,9 @@ def decode_sequence(items, serve, params):
         k, c = end
         item = dict(seq[k])
         item['touch_index'] = c
+        # Path items are copies, so callers cannot recognise the serve by identity.
+        if serve is not None and k == 0:
+            item['is_serve'] = True
         path.append(item)
         end = back[k][c]
     path.reverse()
@@ -533,9 +548,7 @@ def formation_players(frames, i, grounded, side, server_tid, params):
     players = []
     for tid in frames[i].get('tid', ()):
         pos, clipped = grounded[(i, tid)]
-        if pos is None or (not clipped and side_of(pos[1]) != side):
-            continue
-        if not clipped and not in_play_area(pos, side, params):
+        if pos is None or not _on_side(pos, clipped, side, params):
             continue
         across, depth = _team_coords(pos, side)
         if depth < -3.0 and tid != server_tid:
@@ -648,13 +661,22 @@ def _span(frames):
     return first, last
 
 
+def _on_side(pos, clipped, side, params):
+    """True when a grounded box belongs to ``side``'s playing area.
+
+    Only the bottom image edge clips feet, so a clipped box always stands on the near side;
+    its ``pos`` is unreliable, so the play-area check is skipped for it.
+    """
+    if clipped:
+        return side == 'near'
+    return side_of(pos[1]) == side and in_play_area(pos, side, params)
+
+
 def _own_boxes(frames, i, grounded, side, params):
     boxes = {}
     for tid in frames[i].get('tid', ()):
         pos, clipped = grounded[(i, tid)]
-        if pos is None:
-            continue
-        if not clipped and (side_of(pos[1]) != side or not in_play_area(pos, side, params)):
+        if pos is None or not _on_side(pos, clipped, side, params):
             continue
         boxes[tid] = pos
     return boxes
@@ -1034,15 +1056,17 @@ def decode_rally(
     other_side = 'far' if own_side == 'near' else 'near'
     serving_side = own_side if serving == 'own' else (other_side if serving else None)
     serve = find_serve(candidates, serving_side, rally['start'], params) if serving_side else None
+    if serve is not None:
+        serve['score'] = serve.get('touch', serve['score'])
 
     end_limit = min(window[1], rally['end'] + params['end_slack_s'])
     floor = params['candidate_floor']
     pool = [c for c in candidates if c['score'] >= floor and c['t'] <= end_limit]
     if serve is not None:
-        pool = [c for c in pool if c['t'] > serve['t'] or c is serve]
+        # Filter before duplicate suppression, so a peak at the serve cannot suppress a
+        # later real touch and then disappear itself.
+        pool = [c for c in pool if c is serve or c['t'] - serve['t'] >= params['min_dt_s']]
     items = suppress_duplicates([c for c in pool if c is not serve], params)
-    if serve is not None:
-        items = [c for c in items if c['t'] - serve['t'] >= params['min_dt_s']]
     path = decode_sequence(items, serve, params)
 
     inferred = None
@@ -1105,7 +1129,7 @@ def decode_rally(
         jersey, id_conf, candidates_out = None, None, []
         reasons = []
         if team == 'own':
-            is_serve = (cand is serve and serving == 'own') or cand.get('inferred')
+            is_serve = (cand.get('is_serve') and serving == 'own') or cand.get('inferred')
             unread = False
             if is_serve and rotation_row and rotation_row.get('server') in on_court:
                 ranked = [(rotation_row['server'], params['server_id_confidence'])]

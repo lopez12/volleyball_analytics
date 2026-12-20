@@ -165,6 +165,10 @@ def _camera_unknown_key(m):
     m['camera'] = {'focal_px': 1080, 'fov': 60}
 
 
+def _time_offset(m):
+    m['sets'][0]['t_offset_s'] = 1.5
+
+
 @pytest.mark.parametrize(
     ('mutate', 'where', 'text'),
     [
@@ -188,6 +192,7 @@ def _camera_unknown_key(m):
         (_camera_not_object, 'camera', 'expected an object'),
         (_focal_out_of_range, 'camera.focal_px', 'focal length in pixels'),
         (_camera_unknown_key, 'camera.fov', 'unknown key'),
+        (_time_offset, 'sets[0].t_offset_s', 'not supported yet'),
     ],
 )
 def test_manifest_rejects(manifest, tmp_path, teams_dir, mutate, where, text):
