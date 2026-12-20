@@ -382,6 +382,24 @@ def name_scores(letter_probs, names, min_partial=3):
     return scores, empty
 
 
+def fit_crop(crop, height):
+    """Scale a BGR crop to ``height`` at its own aspect ratio (the recognizer's input).
+
+    A crop that ends up narrower than ``MIN_CROP_WIDTH`` is padded on both sides with its
+    median color rather than stretched, so the digits keep their shape.
+    """
+    cv2, np = _deps()
+    width = max(1, int(math.ceil(height * crop.shape[1] / crop.shape[0])))
+    x = cv2.resize(crop, (width, height))
+    if width < MIN_CROP_WIDTH:
+        left = (MIN_CROP_WIDTH - width) // 2
+        fill = [float(v) for v in np.median(x.reshape(-1, x.shape[2]), axis=0)]
+        x = cv2.copyMakeBorder(
+            x, 0, 0, left, MIN_CROP_WIDTH - width - left, cv2.BORDER_CONSTANT, value=fill
+        )
+    return x
+
+
 class JerseyReader:
     """A CTC text recognizer restricted to digits, loaded on CPU (crops are tiny)."""
 
@@ -418,21 +436,10 @@ class JerseyReader:
     def probabilities(self, crop):
         """BGR crop -> ``[T][C]`` softmax over the full alphabet (numpy array).
 
-        The crop is scaled to the model's input height at its own aspect ratio. A crop that ends
-        up narrower than ``MIN_CROP_WIDTH`` is padded with its median color rather than
-        stretched, so the digits keep their shape.
+        The crop goes through ``fit_crop`` at the model's input height.
         """
-        cv2, np = _deps()
-        height = self.settings['input_height']
-        width = max(1, int(math.ceil(height * crop.shape[1] / crop.shape[0])))
-        x = cv2.resize(crop, (width, height))
-        if width < MIN_CROP_WIDTH:
-            left = (MIN_CROP_WIDTH - width) // 2
-            fill = [float(v) for v in np.median(x.reshape(-1, x.shape[2]), axis=0)]
-            x = cv2.copyMakeBorder(
-                x, 0, 0, left, MIN_CROP_WIDTH - width - left, cv2.BORDER_CONSTANT, value=fill
-            )
-        x = x.astype(np.float32) / 255.0
+        _, np = _deps()
+        x = fit_crop(crop, self.settings['input_height']).astype(np.float32) / 255.0
         x = ((x - 0.5) / 0.5).transpose(2, 0, 1)[None]
         return self.session.run(None, {self.input_name: x})[0][0]
 

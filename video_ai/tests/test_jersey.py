@@ -1,4 +1,5 @@
-"""Jersey reader scoring: color bounds and closed-set CTC scores (no model, no OpenCV)."""
+"""Jersey reader scoring: color bounds and closed-set CTC scores (no model; the crop-padding
+test needs numpy and OpenCV and is skipped without them)."""
 
 import math
 
@@ -6,15 +7,19 @@ import pytest
 
 from video_ai.common import LETTERS, normalize_name
 from video_ai.jersey import (
+    MIN_CROP_WIDTH,
     best_path,
     color_ranges,
     ctc_log_likelihood,
     ctc_prefix_log_likelihoods,
+    fit_crop,
     hsv_target,
     name_scores,
     other_score,
+    read_reads,
     roster_scores,
     substring_distance,
+    write_reads,
 )
 
 ROSTER = ['2', '5', '7', '11', '13', '22']
@@ -142,3 +147,29 @@ def test_substring_distance(text, name, distance):
 def test_shirt_names_are_compared_without_accents_or_spaces():
     assert normalize_name('Chacón ') == 'CHACON'
     assert normalize_name('de la O') == 'DELAO'
+
+
+def test_a_narrow_crop_is_padded_with_its_median_color_not_stretched():
+    np = pytest.importorskip('numpy')
+    cv2 = pytest.importorskip('cv2')
+    crop = np.full((40, 10, 3), (200, 100, 50), dtype=np.uint8)
+    crop[:, 4:6] = 0  # a thin dark stroke
+    x = fit_crop(crop, 48)
+    # 10 px wide at 40 px high -> 12 px at 48 px, padded to 24 px: 6 columns on each side.
+    assert x.shape == (48, MIN_CROP_WIDTH, 3)
+    assert (x[:, :6] == (200, 100, 50)).all() and (x[:, -6:] == (200, 100, 50)).all()
+    assert (x[:, 6:18] == cv2.resize(crop, (12, 48))).all()
+    # Wide enough crops are only scaled.
+    assert fit_crop(np.zeros((40, 40, 3), dtype=np.uint8), 48).shape == (48, 48, 3)
+
+
+def test_write_reads_is_atomic(tmp_path):
+    path = tmp_path / 'rallies' / 's1-r5.reads.json.gz'
+    doc = {'schema_version': 1, 'reads': [{'f': 1, 'jersey': '13'}]}
+    write_reads(path, doc)
+    assert read_reads(path) == doc
+
+    with pytest.raises(TypeError):
+        write_reads(path, {'reads': [object()]})
+    assert read_reads(path) == doc
+    assert [p.name for p in path.parent.iterdir()] == [path.name]

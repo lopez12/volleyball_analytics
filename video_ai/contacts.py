@@ -133,7 +133,8 @@ def _check_candidates(candidates, roster, where, issues):
             issues.append((ERROR, f'{here}.jersey', f'jersey {jersey!r} is not in the roster'))
         elif jersey in seen:
             issues.append((ERROR, f'{here}.jersey', f'jersey "{jersey}" is listed twice'))
-        seen.add(jersey)
+        else:
+            seen.add(jersey)
         if not is_confidence(score):
             issues.append((ERROR, f'{here}.score', f'expected a score in [0, 1], got {score!r}'))
         elif previous is not None and score > previous:
@@ -342,7 +343,8 @@ def validate_contacts(data, teams_dir=None):
             issues.append((ERROR, f'{where}.id', f'expected an id >= 1, got {cid!r}'))
         elif cid in ids:
             issues.append((ERROR, f'{where}.id', f'duplicate contact id {cid}'))
-        ids.add(cid)
+        else:
+            ids.add(cid)
         if is_number(t):
             if previous_t is not None and t < previous_t:
                 issues.append((ERROR, f'{where}.t', 'contacts must be sorted by t'))

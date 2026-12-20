@@ -42,7 +42,7 @@ import math
 from video_ai.court import CENTER_Y_M, COURT_LENGTH_M, COURT_WIDTH_M, side_of
 from video_ai.tracking import track_players
 
-DECODER_VERSION = '0.4.0'
+DECODER_VERSION = '0.4.1'
 DEFAULT_PARAMS = {
     # touch peaks
     'smooth_s': 0.17,
@@ -232,7 +232,6 @@ def ground_all(tracks, court, image_height, fps, frame_step, params):
             (the homography would wrap them through infinity), so they map to ``None``.
     """
     reach = _records_for(params['ground_s'], fps, frame_step)
-    horizon = court.horizon_y()
     grounded = {}
     for track in tracks:
         points = track['frames']
@@ -245,13 +244,12 @@ def ground_all(tracks, court, image_height, fps, frame_step, params):
                 hi += 1
             best = max((box for _, _, box in points[lo : hi + 1]), key=lambda box: box[3])
             clipped = best[3] >= image_height - 3
+            foot_u = (best[0] + best[2]) / 2.0
+            horizon = court.horizon_y(foot_u)
             if horizon is not None and best[3] <= horizon:
                 grounded[(i, track['id'])] = (None, clipped)
                 continue
-            grounded[(i, track['id'])] = (
-                court.court_point((best[0] + best[2]) / 2.0, best[3]),
-                clipped,
-            )
+            grounded[(i, track['id'])] = (court.court_point(foot_u, best[3]), clipped)
     return grounded
 
 
@@ -1065,7 +1063,7 @@ def decode_rally(
     if serve is not None:
         # Filter before duplicate suppression, so a peak at the serve cannot suppress a
         # later real touch and then disappear itself.
-        pool = [c for c in pool if c is serve or c['t'] - serve['t'] >= params['min_dt_s']]
+        pool = [c for c in pool if c['t'] - serve['t'] >= params['min_dt_s']]
     items = suppress_duplicates([c for c in pool if c is not serve], params)
     path = decode_sequence(items, serve, params)
 

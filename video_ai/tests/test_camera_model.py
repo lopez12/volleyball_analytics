@@ -151,3 +151,51 @@ def test_camera_report_locates_the_net_tape():
     assert report['tilt_deg'] > 0
     u, v = truth.project(4.5, 9.0, 2.24)
     assert report['net_tape_px'][1] == [round(u), round(v)]
+
+
+def test_an_off_axis_camera_with_the_near_corner_behind_it_is_recovered():
+    # Beside the court, looking across it: the near-left corner is behind the image plane, so
+    # its depth cannot choose the homography's sign.
+    truth = synthetic_camera(center=(-1.0, 2.0, 2.0), target=(4.5, 11.0, 0.0), roll_deg=0.0)
+    assert truth.depth(0.0, 0.0, 0.0) < 0
+    visible = []
+    for name, (x, y) in LANDMARKS.items():
+        p = truth.project(x, y, 0.0)
+        if p is not None and 0 <= p[0] <= IMAGE_SIZE[0] and 0 <= p[1] <= IMAGE_SIZE[1]:
+            visible.append(name)
+    assert len(visible) >= 4
+    camera = Camera.from_calibration(calibration_of(truth, visible), 1080.0)
+    assert math.dist(camera.center, (-1.0, 2.0, 2.0)) < 1e-6
+    # The pose is a proper rotation: orthonormal axes with a right-handed (det +1) frame.
+    axes = (camera.r1, camera.r2, camera.r3)
+    for i, a in enumerate(axes):
+        for j, b in enumerate(axes):
+            assert sum(p * q for p, q in zip(a, b, strict=True)) == pytest.approx(
+                1.0 if i == j else 0.0, abs=1e-9
+            )
+    det = sum(p * q for p, q in zip(camera.r1, _cross(camera.r2, camera.r3), strict=True))
+    assert det == pytest.approx(1.0, abs=1e-9)
+
+
+def test_a_mirrored_calibration_is_rejected():
+    calibration = calibration_of(synthetic_camera())
+    for point in calibration['points']:
+        point['court'][0] = 9.0 - point['court'][0]  # left and right swapped
+    with pytest.raises(ValueError, match='mirrored'):
+        Camera.from_calibration(calibration, 1080.0)
+
+
+def test_a_degenerate_homography_is_rejected():
+    for value in (0.0, float('nan')):
+        homography = [[value] * 3 for _ in range(3)]
+        with pytest.raises(ValueError, match='degenerate'):
+            Camera.from_homography(homography, IMAGE_SIZE, 1080.0)
+
+
+@pytest.mark.parametrize('focal', [0, -1080.0, float('nan'), float('inf'), True, '1080', None])
+def test_a_focal_length_must_be_a_positive_finite_number(focal):
+    court = Court(calibration_of(synthetic_camera()))
+    with pytest.raises(ValueError, match='focal length'):
+        Camera.from_homography(court.to_image, court.image_size, focal)
+    with pytest.raises(ValueError, match='focal length'):
+        Camera(IMAGE_SIZE, focal, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 5.0))

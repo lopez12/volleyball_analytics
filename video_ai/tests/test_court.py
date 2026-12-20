@@ -31,6 +31,15 @@ def test_court_round_trip_and_horizon():
     assert court.horizon_y() < court.image_point(4.5, 18.0)[1]
 
 
+def test_the_horizon_follows_a_rolled_camera():
+    court = Court({'image_size': [1280, 720], 'points': POINTS})
+    h = court.to_image
+    for j in (0, 1):  # the vanishing points of the lines across and along the court
+        u, v = h[0][j] / h[2][j], h[1][j] / h[2][j]
+        assert court.horizon_y(u) == pytest.approx(v)
+    assert court.horizon_y(0.0) < court.horizon_y() < court.horizon_y(1280.0)
+
+
 def test_homography_needs_four_independent_points():
     with pytest.raises(ValueError, match='at least 4'):
         solve_homography([((0, 0), (0, 0))] * 3)

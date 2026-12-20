@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 
 import pytest
 
@@ -77,6 +78,55 @@ def test_camera_focal_and_net_height(manifest, tmp_path, teams_dir):
     assert net_height(manifest) == NET_HEIGHT_M
     manifest['net_height_m'] = 2.43
     assert net_height(manifest) == 2.43
+
+
+@pytest.mark.parametrize(
+    ('focal', 'valid'),
+    [
+        (100, True),
+        (20000.0, True),
+        (99.9, False),
+        (20000.5, False),
+        (-1080, False),
+        (True, False),
+        ('1080', False),
+        (float('nan'), False),
+        (float('inf'), False),
+    ],
+)
+def test_camera_focal_must_be_a_number_within_bounds(manifest, tmp_path, teams_dir, focal, valid):
+    manifest['camera'] = {'focal_px': focal}
+    errors = _errors(manifest, tmp_path, teams_dir)
+    if valid:
+        assert errors == []
+    else:
+        [(where, message)] = errors
+        assert where == 'camera.focal_px' and 'between 100 and 20000' in message
+
+
+def test_camera_description_and_duplicate_keys(manifest, tmp_path, teams_dir):
+    manifest['camera'] = {'focal_px': 1080, 'description': 7}
+    assert _errors(manifest, tmp_path, teams_dir) == [('camera.description', 'expected text')]
+    manifest['camera'] = {'focal_px': 1080}
+    text = json.dumps(manifest).replace('"focal_px": 1080', '"focal_px": 1080, "focal_px": 1100')
+    path = tmp_path / 'manifest.json'
+    path.write_text(text, encoding='utf-8')
+    _, issues = load_manifest(path, teams_dir=teams_dir)
+    assert (ERROR, 'camera', 'duplicate key "focal_px"') in issues
+
+
+def test_write_json_replaces_a_file_only_when_complete(tmp_path, monkeypatch):
+    path = tmp_path / 'manifest.json'
+    write_json(path, {'schema_version': 1})
+
+    def interrupted(src, dst):
+        raise OSError('disk full')
+
+    monkeypatch.setattr(os, 'replace', interrupted)
+    with pytest.raises(OSError, match='disk full'):
+        write_json(path, {'schema_version': 2})
+    assert read_json(path) == {'schema_version': 1}
+    assert [p.name for p in tmp_path.iterdir()] == ['manifest.json']
 
 
 def _lineup_not_in_roster(m):

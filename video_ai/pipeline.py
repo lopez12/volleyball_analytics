@@ -124,7 +124,10 @@ class MatchContext:
         key = (set_index, str(video))
         if key not in self._trackers:
             self._trackers[key] = DriftTracker(video, calibration, min_correlation=min_correlation)
-        return self._trackers[key]
+        tracker = self._trackers[key]
+        # A later run with another camera_min_correlation must not gate with the old one.
+        tracker.min_correlation = min_correlation
+        return tracker
 
     def roles(self, set_index):
         """Jersey -> role for one set: roster positions with the set's ``@role:`` overrides."""
@@ -271,8 +274,8 @@ def ensure_drift(
 
     The measurement (``camera.DriftTracker``) is stored in ``<sN-rM>.camera.json`` so later
     stages can rebuild the drift-corrected calibration without the video. A stored record is
-    reused while it belongs to the same rally start and set calibration; a new
-    ``min_correlation`` is written into it without measuring again.
+    reused while it belongs to the same rally start, set video (file name) and set calibration;
+    a new ``min_correlation`` is written into it without measuring again.
 
     Args:
         min_correlation (float): ``camera_min_correlation``: a weaker registration keeps the set
@@ -282,10 +285,10 @@ def ensure_drift(
             tracker per call.
     """
     from video_ai.camera import (
-        IDENTITY_WARP,
         DriftTracker,
         court_from_record,
         drift_record,
+        identity_warp,
         record_matches,
     )
     from video_ai.court import Court
@@ -293,7 +296,7 @@ def ensure_drift(
     path = camera_record_path(dataset, rally['rally_id'], work_dir)
     if path.is_file() and not recompute:
         record = read_json(path)
-        if record_matches(record, rally['start'], calibration):
+        if record_matches(record, rally['start'], calibration, video):
             if record.get('min_correlation') != float(min_correlation):
                 record['min_correlation'] = float(min_correlation)
                 write_json(path, record)
@@ -309,9 +312,9 @@ def ensure_drift(
         log(f'  drift correction failed ({exc}); using the set calibration')
         error = str(exc)
         court = Court(calibration)
-        drift = {'shift_px': 0.0, 'correlation': 0.0, 'warp': IDENTITY_WARP}
+        drift = {'shift_px': 0.0, 'correlation': 0.0, 'warp': identity_warp()}
     record = drift_record(
-        rally['rally_id'], rally['start'], calibration, drift, error, min_correlation
+        rally['rally_id'], rally['start'], calibration, drift, error, min_correlation, video
     )
     write_json(path, record)
     return court, drift

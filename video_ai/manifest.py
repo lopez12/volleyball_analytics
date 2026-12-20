@@ -160,7 +160,8 @@ def _check_camera(camera, issues):
             (
                 ERROR,
                 'camera.focal_px',
-                f'expected a focal length in pixels such as 1080, got {focal!r}',
+                f'expected a focal length in pixels between {MIN_FOCAL_PX:g} and '
+                f'{MAX_FOCAL_PX:g} such as 1080, got {focal!r}',
             )
         )
     description = camera.get('description')

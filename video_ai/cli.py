@@ -330,6 +330,12 @@ def cmd_calib_frame(args):
     return 0
 
 
+def _camera_overlay_path(args, index):
+    if args.out_dir:
+        return Path(args.out_dir) / f'{args.match}-s{index}-camera.jpg'
+    return WORK_DIR / args.dataset / args.match / f's{index}-camera.jpg'
+
+
 def cmd_camera_check(args):
     from video_ai.camera_model import Camera, camera_report, resolve_focal
     from video_ai.manifest import (
@@ -345,6 +351,20 @@ def cmd_camera_check(args):
     if manifest is None or has_errors(issues):
         _print_issues(path, issues)
         return 1
+    if args.set is not None:
+        entry = get_set(manifest, args.set)
+        if entry is None:
+            print(f'the manifest has no set {args.set}', file=sys.stderr)
+            return 1
+        entries = [entry]
+    else:
+        entries = manifest['sets']
+    if args.overlay:
+        for entry in entries:
+            if entry.get('court_calibration') and _refuse_overwrite(
+                _camera_overlay_path(args, entry['index']), args.force
+            ):
+                return 1
     focal = resolve_focal(manifest)
     estimates = ', '.join(
         f's{index} ' + ('-' if f is None else f'{f:.0f}') for index, f in focal['estimates'].items()
@@ -361,14 +381,19 @@ def cmd_camera_check(args):
     height = net_height(manifest)
     origin = 'manifest' if manifest.get('net_height_m') else 'default'
     print(f'net height: {height:.2f} m ({origin})')
-    for entry in manifest['sets']:
-        if args.set and entry['index'] != args.set:
-            continue
+    status = 0
+    for entry in entries:
         calibration = entry.get('court_calibration')
         if not calibration:
             print(f'set {entry["index"]}: no court_calibration')
             continue
-        report = camera_report(calibration, focal['focal_px'], height)
+        try:
+            camera = Camera.from_calibration(calibration, focal['focal_px'])
+        except ValueError as exc:
+            print(f'set {entry["index"]}: no camera: {exc}', file=sys.stderr)
+            status = 1
+            continue
+        report = camera_report(calibration, focal['focal_px'], height, camera)
         x, y, z = report['center_m']
         tape = report['net_tape_px'][1]
         gap_at = report['gap_at_m']
@@ -384,28 +409,32 @@ def cmd_camera_check(args):
             print(f'WARN: set {entry["index"]} residual above {args.max_residual:.0f} px')
         if not args.overlay:
             continue
+        video = resolve_video(path.parent, entry)
+        if video is None or not Path(video).is_file():
+            what = 'no video_file' if video is None else f'video not found: {Path(video).name}'
+            print(f'  set {entry["index"]}: {what}; overlay skipped', file=sys.stderr)
+            status = 1
+            continue
         from video_ai import calibrate
 
-        video = resolve_video(path.parent, get_set(manifest, entry['index']))
-        if video is None:
-            print(f'  no video for set {entry["index"]}; overlay skipped')
+        out = _camera_overlay_path(args, entry['index'])
+        try:
+            frame = calibrate.background_frame(
+                video,
+                max(0.0, float(calibration.get('t', 0.0)) - args.span / 2),
+                args.median,
+                args.span,
+            )
+            image = calibrate.draw_court(frame, calibration)
+            image = calibrate.draw_camera(image, camera, height)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            calibrate.write_image(out, image)
+        except ValueError as exc:
+            print(f'  set {entry["index"]}: overlay skipped: {exc}', file=sys.stderr)
+            status = 1
             continue
-        frame = calibrate.background_frame(
-            video,
-            max(0.0, float(calibration.get('t', 0.0)) - args.span / 2),
-            args.median,
-            args.span,
-        )
-        image = calibrate.draw_court(frame, calibration)
-        camera = Camera.from_calibration(calibration, focal['focal_px'])
-        image = calibrate.draw_camera(image, camera, height)
-        out = WORK_DIR / args.dataset / args.match / f's{entry["index"]}-camera.jpg'
-        if args.out_dir:
-            out = Path(args.out_dir) / f'{args.match}-s{entry["index"]}-camera.jpg'
-        out.parent.mkdir(parents=True, exist_ok=True)
-        calibrate.write_image(out, image)
         print(f'  wrote {out}')
-    return 0
+    return status
 
 
 def cmd_env(args):
@@ -602,6 +631,7 @@ def build_parser():
     p.add_argument('--median', type=int, default=9, help='frames in the overlay median')
     p.add_argument('--span', type=float, default=20.0, help='seconds the median frames cover')
     p.add_argument('--out-dir', help='default: <work>/<dataset>/<match>/s<N>-camera.jpg')
+    p.add_argument('--force', action='store_true', help='overwrite existing overlay images')
     p.set_defaults(func=cmd_camera_check)
 
     p = sub.add_parser('env', help='machine, optional dependencies, profile and model status')

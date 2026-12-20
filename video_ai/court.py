@@ -174,14 +174,16 @@ class Court:
             )
         return errors
 
-    def horizon_y(self):
-        """Image row of the vanishing line at the image center (camera-facing direction).
+    def horizon_y(self, u=None):
+        """Image row of the floor's vanishing line at column ``u`` (default: the image center).
 
-        Points on the floor plane above this row are behind the horizon, so anything a
-        detector puts there cannot be standing on the court.
+        Points on the floor plane at or above this row are behind the horizon, so anything a
+        detector puts there cannot be standing on the court. A rolled camera tilts the line,
+        so a box is checked at its own column.
         """
         (a, b, c), (d, e, f), (g, h, i) = self.to_court
-        u = self.image_size[0] / 2.0
+        if u is None:
+            u = self.image_size[0] / 2.0
         # w(u, v) = g*u + h*v + i = 0 is the horizon line in the image.
         if abs(h) < 1e-12:
             return None

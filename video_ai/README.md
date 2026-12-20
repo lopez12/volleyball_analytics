@@ -126,14 +126,14 @@ python -m video_ai weak-labels --pred path/to/contacts.json            # whole-s
 `python -m video_ai <command> --help` lists every option. `run-rallies` caches detections and
 jersey reads per rally (`--redetect` ignores the cache), and stores the rally's camera drift in
 `detections/<sN-rM>.camera.json` so later stages need neither the video nor OpenCV. The record
-keeps the `camera_min_correlation` threshold, so a weak registration keeps the set calibration
-in every stage, as in the decoder. It takes
-decoder overrides as
-`--param key=JSON` (e.g. `--param ocr_window_s=1.0`), `--rally 07_omega:s1-r5` to run a single
-rally, `--no-jersey` to skip number reading and `--no-sheet` to skip review images. Commands never
-overwrite an existing output file without `--force`; that includes `eval-contacts --json`,
-`weak-labels --json` and the `calib-frame` image (re-running `calib-frame` for the same set needs
-`--force` or another `--out`). Validators print issues in
+names the set's video file and keeps the `camera_min_correlation` threshold, so a weak
+registration keeps the set calibration in every stage, as in the decoder. `run-rallies` takes
+decoder overrides as `--param key=JSON` (e.g. `--param ocr_window_s=1.0`), `--rally
+07_omega:s1-r5` to run a single rally, `--no-jersey` to skip number reading and `--no-sheet` to
+skip review images. Commands never overwrite an existing output file without `--force`; that
+includes `eval-contacts --json`, `weak-labels --json`, the `calib-frame` image (re-running
+`calib-frame` for the same set needs `--force` or another `--out`) and the `camera-check
+--overlay` images. Validators print issues in
 `validate_logs.py`'s style (`file:json.path: [ERROR] message`) and exit with 1 on an error.
 
 ## Inputs

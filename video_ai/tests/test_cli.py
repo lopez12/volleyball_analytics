@@ -4,9 +4,10 @@ import pytest
 
 from video_ai import calibrate
 from video_ai.cli import main
-from video_ai.common import read_json, write_json
+from video_ai.common import MANIFESTS_DIR, VIDEOS_DIR_ENV, read_json, write_json
 
 NOVA = 'nova/atlas-chapalita-cup-2026'
+CUERVAS_MANIFEST = MANIFESTS_DIR / NOVA / '04_cuervas.json'
 
 
 def _contacts_doc():
@@ -114,9 +115,9 @@ def test_run_rallies_rejects_bad_decoder_params_before_touching_video(
     assert text in capsys.readouterr().err
 
 
-def test_camera_check_reports_each_calibrated_set(capsys):
-    args = ['camera-check', '--dataset', 'nova/atlas-chapalita-cup-2026']
-    assert main([*args, '--match', '04_cuervas']) == 0
+def test_camera_check_reports_each_calibrated_set(tmp_path, capsys):
+    args = ['camera-check', '--dataset', 'nova/atlas-chapalita-cup-2026', '--match', '04_cuervas']
+    assert main(args) == 0
     out = capsys.readouterr().out
     assert 'focal: ' in out and '(estimate)' in out
     assert [line.split(':')[0] for line in out.splitlines() if line.startswith('set ')] == [
@@ -124,9 +125,44 @@ def test_camera_check_reports_each_calibrated_set(capsys):
         'set 2',
         'set 3',
     ]
-    # No calibrated set yet: no focal length, exit 1.
-    assert main([*args, '--match', '07_omega']) == 1
+    # No calibrated set: no focal length, exit 1.
+    uncalibrated = read_json(CUERVAS_MANIFEST)
+    uncalibrated.pop('camera', None)
+    for entry in uncalibrated['sets']:
+        entry['court_calibration'] = None
+    path = tmp_path / '04_cuervas.json'
+    write_json(path, uncalibrated)
+    assert main([*args, '--manifest', str(path)]) == 1
     assert 'no focal length' in capsys.readouterr().out
+    # A set the manifest does not have is an error, not an empty report.
+    assert main([*args, '--set', '9']) == 1
+    assert 'the manifest has no set 9' in capsys.readouterr().err
+
+
+def test_camera_check_overlay_refuses_to_overwrite_before_reading_the_video(
+    tmp_path, capsys, monkeypatch
+):
+    def no_video(*args, **kwargs):
+        raise AssertionError('the video must not be read')
+
+    monkeypatch.setattr(calibrate, 'background_frame', no_video)
+    monkeypatch.setenv(VIDEOS_DIR_ENV, str(tmp_path / 'no-videos'))
+    image = tmp_path / '04_cuervas-s2-camera.jpg'
+    image.write_text(SENTINEL, encoding='utf-8')
+    args = ['camera-check', '--dataset', NOVA, '--match', '04_cuervas', '--overlay']
+    args += ['--out-dir', str(tmp_path)]
+
+    assert main(args) == 1
+    captured = capsys.readouterr()
+    assert f'{image} already exists; pass --force to overwrite it' in captured.err
+    assert captured.out == ''
+    assert image.read_text(encoding='utf-8') == SENTINEL
+
+    # With --force it gets past the check; a missing video is an error, not a silent skip.
+    assert main([*args, '--force']) == 1
+    captured = capsys.readouterr()
+    assert 'set 2: video not found' in captured.err
+    assert image.read_text(encoding='utf-8') == SENTINEL
 
 
 SENTINEL = 'keep me\n'

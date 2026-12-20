@@ -24,6 +24,7 @@ MIN_FOCAL_PX = 100.0
 MAX_FOCAL_PX = 20000.0
 FOCAL_SPREAD_WARN = 0.05
 FIT_ITERATIONS = 50
+COURT_CENTER = (4.5, 9.0)
 
 
 def _dot(a, b):
@@ -59,6 +60,18 @@ def _unit(a):
     if n < 1e-12:
         raise ValueError('degenerate vector')
     return _scale(a, 1.0 / n)
+
+
+def _check_focal(focal_px):
+    """Return ``focal_px`` as a float; ValueError unless it is a positive finite number."""
+    if (
+        isinstance(focal_px, bool)
+        or not isinstance(focal_px, (int, float))
+        or not math.isfinite(focal_px)
+        or focal_px <= 0
+    ):
+        raise ValueError(f'focal length must be a positive finite number, got {focal_px!r}')
+    return float(focal_px)
 
 
 def _normalized_columns(to_image, image_size, focal_px=None):
@@ -142,9 +155,13 @@ def resolve_focal(manifest):
     if focal is None:
         warning = 'no focal length: set camera.focal_px or calibrate a set'
     elif spread is not None and spread > FOCAL_SPREAD_WARN:
+        advice = (
+            'check the calibrations (camera.focal_px is used)'
+            if source == 'manifest'
+            else 'check the calibrations or set camera.focal_px'
+        )
         warning = (
-            f'per-set focal estimates differ by {spread:.0%} (> {FOCAL_SPREAD_WARN:.0%}); '
-            'check the calibrations or set camera.focal_px'
+            f'per-set focal estimates differ by {spread:.0%} (> {FOCAL_SPREAD_WARN:.0%}); ' + advice
         )
     return {
         'focal_px': focal,
@@ -176,10 +193,8 @@ class Camera:
     """
 
     def __init__(self, image_size, focal_px, r1, r2, t):
-        if not focal_px or focal_px <= 0:
-            raise ValueError(f'focal length must be positive, got {focal_px!r}')
+        self.focal_px = _check_focal(focal_px)
         self.image_size = (int(image_size[0]), int(image_size[1]))
-        self.focal_px = float(focal_px)
         self.cx = self.image_size[0] / 2.0
         self.cy = self.image_size[1] / 2.0
         self._set_pose(r1, r2, t)
@@ -190,7 +205,7 @@ class Camera:
         self.center = (-_dot(self.r1, t), -_dot(self.r2, t), -_dot(self.r3, t))
 
     @classmethod
-    def from_homography(cls, to_image, image_size, focal_px):
+    def from_homography(cls, to_image, image_size, focal_px, anchor=COURT_CENTER):
         """Closed-form camera from a court -> image homography and a focal length.
 
         The floor axes are scaled to unit length on average, made exactly orthonormal by the
@@ -198,20 +213,39 @@ class Camera:
         reproduces the homography only approximately when the focal length does not fit
         the view exactly; ``refine`` then fits the pose to the floor points.
 
+        A homography is only known up to its sign, so the sign is chosen to put ``anchor``,
+        a floor point the camera sees, in front of the camera. Any visible point works; the
+        court's near corner does not (a camera beside or inside the court can have it behind
+        its image plane).
+
+        Args:
+            anchor (tuple[float, float]): A visible floor point (court meters); by default
+                the court center.
+
         Raises:
-            ValueError: Non-positive focal length or a degenerate homography.
+            ValueError: Invalid focal length, a degenerate homography, or a mirrored
+                calibration (the camera would come out below the floor).
         """
-        if not focal_px or focal_px <= 0:
-            raise ValueError(f'focal length must be positive, got {focal_px!r}')
+        focal_px = _check_focal(focal_px)
         c1, c2, c3 = _normalized_columns(to_image, image_size, focal_px)
-        scale = 2.0 / (_norm(c1) + _norm(c2))
-        if c3[2] * scale < 0:
+        norms = _norm(c1) + _norm(c2)
+        if not math.isfinite(norms) or norms < 1e-12:
+            raise ValueError('degenerate homography: the floor axes have no length')
+        scale = 2.0 / norms
+        x, y = anchor
+        if (c1[2] * x + c2[2] * y + c3[2]) * scale < 0:
             scale = -scale
         a, b = _unit(_scale(c1, scale)), _unit(_scale(c2, scale))
         c, d = _unit(_add(a, b)), _unit(_sub(a, b))
         root = 1.0 / math.sqrt(2.0)
         r1, r2 = _scale(_add(c, d), root), _scale(_sub(c, d), root)
-        return cls(image_size, focal_px, r1, r2, _scale(c3, scale))
+        camera = cls(image_size, focal_px, r1, r2, _scale(c3, scale))
+        if camera.center[2] <= 0:
+            raise ValueError(
+                'the calibration is mirrored (the camera comes out below the floor); '
+                'check that the clicked points match their court landmarks'
+            )
+        return camera
 
     @classmethod
     def from_calibration(cls, calibration, focal_px, refine=True):
@@ -222,9 +256,17 @@ class Camera:
             focal_px (float): The match's focal length.
             refine (bool): Fit the pose to the calibration points (recommended); False keeps
                 the closed-form pose.
+
+        Raises:
+            ValueError: See ``from_homography``.
         """
         court = Court(calibration)
-        camera = cls.from_homography(court.to_image, court.image_size, focal_px)
+        # Every clicked point is in view, so their centroid is in front of the camera.
+        anchor = (
+            sum(x for (x, _), _ in court.points) / len(court.points),
+            sum(y for (_, y), _ in court.points) / len(court.points),
+        )
+        camera = cls.from_homography(court.to_image, court.image_size, focal_px, anchor)
         if refine:
             camera.refine(court.points)
         return camera
@@ -268,9 +310,11 @@ class Camera:
         base = self._residuals(points, self.r1, self.r2, self.t)
         if base is None:
             return self
+        current = cost(base)
         damping = 1e-3
         for _ in range(iterations):
-            current = cost(base)
+            if current <= 1e-18:
+                break
             jac = []
             for k in range(6):
                 step = 1e-6 if k < 3 else 1e-5
@@ -286,9 +330,15 @@ class Camera:
             ]
             jtr = [-sum(a * b for a, b in zip(jac[i], base, strict=True)) for i in range(6)]
             improved = False
+            previous = current
             while damping < 1e8:
+                # The floor keeps the damping effective on a parameter the points do not
+                # constrain (a zero diagonal would leave its step undamped).
                 lhs = [
-                    [jtj[i][j] + (damping * jtj[i][i] if i == j else 0.0) for j in range(6)]
+                    [
+                        jtj[i][j] + (damping * max(jtj[i][i], 1e-6) if i == j else 0.0)
+                        for j in range(6)
+                    ]
                     for i in range(6)
                 ]
                 try:
@@ -297,16 +347,18 @@ class Camera:
                     damping *= 10.0
                     continue
                 r1, r2, t = pose(delta)
-                res = self._residuals(points, r1, r2, t)
+                # Judge the step on the orthonormalized pose that would actually be kept.
+                a = _unit(r1)
+                b = _unit(_cross(_cross(a, r2), a))
+                res = self._residuals(points, a, b, t)
                 if res is not None and cost(res) < current:
-                    a, b = _unit(r1), _unit(r2)
-                    self._set_pose(a, _unit(_cross(_cross(a, b), a)), t)
-                    base = self._residuals(points, self.r1, self.r2, self.t)
+                    self._set_pose(a, b, t)
+                    base, current = res, cost(res)
                     damping = max(damping / 10.0, 1e-9)
                     improved = True
                     break
                 damping *= 10.0
-            if not improved or current - cost(base) < 1e-10 * max(current, 1e-12):
+            if not improved or previous - current < 1e-10 * max(previous, 1e-12):
                 break
         return self
 
@@ -378,8 +430,8 @@ def homography_gap(camera, court, step=1.5):
     """
     width, height = court.image_size
     worst = {'max_px': 0.0, 'at': None, 'near_max_px': 0.0, 'far_max_px': 0.0}
-    steps_x = int(round(9.0 / step))
-    steps_y = int(round(18.0 / step))
+    steps_x = max(1, int(round(9.0 / step)))
+    steps_y = max(1, int(round(18.0 / step)))
     for i in range(steps_x + 1):
         for j in range(steps_y + 1):
             x, y = 9.0 * i / steps_x, 18.0 * j / steps_y
@@ -395,15 +447,23 @@ def homography_gap(camera, court, step=1.5):
     return worst
 
 
-def camera_report(calibration, focal_px, net_height_m):
+def camera_report(calibration, focal_px, net_height_m, camera=None):
     """Summary of the camera recovered for one set (for ``camera-check`` and tests).
+
+    Args:
+        camera (Camera | None): The set's camera if already fitted (``from_calibration``);
+            by default it is fitted here.
 
     Returns:
         dict: focal, camera center (m), tilt below the horizon (deg), calibration residuals,
             homography gap and the image positions of the net tape's center and ends.
+
+    Raises:
+        ValueError: See ``Camera.from_homography``.
     """
     court = Court(calibration)
-    camera = Camera.from_calibration(calibration, focal_px)
+    if camera is None:
+        camera = Camera.from_calibration(calibration, focal_px)
     residuals = camera.floor_residuals(court.points)
     forward = (camera.r1[2], camera.r2[2], camera.r3[2])
     tilt = math.degrees(math.asin(max(-1.0, min(1.0, -forward[2]))))
