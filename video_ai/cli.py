@@ -441,9 +441,15 @@ def cmd_import_feedback(args):
 
 
 def cmd_validate_labels(args):
-    from video_ai.feedback import validate_labels
+    from video_ai.feedback import DEFAULT_LABELS_DIR, validate_labels
 
-    target = Path(args.path)
+    if args.path is None:
+        target = Path(DEFAULT_LABELS_DIR)
+        if not target.exists():
+            print('labels OK (0 file(s))')
+            return 0
+    else:
+        target = Path(args.path)
     if target.is_dir():
         files = sorted(target.rglob('*.labels.json'))
     elif target.is_file():
@@ -635,7 +641,9 @@ def build_parser():
     p.set_defaults(func=cmd_import_feedback)
 
     p = sub.add_parser('validate-labels', help='validate committed *.labels.json files (#77)')
-    p.add_argument('path', nargs='?', default='video_ai/labels', help='file or folder')
+    p.add_argument(
+        'path', nargs='?', default=None, help='file or folder (default: video_ai/labels)'
+    )
     p.set_defaults(func=cmd_validate_labels)
     return parser
 

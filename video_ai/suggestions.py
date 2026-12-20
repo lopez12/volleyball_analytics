@@ -13,6 +13,7 @@ from pathlib import Path
 from analytics import parse_log, youtube_video_id
 from video_ai.common import (
     ERROR,
+    WARN,
     WORK_DIR,
     format_issues,
     has_errors,
@@ -24,6 +25,7 @@ from video_ai.common import (
 )
 from video_ai.contacts import (
     REVIEW_REASONS,
+    corrections_path,
     forbidden_keys,
     load_contacts,
 )
@@ -166,6 +168,7 @@ def validate_suggestions(data, teams_dir=None):
     if not isinstance(sets, list):
         issues.append((ERROR, 'sets', 'expected a list of sets'))
         return issues
+    seen_config_shas = set()
     for si, s_entry in enumerate(sets):
         s_where = f'sets[{si}]'
         if not isinstance(s_entry, dict):
@@ -192,6 +195,17 @@ def validate_suggestions(data, teams_dir=None):
                 issues.append(
                     (ERROR, f'{r_where}.contacts_sha256', 'expected a 64-hex SHA-256 string')
                 )
+            corr_sha = rally.get('corrections_sha256')
+            if corr_sha is not None and not is_sha256(corr_sha):
+                issues.append(
+                    (
+                        ERROR,
+                        f'{r_where}.corrections_sha256',
+                        'expected a 64-hex SHA-256 string or null',
+                    )
+                )
+            if isinstance(rally.get('config_sha'), str) and rally['config_sha']:
+                seen_config_shas.add(rally['config_sha'])
             run_window = rally.get('run_window')
             if (
                 not isinstance(run_window, list)
@@ -213,6 +227,14 @@ def validate_suggestions(data, teams_dir=None):
                 for oi, item in enumerate(opp):
                     if not isinstance(item, dict) or not is_number(item.get('t')):
                         issues.append((ERROR, f'{r_where}.opponent_contacts[{oi}]', 'bad item'))
+    if len(seen_config_shas) > 1:
+        issues.append(
+            (
+                WARN,
+                'sets',
+                f'rallies come from multiple config_sha values: {sorted(seen_config_shas)}',
+            )
+        )
     return issues
 
 
@@ -279,6 +301,8 @@ def export_suggestions(
             if not contacts_file.is_file():
                 continue
             contacts_sha256 = raw_file_sha256(contacts_file)
+            corr_file = corrections_path(contacts_file)
+            corrections_sha256 = raw_file_sha256(corr_file) if corr_file.is_file() else None
             doc, c_issues = load_contacts(contacts_file, use_corrections=True, teams_dir=teams_dir)
             if doc is None or has_errors(c_issues):
                 raise ValueError('\n'.join(format_issues(str(contacts_file), c_issues)))
@@ -306,7 +330,7 @@ def export_suggestions(
                 run_window = [0.0, 0.0]
             rot_row = rotation_rows[idx - 1] if idx - 1 < len(rotation_rows) else {}
             start_t = window[0] if window else run_window[0]
-            own_side = own_side_at(entry, start_t) if entry else None
+            own_side = own_side_at(entry, start_t + offset_s) if entry else None
             own_items = [
                 _own_suggestion(c, offset_s)
                 for c in doc['contacts']
@@ -327,6 +351,7 @@ def export_suggestions(
                     'rotation_status': rotation_info.get('rotation_status', 'unknown'),
                     'config_sha': (doc.get('generator') or {}).get('config_sha'),
                     'contacts_sha256': contacts_sha256,
+                    'corrections_sha256': corrections_sha256,
                     'contacts_file': contacts_file.name,
                     'contacts': own_items,
                     'opponent_contacts': opp_items,

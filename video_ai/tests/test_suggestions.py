@@ -78,10 +78,33 @@ def test_export_suggestions_merges_corrections_and_records_raw_sha(tmp_path, tea
     )
     assert validate_suggestions(doc, teams_dir=teams_dir) == []
     rally = doc['sets'][0]['rallies'][0]
+    corr_sha = raw_file_sha256(rallies_dir / 's1-r1.contacts.corrections.json')
     assert rally['contacts_sha256'] == raw_sha
+    assert rally['corrections_sha256'] == corr_sha
     assert [c['jersey'] for c in rally['contacts']] == ['7']
     assert rally['contacts'][0]['source'] == 'human'
     assert [o['id'] for o in rally['opponent_contacts']] == [2]
+
+
+def test_validate_suggestions_warns_on_mixed_config_sha_and_null_corrections(
+    tmp_path, teams_dir, dataset
+):
+    rallies_dir = tmp_path / 'rallies'
+    write_json(rallies_dir / 's1-r1.contacts.json', _contacts_doc(dataset))
+    doc2 = _contacts_doc(dataset, rally_id='01_alpha:s1-r2')
+    doc2['generator']['config_sha'] = 'def456'
+    write_json(rallies_dir / 's1-r2.contacts.json', doc2)
+
+    doc = export_suggestions(
+        dataset,
+        '01_alpha',
+        rallies_dir=rallies_dir,
+        teams_dir=teams_dir,
+        manifests_dir=tmp_path / 'no_manifests',
+    )
+    assert doc['sets'][0]['rallies'][0]['corrections_sha256'] is None
+    issues = validate_suggestions(doc, teams_dir=teams_dir)
+    assert any(s == 'WARN' and 'multiple config_sha' in m for s, _, m in issues)
 
 
 def test_export_suggestions_missing_files_raises(tmp_path, teams_dir, dataset):

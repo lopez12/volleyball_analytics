@@ -163,9 +163,25 @@ def test_calib_frame_refuses_to_overwrite_before_reading_the_video(tmp_path, cap
     assert image.read_text(encoding='utf-8') == SENTINEL
 
 
-def test_cli_validate_labels_on_missing_empty_and_valid(tmp_path, capsys):
+def test_cli_validate_labels_on_missing_empty_and_valid(tmp_path, capsys, monkeypatch):
+    from video_ai import feedback
+
+    # Missing explicit path is an error; missing default labels folder is 0 files (OK).
     assert main(['validate-labels', str(tmp_path / 'does-not-exist')]) == 1
+    capsys.readouterr()
+    monkeypatch.setattr(feedback, 'DEFAULT_LABELS_DIR', tmp_path / 'default_missing')
+    assert main(['validate-labels']) == 0
+    assert 'labels OK (0 file(s))' in capsys.readouterr().out
     empty = tmp_path / 'labels'
     empty.mkdir()
     assert main(['validate-labels', str(empty)]) == 0
     assert 'labels OK (0 file(s))' in capsys.readouterr().out
+
+
+def test_cli_export_suggestions_refuses_overwrite_without_force(tmp_path, capsys):
+    out = tmp_path / 'out.suggestions.json'
+    out.write_text(SENTINEL, encoding='utf-8')
+    args = ['export-suggestions', '--dataset', NOVA, '--match', '03_arcano', '--out', str(out)]
+    assert main(args) == 1
+    assert f'{out} already exists; pass --force to overwrite it' in capsys.readouterr().err
+    assert out.read_text(encoding='utf-8') == SENTINEL

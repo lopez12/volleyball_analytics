@@ -1,12 +1,15 @@
 """Validate and import Match Logger feedback into Phase 1 corrections and labels (#77 v1).
 
 Standard-library only. Validates ``va-feedback``, ``va-touch-labels`` and ``va-touch-times``
-documents, verifies each reviewed rally's raw ``contacts_sha256`` against the local
-``contacts.json`` before merging corrections, emits valid sibling ``*.corrections.json`` files
-(validated via ``contacts.apply_corrections``), writes text-only labels to ``video_ai/labels/``
-(no footage, crops or player names), and reports acceptance and error-rate metrics.
+documents, verifies each reviewed rally's raw ``contacts_sha256`` (and ``corrections_sha256``
+when present) against local files, **composes** new decisions onto any existing
+``*.corrections.json`` instead of replacing it, resolves ``add`` ids deterministically, checks
+each decision's ``original`` against the merged contacts, merges labels per rally (preserving
+other rallies in the match), writes text-only labels to ``video_ai/labels/`` (no footage, crops
+or player names), and reports acceptance and error-rate metrics on model predictions only.
 """
 
+import copy
 import json
 import os
 import tempfile
@@ -45,6 +48,7 @@ DECISION_OPS = ('confirm', 'edit', 'delete', 'add')
 DELETE_REASONS = ('pickup', 'opponent', 'duplicate', 'other')
 DEFAULT_LABELS_DIR = REPO_ROOT / 'video_ai' / 'labels'
 TIMING_TOLERANCE_S = 0.15
+_MATCH_TIME_EPS = 0.01
 
 
 def default_labels_path(dataset, match_file, labels_dir=None):
@@ -193,6 +197,15 @@ def validate_feedback(data, teams_dir=None):
                 issues.append(
                     (ERROR, f'{r_where}.contacts_sha256', 'expected a 64-hex SHA-256 string')
                 )
+            corr_sha = rally.get('corrections_sha256')
+            if corr_sha is not None and not is_sha256(corr_sha):
+                issues.append(
+                    (
+                        ERROR,
+                        f'{r_where}.corrections_sha256',
+                        'expected a 64-hex SHA-256 string or null',
+                    )
+                )
             run_window = _check_window(rally.get('run_window'), f'{r_where}.run_window', issues)
             status = rally.get('status')
             if status not in RALLY_STATUSES:
@@ -250,6 +263,26 @@ def validate_feedback(data, teams_dir=None):
                             )
                     else:
                         final = dec.get('final')
+                        if op == 'confirm' and orig_ok and isinstance(final, dict):
+                            if final.get('team') != dec['original'].get('team'):
+                                issues.append(
+                                    (
+                                        ERROR,
+                                        f'{d_where}.final.team',
+                                        'confirm cannot change team; use edit',
+                                    )
+                                )
+                                continue
+                            orig_jersey = dec['original'].get('jersey')
+                            if orig_jersey is not None and final.get('jersey') != orig_jersey:
+                                issues.append(
+                                    (
+                                        ERROR,
+                                        f'{d_where}.final.jersey',
+                                        'confirm cannot change jersey; use edit',
+                                    )
+                                )
+                                continue
                         if op == 'edit' and orig_ok and dec['original']['needs_review']:
                             if (
                                 isinstance(final, dict)
@@ -406,38 +439,62 @@ def _rate(num, den):
     return round(num / den, 4) if den else None
 
 
-def _build_corrections_for_rally(decisions, offset_s):
-    corrections = []
+def _parse_delete_note(note):
+    if not note:
+        return 'other', ''
+    head, sep, rest = note.partition(':')
+    if head in DELETE_REASONS:
+        return head, rest.strip() if sep else ''
+    return 'other', note
+
+
+def _split_existing_corrections(raw_doc, existing_corr):
+    """Map existing corrections into ``(by_raw_id, adds_by_id)`` using deterministic add ids."""
+    by_raw_id = {}
+    adds_by_id = {}
+    if not existing_corr:
+        return by_raw_id, adds_by_id
+    all_raw = list(raw_doc.get('contacts', [])) + list(raw_doc.get('deleted_contacts', []))
+    next_id = max([c.get('id', 0) for c in all_raw] + [0]) + 1
+    for entry in existing_corr.get('corrections', []):
+        if 'add' in entry:
+            adds_by_id[next_id] = copy.deepcopy(entry)
+            next_id += 1
+        elif 'id' in entry:
+            by_raw_id[entry['id']] = copy.deepcopy(entry)
+    return by_raw_id, adds_by_id
+
+
+def _verify_original_matches(dec_orig, actual, offset_s, where):
+    actual_t = round(actual['t'] - offset_s, 3)
+    if (
+        dec_orig['team'] != actual['team']
+        or dec_orig.get('jersey') != actual.get('jersey')
+        or dec_orig['needs_review'] != bool(actual['needs_review'])
+        or abs(dec_orig['t'] - actual_t) > _MATCH_TIME_EPS
+    ):
+        raise ValueError(
+            f'{where}: original does not match current contacts '
+            f'(feedback {dec_orig}, local '
+            f'{{t: {actual_t}, team: {actual["team"]!r}, jersey: {actual.get("jersey")!r}, '
+            f'needs_review: {bool(actual["needs_review"])}}})'
+        )
+
+
+def _compose_rally_corrections(
+    rally_id, raw_doc, merged_before, existing_corr, decisions, offset_s
+):
+    """Compose ``decisions`` onto existing corrections, verifying each ``original``."""
+    by_raw_id, adds_by_id = _split_existing_corrections(raw_doc, existing_corr)
+    merged_by_id = {c['id']: c for c in merged_before['contacts']}
+    new_adds = []
+    confirmed_unflagged_raw = set()
+
     for dec in decisions:
         op = dec['op']
         note = dec.get('note')
-        if op == 'confirm':
-            if not dec['original']['needs_review']:
-                continue
-            final = dec['final']
-            entry = {'id': dec['contact_id'], 'team': final['team'], 'jersey': final['jersey']}
-            if abs(final['t'] - dec['original']['t']) > 1e-6:
-                entry['t'] = round(final['t'] + offset_s, 3)
-            if note:
-                entry['note'] = note
-            corrections.append(entry)
-        elif op == 'edit':
-            final = dec['final']
-            entry = {
-                'id': dec['contact_id'],
-                'team': final['team'],
-                'jersey': final['jersey'],
-                't': round(final['t'] + offset_s, 3),
-            }
-            if note:
-                entry['note'] = note
-            corrections.append(entry)
-        elif op == 'delete':
-            entry = {'id': dec['contact_id'], 'delete': True}
-            entry['note'] = f'{dec["delete_reason"]}: {note}' if note else dec['delete_reason']
-            corrections.append(entry)
-        elif op == 'add':
-            final = dec['final']
+        final = dec.get('final')
+        if op == 'add':
             entry = {
                 'add': {
                     't': round(final['t'] + offset_s, 3),
@@ -447,8 +504,165 @@ def _build_corrections_for_rally(decisions, offset_s):
             }
             if note:
                 entry['note'] = note
-            corrections.append(entry)
-    return corrections
+            new_adds.append(entry)
+            continue
+
+        cid = dec['contact_id']
+        if cid not in merged_by_id:
+            raise ValueError(f'{rally_id}: no contact with id {cid}')
+        actual = merged_by_id[cid]
+        _verify_original_matches(dec['original'], actual, offset_s, f'{rally_id} contact {cid}')
+
+        if op == 'confirm':
+            if cid in adds_by_id or cid in by_raw_id:
+                continue
+            if actual['needs_review']:
+                entry = {'id': cid, 'team': final['team'], 'jersey': final['jersey']}
+                if abs(final['t'] - dec['original']['t']) > 1e-6:
+                    entry['t'] = round(final['t'] + offset_s, 3)
+                if note:
+                    entry['note'] = note
+                by_raw_id[cid] = entry
+            else:
+                confirmed_unflagged_raw.add(cid)
+        elif op == 'edit':
+            if cid in adds_by_id:
+                entry = {
+                    'add': {
+                        't': round(final['t'] + offset_s, 3),
+                        'team': final['team'],
+                        'jersey': final['jersey'],
+                    }
+                }
+                if note:
+                    entry['note'] = note
+                elif 'note' in adds_by_id[cid]:
+                    entry['note'] = adds_by_id[cid]['note']
+                adds_by_id[cid] = entry
+            else:
+                entry = {
+                    'id': cid,
+                    'team': final['team'],
+                    'jersey': final['jersey'],
+                    't': round(final['t'] + offset_s, 3),
+                }
+                if note:
+                    entry['note'] = note
+                by_raw_id[cid] = entry
+        elif op == 'delete':
+            if cid in adds_by_id:
+                adds_by_id.pop(cid)
+            else:
+                entry = {'id': cid, 'delete': True}
+                entry['note'] = f'{dec["delete_reason"]}: {note}' if note else dec['delete_reason']
+                by_raw_id[cid] = entry
+
+    composed = list(by_raw_id.values()) + list(adds_by_id.values()) + new_adds
+    return composed, by_raw_id, list(adds_by_id.values()) + new_adds, confirmed_unflagged_raw
+
+
+def _rally_label_rows(
+    rally, set_index, raw_doc, by_raw_id, surviving_adds, confirmed_unflagged_raw, offset_s
+):
+    """Build text-only label rows representing the composed state against raw model contacts."""
+    rows = []
+    for raw_c in raw_doc['contacts']:
+        cid = raw_c['id']
+        orig_t = round(raw_c['t'] - offset_s, 3)
+        was_flagged = bool(raw_c['needs_review'])
+        if cid in by_raw_id:
+            entry = by_raw_id[cid]
+            if entry.get('delete') is True:
+                reason, clean_note = _parse_delete_note(entry.get('note'))
+                rows.append(
+                    {
+                        'rally_id': rally['rally_id'],
+                        'set_index': set_index,
+                        'rally_index': rally['rally_index'],
+                        'contacts_sha256': rally['contacts_sha256'],
+                        'contact_id': cid,
+                        'op': 'delete',
+                        'delete_reason': reason,
+                        'original_team': raw_c['team'],
+                        'original_jersey': raw_c.get('jersey'),
+                        'original_t': orig_t,
+                        'was_flagged': was_flagged,
+                        'final_team': None,
+                        'final_jersey': None,
+                        'final_t': None,
+                        'note': clean_note,
+                    }
+                )
+            else:
+                final_team = entry.get('team', raw_c['team'])
+                final_jersey = entry.get('jersey', raw_c.get('jersey'))
+                final_t = round(entry.get('t', raw_c['t']) - offset_s, 3)
+                same = (
+                    final_team == raw_c['team']
+                    and final_jersey == raw_c.get('jersey')
+                    and abs(final_t - orig_t) <= TIMING_TOLERANCE_S
+                )
+                rows.append(
+                    {
+                        'rally_id': rally['rally_id'],
+                        'set_index': set_index,
+                        'rally_index': rally['rally_index'],
+                        'contacts_sha256': rally['contacts_sha256'],
+                        'contact_id': cid,
+                        'op': 'confirm' if same else 'edit',
+                        'delete_reason': None,
+                        'original_team': raw_c['team'],
+                        'original_jersey': raw_c.get('jersey'),
+                        'original_t': orig_t,
+                        'was_flagged': was_flagged,
+                        'final_team': final_team,
+                        'final_jersey': final_jersey,
+                        'final_t': final_t,
+                        'note': entry.get('note') or '',
+                    }
+                )
+        elif cid in confirmed_unflagged_raw:
+            rows.append(
+                {
+                    'rally_id': rally['rally_id'],
+                    'set_index': set_index,
+                    'rally_index': rally['rally_index'],
+                    'contacts_sha256': rally['contacts_sha256'],
+                    'contact_id': cid,
+                    'op': 'confirm',
+                    'delete_reason': None,
+                    'original_team': raw_c['team'],
+                    'original_jersey': raw_c.get('jersey'),
+                    'original_t': orig_t,
+                    'was_flagged': was_flagged,
+                    'final_team': raw_c['team'],
+                    'final_jersey': raw_c.get('jersey'),
+                    'final_t': orig_t,
+                    'note': '',
+                }
+            )
+    for add_entry in surviving_adds:
+        new_c = add_entry['add']
+        rows.append(
+            {
+                'rally_id': rally['rally_id'],
+                'set_index': set_index,
+                'rally_index': rally['rally_index'],
+                'contacts_sha256': rally['contacts_sha256'],
+                'contact_id': None,
+                'op': 'add',
+                'delete_reason': None,
+                'original_team': None,
+                'original_jersey': None,
+                'original_t': None,
+                'was_flagged': False,
+                'final_team': new_c['team'],
+                'final_jersey': new_c.get('jersey'),
+                'final_t': round(new_c['t'] - offset_s, 3),
+                'note': add_entry.get('note') or '',
+            }
+        )
+    return rows
 
 
 def import_feedback(
@@ -461,7 +675,7 @@ def import_feedback(
     dry_run=False,
     force=False,
 ):
-    """Validate feedback, check ``contacts_sha256``, write ``*.corrections.json`` and labels.
+    """Validate feedback, compose onto existing corrections, merge labels per rally.
 
     All rallies are validated in memory before any file is written. Existing output files are
     never overwritten unless ``force=True``.
@@ -470,8 +684,7 @@ def import_feedback(
         dict: Summary counts, acceptance rates, unflagged vs flagged error rates, and paths.
 
     Raises:
-        ValueError: Invalid feedback, missing/corrupt contacts file, ``contacts_sha256``
-            mismatch, or invalid generated corrections/labels.
+        ValueError: Invalid feedback/manifest/contacts/labels, hash mismatch, or bad original.
         FileExistsError: Target output exists and ``force=False``.
     """
     issues = validate_feedback(feedback_data, teams_dir=teams_dir)
@@ -489,10 +702,13 @@ def import_feedback(
     manifest_path = default_manifest_path(dataset, match_file, manifests_dir)
     manifest = None
     if manifest_path.is_file():
-        manifest, _ = load_manifest(manifest_path, check_video=False, teams_dir=teams_dir)
+        manifest, m_issues = load_manifest(manifest_path, check_video=False, teams_dir=teams_dir)
+        if manifest is None or has_errors(m_issues):
+            raise ValueError('\n'.join(format_issues(str(manifest_path), m_issues)))
 
     pending_writes = []
-    label_rows = []
+    reviewed_rally_ids = set()
+    new_label_rows = []
     reviewed = ignored = confirmed = edited = added = 0
     deleted_reasons = Counter()
     team_ok = jersey_ok = time_ok = non_add_non_del = 0
@@ -507,6 +723,7 @@ def import_feedback(
                 ignored += 1
                 continue
             reviewed += 1
+            reviewed_rally_ids.add(rally['rally_id'])
             ridx = rally['rally_index']
             c_path = rallies_root / f's{set_index}-r{ridx}.contacts.json'
             if not c_path.is_file():
@@ -518,27 +735,47 @@ def import_feedback(
                     f'(feedback {rally["contacts_sha256"][:12]}, local {actual_sha[:12]}); '
                     'contacts.json was regenerated since suggestions were exported'
                 )
+            corr_path = corrections_path(c_path)
+            actual_corr_sha = raw_file_sha256(corr_path) if corr_path.is_file() else None
+            if 'corrections_sha256' in rally and rally['corrections_sha256'] != actual_corr_sha:
+                raise ValueError(
+                    f'{rally["rally_id"]}: corrections_sha256 mismatch '
+                    '(corrections changed since suggestions were exported)'
+                )
             raw_doc, c_issues = load_contacts(c_path, use_corrections=False, teams_dir=teams_dir)
             if raw_doc is None or has_errors(c_issues):
                 raise ValueError('\n'.join(format_issues(str(c_path), c_issues)))
+            existing_corr = None
+            merged_before = raw_doc
+            if corr_path.is_file():
+                existing_corr = read_json(corr_path)
+                merged_before, m_issues = apply_corrections(
+                    raw_doc, existing_corr, corr_path.name, teams_dir=teams_dir
+                )
+                if merged_before is None or has_errors(m_issues):
+                    raise ValueError('\n'.join(format_issues(str(corr_path), m_issues)))
 
             decisions = rally['decisions']
-            corr_list = _build_corrections_for_rally(decisions, offset_s)
-            if corr_list:
-                corr_doc = {'schema_version': CONTACTS_SCHEMA_VERSION, 'corrections': corr_list}
-                target = corrections_path(c_path)
+            composed, by_raw_id, surviving_adds, confirmed_unflagged_raw = (
+                _compose_rally_corrections(
+                    rally['rally_id'], raw_doc, merged_before, existing_corr, decisions, offset_s
+                )
+            )
+            if composed:
+                corr_doc = {'schema_version': CONTACTS_SCHEMA_VERSION, 'corrections': composed}
                 merged, m_issues = apply_corrections(
-                    raw_doc, corr_doc, target.name, teams_dir=teams_dir
+                    raw_doc, corr_doc, corr_path.name, teams_dir=teams_dir
                 )
                 if merged is None or has_errors(m_issues):
-                    raise ValueError('\n'.join(format_issues(str(target), m_issues)))
-                pending_writes.append((target, corr_doc))
+                    raise ValueError('\n'.join(format_issues(str(corr_path), m_issues)))
+                pending_writes.append((corr_path, corr_doc))
 
+            merged_by_id = {c['id']: c for c in merged_before['contacts']}
             for dec in decisions:
                 op = dec['op']
                 orig = dec.get('original')
                 final = dec.get('final')
-                was_flagged = bool(orig['needs_review']) if orig else False
+                is_model = op != 'add' and merged_by_id[dec['contact_id']].get('source') == 'model'
                 if op == 'confirm':
                     confirmed += 1
                     is_error = False
@@ -556,46 +793,57 @@ def import_feedback(
                     added += 1
                     is_error = False
 
-                if op != 'add':
-                    if was_flagged:
+                if is_model:
+                    if orig['needs_review']:
                         flagged_total += 1
                         flagged_errors += int(is_error)
                     else:
                         unflagged_total += 1
                         unflagged_errors += int(is_error)
-                if op in ('confirm', 'edit'):
-                    non_add_non_del += 1
-                    team_ok += int(final['team'] == orig['team'])
-                    jersey_ok += int(final['jersey'] == orig.get('jersey'))
-                    time_ok += int(abs(final['t'] - orig['t']) <= TIMING_TOLERANCE_S)
+                    if op in ('confirm', 'edit'):
+                        non_add_non_del += 1
+                        team_ok += int(final['team'] == orig['team'])
+                        jersey_ok += int(final['jersey'] == orig.get('jersey'))
+                        time_ok += int(abs(final['t'] - orig['t']) <= TIMING_TOLERANCE_S)
 
-                label_rows.append(
-                    {
-                        'rally_id': rally['rally_id'],
-                        'set_index': set_index,
-                        'rally_index': ridx,
-                        'contacts_sha256': rally['contacts_sha256'],
-                        'contact_id': dec.get('contact_id'),
-                        'op': op,
-                        'delete_reason': dec.get('delete_reason'),
-                        'original_team': orig['team'] if orig else None,
-                        'original_jersey': orig.get('jersey') if orig else None,
-                        'original_t': orig['t'] if orig else None,
-                        'was_flagged': was_flagged,
-                        'final_team': final['team'] if final else None,
-                        'final_jersey': final['jersey'] if final else None,
-                        'final_t': final['t'] if final else None,
-                        'note': dec.get('note') or '',
-                    }
+            new_label_rows.extend(
+                _rally_label_rows(
+                    rally,
+                    set_index,
+                    raw_doc,
+                    by_raw_id,
+                    surviving_adds,
+                    confirmed_unflagged_raw,
+                    offset_s,
                 )
+            )
 
+    kept_label_rows = []
+    if out_labels_path.is_file():
+        existing_labels = read_json(out_labels_path)
+        ex_issues = validate_labels(existing_labels, teams_dir=teams_dir)
+        if has_errors(ex_issues):
+            raise ValueError('\n'.join(format_issues(str(out_labels_path), ex_issues)))
+        kept_label_rows = [
+            row
+            for row in existing_labels['contacts']
+            if row.get('rally_id') not in reviewed_rally_ids
+        ]
+    combined_rows = sorted(
+        kept_label_rows + new_label_rows,
+        key=lambda r: (
+            r['set_index'],
+            r['rally_index'],
+            r['final_t'] if r['final_t'] is not None else (r['original_t'] or 0.0),
+        ),
+    )
     labels_doc = {
         'schema_version': SCHEMA_VERSION,
         'kind': LABELS_KIND,
         'dataset': dataset,
         'match_file': match_file,
         'config_sha': (feedback_data.get('suggestions_ref') or {}).get('config_sha'),
-        'contacts': label_rows,
+        'contacts': combined_rows,
     }
     l_issues = validate_labels(labels_doc, teams_dir=teams_dir)
     if has_errors(l_issues):
