@@ -28,12 +28,17 @@ import gzip
 import hashlib
 import json
 import math
+import os
+import tempfile
 from pathlib import Path
 
 from video_ai.common import LETTERS
 from video_ai.runtime import create_session, model_files, verify_model
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+# The recognizer emits one CTC step per 8 input columns. A repeated-digit number ("11",
+# "22") needs a blank between its digits, so at least 3 steps (24 px).
+MIN_CROP_WIDTH = 24
 JERSEY_MODEL = 'pp-ocrv4-rec-en'
 DEFAULT_SETTINGS = {
     'every': 3,
@@ -411,11 +416,23 @@ class JerseyReader:
         self.settings = {**DEFAULT_SETTINGS, **(settings or {})}
 
     def probabilities(self, crop):
-        """BGR crop -> ``[T][C]`` softmax over the full alphabet (numpy array)."""
+        """BGR crop -> ``[T][C]`` softmax over the full alphabet (numpy array).
+
+        The crop is scaled to the model's input height at its own aspect ratio. A crop that ends
+        up narrower than ``MIN_CROP_WIDTH`` is padded with its median color rather than
+        stretched, so the digits keep their shape.
+        """
         cv2, np = _deps()
         height = self.settings['input_height']
-        width = max(16, int(math.ceil(height * crop.shape[1] / crop.shape[0])))
-        x = cv2.resize(crop, (width, height)).astype(np.float32) / 255.0
+        width = max(1, int(math.ceil(height * crop.shape[1] / crop.shape[0])))
+        x = cv2.resize(crop, (width, height))
+        if width < MIN_CROP_WIDTH:
+            left = (MIN_CROP_WIDTH - width) // 2
+            fill = [float(v) for v in np.median(x.reshape(-1, x.shape[2]), axis=0)]
+            x = cv2.copyMakeBorder(
+                x, 0, 0, left, MIN_CROP_WIDTH - width - left, cv2.BORDER_CONSTANT, value=fill
+            )
+        x = x.astype(np.float32) / 255.0
         x = ((x - 0.5) / 0.5).transpose(2, 0, 1)[None]
         return self.session.run(None, {self.input_name: x})[0][0]
 
@@ -581,8 +598,14 @@ def read_reads(path):
 
 
 def write_reads(path, doc):
-    """Write a jersey-reads document as compact gzip JSON."""
+    """Write a jersey-reads document as compact gzip JSON, atomically (see ``write_detections``)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(path, 'wt', encoding='utf-8') as f:
-        json.dump(doc, f, separators=(',', ':'))
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'wb') as raw, gzip.open(raw, 'wt', encoding='utf-8') as f:
+            json.dump(doc, f, separators=(',', ':'))
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)

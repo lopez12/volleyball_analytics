@@ -141,6 +141,10 @@ def _collinear_points(m):
     }
 
 
+def _time_offset(m):
+    m['sets'][0]['t_offset_s'] = 1.5
+
+
 @pytest.mark.parametrize(
     ('mutate', 'where', 'text'),
     [
@@ -161,6 +165,7 @@ def _collinear_points(m):
         (_empty_video, 'sets[0].video_file', 'a file name or null'),
         (_three_points, 'sets[0].court_calibration.points', 'at least 4'),
         (_collinear_points, 'sets[0].court_calibration.points', 'degenerate'),
+        (_time_offset, 'sets[0].t_offset_s', 'not supported yet'),
     ],
 )
 def test_manifest_rejects(manifest, tmp_path, teams_dir, mutate, where, text):

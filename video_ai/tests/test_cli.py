@@ -2,10 +2,40 @@ import json
 
 import pytest
 
+from video_ai import calibrate
 from video_ai.cli import main
 from video_ai.common import read_json, write_json
 
 NOVA = 'nova/atlas-chapalita-cup-2026'
+
+
+def _contacts_doc():
+    """A valid one-contact Phase 1 document for 07_omega set 1."""
+    return {
+        'schema_version': 1,
+        'dataset': NOVA,
+        'match_file': '07_omega',
+        'set_index': 1,
+        'video': {'file': '07_omega_set1.mp4', 'fps': 59.94},
+        'review_threshold': 0.6,
+        'contacts': [
+            {
+                'id': 1,
+                't': 13.84,
+                'frame': 830,
+                'team': 'own',
+                'jersey': '13',
+                'confidence': 0.88,
+                'contact_confidence': 0.93,
+                'id_confidence': 0.88,
+                'candidates': [{'jersey': '13', 'score': 0.88}, {'jersey': '11', 'score': 0.07}],
+                'track_id': 4,
+                'source': 'model',
+                'needs_review': False,
+                'review_reasons': [],
+            }
+        ],
+    }
 
 
 def test_sample_rallies_writes_sample_and_remembers_drawn_rallies(tmp_path, capsys):
@@ -54,31 +84,7 @@ def test_init_and_validate_manifest(tmp_path, capsys):
 
 
 def test_validate_contacts_and_csv(tmp_path, capsys):
-    doc = {
-        'schema_version': 1,
-        'dataset': NOVA,
-        'match_file': '07_omega',
-        'set_index': 1,
-        'video': {'file': '07_omega_set1.mp4', 'fps': 59.94},
-        'review_threshold': 0.6,
-        'contacts': [
-            {
-                'id': 1,
-                't': 13.84,
-                'frame': 830,
-                'team': 'own',
-                'jersey': '13',
-                'confidence': 0.88,
-                'contact_confidence': 0.93,
-                'id_confidence': 0.88,
-                'candidates': [{'jersey': '13', 'score': 0.88}, {'jersey': '11', 'score': 0.07}],
-                'track_id': 4,
-                'source': 'model',
-                'needs_review': False,
-                'review_reasons': [],
-            }
-        ],
-    }
+    doc = _contacts_doc()
     path = tmp_path / 'contacts.json'
     write_json(path, doc)
     assert main(['validate-contacts', str(path)]) == 0
@@ -106,3 +112,52 @@ def test_run_rallies_rejects_bad_decoder_params_before_touching_video(
     sample = tmp_path / 'missing.json'
     assert main(['run-rallies', '--sample', str(sample), '--param', param]) == 1
     assert text in capsys.readouterr().err
+
+
+SENTINEL = 'keep me\n'
+
+
+@pytest.mark.parametrize('command', ['eval-contacts', 'weak-labels'])
+def test_json_reports_do_not_overwrite_without_force(tmp_path, capsys, command):
+    pred = tmp_path / 'contacts.json'
+    write_json(pred, _contacts_doc())
+    gold = tmp_path / 'gold.csv'
+    gold.write_text('set,t,team,jersey\n1,13.84,own,13\n', encoding='utf-8')
+    report = tmp_path / 'report.json'
+    report.write_text(SENTINEL, encoding='utf-8')
+    args = [command, '--pred', str(pred), '--json', str(report)]
+    if command == 'eval-contacts':
+        args += ['--gold', str(gold)]
+
+    assert main(args) == 1
+    captured = capsys.readouterr()
+    assert f'{report} already exists; pass --force to overwrite it' in captured.err
+    assert captured.out == ''
+    assert report.read_text(encoding='utf-8') == SENTINEL
+
+    assert main([*args, '--force']) == 0
+    assert f'wrote {report}' in capsys.readouterr().out
+    assert read_json(report)['set'] == 1
+
+
+def test_calib_frame_refuses_to_overwrite_before_reading_the_video(tmp_path, capsys, monkeypatch):
+    def no_video(*args, **kwargs):
+        raise AssertionError('the video must not be read')
+
+    monkeypatch.setattr(calibrate, 'background_frame', no_video)
+    image = tmp_path / 'calib.jpg'
+    image.write_text(SENTINEL, encoding='utf-8')
+    missing = tmp_path / 'missing.json'
+    args = ['calib-frame', '--dataset', NOVA, '--match', '07_omega', '--set', '1']
+    args += ['--manifest', str(missing), '--out', str(image)]
+
+    assert main(args) == 1
+    captured = capsys.readouterr()
+    assert f'{image} already exists; pass --force to overwrite it' in captured.err
+    assert 'cannot read manifest' not in captured.out
+    assert image.read_text(encoding='utf-8') == SENTINEL
+
+    # With --force the command gets past the check and stops at the missing manifest.
+    assert main([*args, '--force']) == 1
+    assert 'cannot read manifest' in capsys.readouterr().out
+    assert image.read_text(encoding='utf-8') == SENTINEL

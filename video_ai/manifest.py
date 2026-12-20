@@ -6,8 +6,9 @@ must travel with the code to whichever machine runs the analysis. They are valid
 the dataset's team.json, which stays the roster authority.
 
 Times are seconds in each set's video, the same base as the match log's ``@t:``.
-``t_offset_s`` is added to a ``@t:`` time to get the time in the local video file (0 when the
-local file is the one uploaded to YouTube). ``start_lineup`` is the official six at 0-0 (court
+``t_offset_s`` is reserved for a local file that differs from the one uploaded to YouTube (the
+local time would be ``@t:`` + offset); only 0 is accepted until the pipeline applies it (#77).
+``start_lineup`` is the official six at 0-0 (court
 positions 1..6); ``video_ai.rotation`` derives the lineup of every rally from it and the log,
 including sets whose recording starts mid-set. ``video_file`` may be null (no video for that
 set yet); relative paths resolve against the manifest folder, then the local video folder.
@@ -158,6 +159,12 @@ def _check_set(entry, where, roster, base_dir, check_video, issues):
     offset = entry.get('t_offset_s', 0.0)
     if not is_number(offset):
         issues.append((ERROR, f'{where}.t_offset_s', f'expected a number, got {offset!r}'))
+    elif offset != 0:
+        # Reserved: the pipeline reads the local file on the @t: time base, so a non-zero
+        # offset would silently misalign every frame until it is wired through (#77).
+        issues.append(
+            (ERROR, f'{where}.t_offset_s', f'non-zero offsets are not supported yet, got {offset}')
+        )
     side = entry.get('own_side_at_start')
     if side not in SIDES:
         issues.append(

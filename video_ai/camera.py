@@ -105,14 +105,32 @@ def drifted_calibration(calibration, warp):
 
 
 class DriftTracker:
-    """Per-set drift correction with a cached reference background."""
+    """Per-set drift correction with a cached reference background.
 
-    def __init__(self, video_path, calibration, reference_frames=5, span_s=4.0):
+    Args:
+        video_path: The set's video.
+        calibration (dict): ``court_calibration`` with the time ``t`` its points were taken at.
+        reference_frames (int): Frames in each background median.
+        span_s (float): Seconds each background median covers.
+        min_correlation (float): ECC correlations below this are not trusted: ``court_at``
+            keeps the set calibration (the caller still sees the low correlation).
+
+    Raises:
+        ValueError: The calibration has no numeric ``t``.
+    """
+
+    def __init__(
+        self, video_path, calibration, reference_frames=5, span_s=4.0, min_correlation=0.0
+    ):
+        t = calibration.get('t')
+        if isinstance(t, bool) or not isinstance(t, (int, float)):
+            raise ValueError('court_calibration has no time "t"; re-run calibrate')
         self.video_path = video_path
         self.calibration = calibration
         self.court = Court(calibration)
         self.count = reference_frames
         self.span = span_s
+        self.min_correlation = min_correlation
         self._reference = None
 
     def reference(self):
@@ -132,6 +150,6 @@ class DriftTracker:
             'correlation': round(correlation, 3),
             'warp': [[round(v, 5) for v in row] for row in warp],
         }
-        if correlation <= 0.0:
+        if correlation <= 0.0 or correlation < self.min_correlation:
             return self.court, info
         return Court(drifted_calibration(self.calibration, warp)), info

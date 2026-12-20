@@ -19,8 +19,9 @@ present and verified.
 **RAVEL-VB-013.** A 9-frame, 640×360 RGB clip model (about 2 M parameters, ONNX opset 17). It is
 RAVEL-VB-012 plus a touch head. It was picked because the touch score gives "who touched the
 ball" directly; the ball-only VballNet models from the same repository would need a separate
-person detector and a contact heuristic. Runs at about 95 fps with DirectML on the development
-laptop. **Provenance note:** the upstream README describes the network's encoder as "yolo26n"
+person detector and a contact heuristic. Runs at about 118 fps with DirectML on the development
+laptop's NVIDIA T1200 (per-provider measurements in the [README](README.md#machine-profiles)).
+**Provenance note:** the upstream README describes the network's encoder as "yolo26n"
 (the sidecar has `"yolo_cfg": "yolo26n.yaml"`). This pipeline runs only the ONNX file with
 onnxruntime; no Ultralytics code is installed or imported, and the upstream inference project
 does not depend on it. The training code is not published, so it cannot be checked whether the

@@ -129,9 +129,10 @@ def refine_calibration(frame, calibration, steps=STEPS_PX, mask=None):
         mask: Optional precomputed ``white_line_mask``.
 
     Returns:
-        tuple[dict, float, float]: The refined calibration (same image size, points at the
-        four court corners), and the line-fit cost before and after (mean px, lower is
-        better, capped at ``TRUNCATE_PX``).
+        tuple[dict, float, float]: The refined calibration (the input's other keys, such as
+        the image size and the time ``t``, unchanged; points at the four court corners), and
+        the line-fit cost before and after (mean px, lower is better, capped at
+        ``TRUNCATE_PX``).
     """
     cv2, np = _deps()
     mask = white_line_mask(frame) if mask is None else mask
@@ -161,7 +162,8 @@ def refine_calibration(frame, calibration, steps=STEPS_PX, mask=None):
         }
         for i in range(4)
     ]
-    return {'image_size': list(calibration['image_size']), 'points': points}, before, best
+    refined = {**calibration, 'image_size': list(calibration['image_size']), 'points': points}
+    return refined, before, best
 
 
 def draw_court(frame, calibration, color=(0, 0, 255), thickness=2):

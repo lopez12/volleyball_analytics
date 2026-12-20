@@ -108,6 +108,22 @@ class MatchContext:
         self.set_roles = set_roles(log_text)
         config = load_team_config(dataset_dir(dataset, teams_dir) / 'team.json')
         self.roster_positions = dict(config['positions'])
+        self._trackers = {}
+
+    def drift_tracker(self, set_index, video, calibration, min_correlation=0.0):
+        """The set's ``camera.DriftTracker``, created once per (set, video).
+
+        Its reference background is the slow part, so the rallies of a set share it.
+
+        Raises:
+            ValueError: The calibration has no time ``t``.
+        """
+        from video_ai.camera import DriftTracker
+
+        key = (set_index, str(video))
+        if key not in self._trackers:
+            self._trackers[key] = DriftTracker(video, calibration, min_correlation=min_correlation)
+        return self._trackers[key]
 
     def roles(self, set_index):
         """Jersey -> role for one set: roster positions with the set's ``@role:`` overrides."""
@@ -180,21 +196,44 @@ def _model_loader(profile_name):
         return state['reader']
 
     load.reader = reader
+    load.resolve = resolve
     load.state = state
     return load
 
 
+def _stale_detections(doc, video, window, profile):
+    """Why a cached detections document cannot be reused, or None when it can."""
+    from video_ai.detect import SCHEMA_VERSION
+
+    expected = {
+        'schema_version': SCHEMA_VERSION,
+        'video': Path(video).name,
+        'window': window,
+        'model': profile['contact_model'],
+        'frame_step': profile['frame_step'],
+    }
+    for key, value in expected.items():
+        if doc.get(key) != value:
+            return f'{key} is {doc.get(key)!r}, not {value!r}'
+    return None
+
+
 def ensure_detections(dataset, rally, video, loader, redetect=False, work_dir=None, log=print):
-    """Return the rally's detections, running the model when the cache is missing or stale."""
+    """Return the rally's detections, running the model when the cache is missing or stale.
+
+    A cache is reused only while its schema, video file name, window, contact model and
+    frame step match this run (so switching profiles, e.g. ``cpu-low`` to ``gpu``, re-runs).
+    """
     from video_ai.detect import detect_window, read_detections, write_detections
 
     path = detections_path(dataset, rally['rally_id'], work_dir)
     window = [round(float(v), 3) for v in rally['run_window']]
     if path.is_file() and not redetect:
         doc = read_detections(path)
-        if doc.get('window') == window:
+        stale = _stale_detections(doc, video, window, loader.resolve()['profile'])
+        if stale is None:
             return doc
-        log(f'  cached detections cover {doc.get("window")}, not {window}; re-running')
+        log(f'  cached detections are stale ({stale}); re-running')
     state = loader()
     log(f'  detecting {window[0]:.2f}-{window[1]:.2f}s ({state["name"]})')
     doc = detect_window(
@@ -218,7 +257,7 @@ def ensure_jersey_reads(
     Reading is off when the manifest has no ``own_team.number_color``, the profile names no
     ``jersey_model`` or its weights are missing (``fetch-models``). Names are read too when
     the manifest lists ``own_team.shirt_names``. The cache is reused while it belongs to the
-    same detections, number color, roster and names.
+    same reader model, detections, number color, roster and names.
     """
     from video_ai.jersey import (
         SCHEMA_VERSION,
@@ -244,12 +283,14 @@ def ensure_jersey_reads(
         doc = read_reads(path)
         cached = (
             doc.get('schema_version'),
+            doc.get('model'),
             doc.get('detections'),
             doc.get('color'),
             doc.get('roster'),
             doc.get('names'),
         )
-        if cached == (SCHEMA_VERSION, digest, color, roster, names):
+        model_id = loader.resolve()['profile'].get('jersey_model')
+        if cached == (SCHEMA_VERSION, model_id, digest, color, roster, names):
             return doc
     get_reader = getattr(loader, 'reader', None)
     reader = get_reader() if get_reader else None
@@ -312,19 +353,26 @@ def run_rally(
     Returns:
         dict: ``{'rally_id', 'contacts', 'path', 'debug', 'seconds'}``.
     """
-    from video_ai.camera import DriftTracker
     from video_ai.court import Court
 
     started = time.perf_counter()
     dataset = context.dataset
     entry = context.set_entry(rally['set'])
-    video = context.video(rally['set'])
-    detections = ensure_detections(dataset, rally, video, loader, redetect, work_dir, log)
     calibration = entry.get('court_calibration')
     if not calibration:
         raise ValueError(f'{rally["rally_id"]}: the set has no court_calibration')
+    video = context.video(rally['set'])
+    detections = ensure_detections(dataset, rally, video, loader, redetect, work_dir, log)
+    if list(detections.get('image_size') or []) != list(calibration['image_size']):
+        raise ValueError(
+            f'{rally["rally_id"]}: detections are {detections.get("image_size")} px but the '
+            f'court calibration is {calibration["image_size"]} px'
+        )
     try:
-        court, drift = DriftTracker(video, calibration).court_at(rally['start'])
+        tracker = context.drift_tracker(
+            rally['set'], video, calibration, params['camera_min_correlation']
+        )
+        court, drift = tracker.court_at(rally['start'])
     except ValueError as exc:
         log(f'  drift correction failed ({exc}); using the set calibration')
         court, drift = Court(calibration), {'correlation': 0.0}
@@ -382,6 +430,18 @@ def run_rally(
     }
 
 
+def _skip_reason(context, set_index):
+    """Why a full sample run skips a set's rallies (no video or calibration), or None."""
+    entry = context.set_entry(set_index)
+    if not entry.get('court_calibration'):
+        return f'set {set_index} has no court_calibration'
+    try:
+        context.video(set_index)
+    except FileNotFoundError as exc:
+        return str(exc)
+    return None
+
+
 def run_sample(
     sample_path,
     profile=None,
@@ -396,12 +456,22 @@ def run_sample(
 ):
     """Run every rally of a sample file (or only the rally ids in ``only``).
 
+    In a full run, rallies whose set has no video file or no court calibration are skipped
+    with a ``[SKIP]`` line (e.g. a development match whose video is not shared yet).
+
+    Raises:
+        ValueError: An id in ``only`` is not in the sample.
+
     Returns:
         list[dict]: ``run_rally`` results, in sample order.
     """
     sample = read_json(sample_path)
     dataset = sample['dataset']
     params = params_with(params)
+    if only:
+        missing = sorted(set(only) - {rally['rally_id'] for rally in sample['rallies']})
+        if missing:
+            raise ValueError(f'{sample_path}: no rally {", ".join(missing)} in the sample')
     loader = _model_loader(profile)
     contexts, results = {}, []
     for rally in sample['rallies']:
@@ -410,10 +480,14 @@ def run_sample(
         match_file = rally['match_file']
         if match_file not in contexts:
             contexts[match_file] = MatchContext(dataset, match_file, teams_dir)
+        context = contexts[match_file]
+        if not only:
+            reason = _skip_reason(context, rally['set'])
+            if reason:
+                log(f'[SKIP] {rally["rally_id"]}: {reason}')
+                continue
         log(f'{rally["rally_id"]}: {" ".join(rally.get("human_tokens") or []) or "-"}')
-        result = run_rally(
-            contexts[match_file], rally, loader, params, redetect, sheet, work_dir, log, jersey
-        )
+        result = run_rally(context, rally, loader, params, redetect, sheet, work_dir, log, jersey)
         summary = ' '.join(
             (c['jersey'] or '?') if c['team'] == 'own' else c['team'][0].upper()
             for c in result['contacts']

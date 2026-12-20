@@ -94,6 +94,13 @@ One 26 s rally window end to end took 38.9 s with `cpu` and 24.5 s with `gpu`. T
 name reader always runs on the CPU (number crops vary in width, which is slow on DirectML). A
 stronger GPU pays off for whole sets and for fine-tuning models on reviewed rallies.
 
+A GPU provider that fails to start falls back to the CPU. `run-rallies` therefore names the
+provider that actually ran the contact model in each `detected … frames` line (e.g.
+`provider CPUExecutionProvider`) and warns when it differs from the profile's first choice. When
+CUDA is requested, the pipeline first calls `onnxruntime.preload_dlls()` (onnxruntime 1.21 and
+later) so the CUDA and cuDNN DLLs installed from pip wheels are found on Windows; a failure there
+is only logged.
+
 ## Commands
 
 Run from the repository root. Commands that only read logs and JSON work with the system Python;
@@ -118,7 +125,9 @@ python -m video_ai weak-labels --pred path/to/contacts.json            # whole-s
 jersey reads per rally (`--redetect` ignores the cache), takes decoder overrides as
 `--param key=JSON` (e.g. `--param ocr_window_s=1.0`), `--rally 07_omega:s1-r5` to run a single
 rally, `--no-jersey` to skip number reading and `--no-sheet` to skip review images. Commands never
-overwrite an existing output file without `--force`. Validators print issues in
+overwrite an existing output file without `--force`; that includes `eval-contacts --json`,
+`weak-labels --json` and the `calib-frame` image (re-running `calib-frame` for the same set needs
+`--force` or another `--out`). Validators print issues in
 `validate_logs.py`'s style (`file:json.path: [ERROR] message`) and exit with 1 on an error.
 
 ## Inputs
@@ -135,7 +144,7 @@ scores, the deciding set's side switch); a person fills in the rest:
 | `opponent.name`, `jersey_color`, `secondary_color` | the opponent's kit |
 | `*.description` | free text, e.g. "black with golden stripes and numbers; no libero" |
 | `sets[].video_file` | file name, looked up beside the manifest, then in `video_ai/videos/` (the tool never downloads) |
-| `sets[].t_offset_s` | local-file time = `@t:` time + offset (0 when the file is the uploaded video) |
+| `sets[].t_offset_s` | reserved; must be `0` (the local file is the uploaded video). A non-zero offset is a validation ERROR until the pipeline applies it (#77) |
 | `sets[].own_side_at_start` | `near` or `far`: our side as seen from the camera at t = 0 |
 | `sets[].side_changes` | video times (s) when the teams change sides, e.g. at 8 points in set 3 |
 | `sets[].start_lineup` | our six, court positions `"1"`–`"6"` → jersey: at **0-0**, or at the recording start when the video starts mid-set (any rotation of the right serve order works; the rotations already played are voted) |
@@ -180,8 +189,10 @@ action letters, outcomes, zones and coordinates are forbidden**, and every conta
 `unknown_team`, `camera_moved`, `inferred_contact`).
 
 A **review sheet** (`<sN-rM>.review.jpg`) beside it shows one tile per contact: the frame with
-the chosen player's box (green own, red opponent, grey unknown), the runner-up candidates, the
-detected ball and a caption with time, team, jersey and confidences (orange when flagged).
+the chosen player's box (green own, red opponent, grey unknown), the detected ball when it is
+confident, and a caption with time, team, jersey and confidences (orange when flagged). When no
+jersey is committed, the caption also lists the candidate jerseys with their scores as text;
+their boxes are not drawn.
 
 **`*.corrections.json`** (beside a contacts file): reviewer fixes, merged on load with
 `source: "human"` provenance; the model output itself is never edited.
@@ -317,7 +328,8 @@ are a development and tuning tool, not a CI job.
    (`missed_contact`, `false_contact`, `timing`, `wrong_team`, `wrong_jersey_unflagged`,
    `wrong_jersey_flagged`, `ball_lost`) and `note`.
 4. Tune and repeat with new tune samples. Then freeze the settings and run
-   `--purpose check` (20 new rallies). Only that final check is recorded in `EVALUATION.md`.
+   `--purpose check` (20 new rallies). Only that final check will be recorded, in
+   `EVALUATION.md` (planned; it is written with the first check run and does not exist yet).
 5. After the check passes: one whole set, then one whole match (`weak-labels`), then the gold
    clips (`eval-contacts`) and the held-out matches.
 

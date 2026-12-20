@@ -141,6 +141,12 @@ def _jersey_without_id_confidence(d):
     contact['confidence'] = contact['contact_confidence']
 
 
+def _unnamed_own_contact_not_flagged(d):
+    contact = d['contacts'][3]
+    contact['jersey'] = contact['id_confidence'] = None
+    contact['confidence'] = contact['contact_confidence']
+
+
 @pytest.mark.parametrize(
     ('mutate', 'where'),
     [
@@ -154,6 +160,7 @@ def _jersey_without_id_confidence(d):
         (_candidates_unsorted, 'contacts[2].candidates[1].score'),
         (_outside_rally_window, 'contacts[3].t'),
         (_jersey_without_id_confidence, 'contacts[0].id_confidence'),
+        (_unnamed_own_contact_not_flagged, 'contacts[3].needs_review'),
     ],
 )
 def test_contract_violations(doc, teams_dir, mutate, where):
@@ -208,6 +215,8 @@ def test_corrections_override_delete_and_add_with_provenance(doc, teams_dir):
         ({'add': {'t': 3.0, 'team': 'opponent', 'jersey': '5'}}, 'corrections[0].add.jersey'),
         ({'id': 1, 'delete': True, 'jersey': '5'}, 'corrections[0]'),
         ({'id': 1}, 'corrections[0]'),
+        ({'id': 1, 'jersey': ['5']}, 'corrections[0].jersey'),
+        ({'add': {'t': 3.0, 'team': 'own', 'jersey': '5', 'grade': '#'}}, 'corrections[0].add'),
     ],
 )
 def test_bad_corrections_are_rejected(doc, teams_dir, entry, where):
@@ -216,6 +225,14 @@ def test_bad_corrections_are_rejected(doc, teams_dir, entry, where):
     )
     assert merged is None
     assert where in [w for _, w, _ in issues]
+
+
+@pytest.mark.parametrize('version', [True, 1.0, '1'])
+def test_corrections_need_an_integer_schema_version(doc, teams_dir, version):
+    merged, issues = apply_corrections(
+        doc, {'schema_version': version, 'corrections': []}, teams_dir=teams_dir
+    )
+    assert merged is None and issues[0][1] == 'schema_version'
 
 
 def test_load_contacts_merges_the_sibling_corrections_file(doc, teams_dir, tmp_path):

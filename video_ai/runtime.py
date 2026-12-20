@@ -38,11 +38,40 @@ def models_dir():
     return Path(override) if override else DEFAULT_MODELS_DIR
 
 
+def _plain_file_name(name):
+    """Return True for a bare file name that cannot leave the models folder."""
+    return (
+        isinstance(name, str)
+        and name.strip() == name
+        and name not in ('', '.')
+        and '..' not in name
+        and not any(sep in name for sep in ('/', '\\', ':'))
+    )
+
+
+def _valid_file_entry(item):
+    if not isinstance(item, dict):
+        return False
+    url, size, sha = item.get('url'), item.get('size'), item.get('sha256')
+    return (
+        _plain_file_name(item.get('name'))
+        and isinstance(url, str)
+        and url.startswith('https://')
+        and type(size) is int
+        and size > 0
+        and isinstance(sha, str)
+        and len(sha) == 64
+        and all(c in '0123456789abcdef' for c in sha)
+    )
+
+
 def load_registry(path=MODELS_JSON):
     """Return ``{model_id: entry}`` from models.json.
 
     Raises:
-        ValueError: A model entry lacks files, a URL, a size or a 64-hex SHA-256.
+        ValueError: A model entry lacks files or a license, or a file entry lacks a plain file
+            name (no path separators, drive or ``..``), an https URL, a positive integer size
+            or a lowercase 64-hex SHA-256.
     """
     data = read_json(path)
     models = data.get('models') if isinstance(data, dict) else None
@@ -53,15 +82,8 @@ def load_registry(path=MODELS_JSON):
         if not isinstance(files, list) or not files:
             raise ValueError(f'{path}: model {model_id} has no files')
         for item in files:
-            sha = item.get('sha256', '')
-            if (
-                not isinstance(item.get('name'), str)
-                or not str(item.get('url', '')).startswith('https://')
-                or not isinstance(item.get('size'), int)
-                or len(sha) != 64
-                or any(c not in '0123456789abcdef' for c in sha)
-            ):
-                raise ValueError(f'{path}: model {model_id} has an incomplete file entry {item}')
+            if not _valid_file_entry(item):
+                raise ValueError(f'{path}: model {model_id} has an invalid file entry {item}')
         if not entry.get('license'):
             raise ValueError(f'{path}: model {model_id} has no license')
     return models
@@ -167,21 +189,34 @@ def fetch_models(
     """Download registered model files, verifying size and SHA-256 before keeping them.
 
     Args:
-        model_ids (list[str] | None): Models to fetch (default: all registered).
+        model_ids (list[str] | None): Models to fetch; None fetches every registered model and
+            an explicit empty list fetches nothing.
         registry (dict | None): From ``load_registry`` (tests pass their own).
         directory (str | Path | None): Target folder (default: ``models_dir()``).
         force (bool): Download again even when a verified copy exists.
         opener (callable | None): ``url -> binary file-like`` (tests); urllib by default.
         log (callable): Progress printer.
 
+    Returns:
+        list[Path]: The verified local files of the requested models (already present or
+            downloaded), in registry order; empty when ``model_ids`` is empty.
+
     Raises:
-        ValueError: A download does not match its recorded size or checksum.
+        ValueError: An unknown model id, or a download does not match its recorded size or
+            checksum.
     """
     registry = registry or load_registry()
+    ids = list(registry) if model_ids is None else list(model_ids)
+    for model_id in ids:
+        if model_id not in registry:
+            raise ValueError(f'unknown model {model_id!r}; registered: {", ".join(registry)}')
+    if not ids:
+        return []
     base = Path(directory or models_dir())
     base.mkdir(parents=True, exist_ok=True)
     opener = opener or (lambda url: urllib.request.urlopen(url, timeout=60))  # noqa: S310
-    for model_id in model_ids or list(registry):
+    verified = []
+    for model_id in ids:
         paths = model_files(model_id, registry, base)
         for item in registry[model_id]['files']:
             path = paths[item['name']]
@@ -192,6 +227,7 @@ def fetch_models(
                 and _sha256(path) == item['sha256']
             ):
                 log(f'ok      {path.name}')
+                verified.append(path)
                 continue
             fd, tmp = tempfile.mkstemp(dir=base, suffix='.part')
             try:
@@ -205,9 +241,11 @@ def fetch_models(
                     )
                 os.replace(tmp, path)
                 log(f'fetched {path.name} ({size} bytes, {registry[model_id]["license"]})')
+                verified.append(path)
             finally:
                 if os.path.exists(tmp):
                     os.remove(tmp)
+    return verified
 
 
 def import_onnxruntime():
@@ -225,14 +263,54 @@ def resolve_profile(name=None, profiles_doc=None):
     return select_profile(profiles_doc or load_profiles(), name, ort.get_available_providers())
 
 
-def create_session(model_path, providers, threads=0):
-    """Create an ONNX Runtime session on the first provider that starts.
+def _stderr(message):
+    print(message, file=sys.stderr)
+
+
+def preload_cuda_dlls(ort, log=_stderr):
+    """Load the CUDA/cuDNN DLLs bundled with the ``onnxruntime-gpu`` wheels, if supported.
+
+    On Windows without a system CUDA Toolkit, onnxruntime-gpu may not find the DLLs that the
+    ``nvidia-*`` wheels install and then silently runs on the CPU. ``onnxruntime.preload_dlls``
+    (1.21+) loads them first. A failure is only logged: the session still starts, and the
+    active provider shows whether CUDA is used.
 
     Returns:
-        tuple: ``(session, active_providers)``.
+        bool: True when ``preload_dlls`` ran without raising.
+    """
+    preload = getattr(ort, 'preload_dlls', None)
+    if not callable(preload):
+        return False
+    try:
+        preload()
+    except Exception as exc:  # optional DLL preloading must never stop a run
+        log(f'warning: onnxruntime.preload_dlls() failed ({exc}); CUDA may fall back to CPU')
+        return False
+    return True
+
+
+def create_session(model_path, providers, threads=0, log=_stderr):
+    """Create an ONNX Runtime session on the first provider that starts.
+
+    When CUDA is requested, the wheel-bundled CUDA DLLs are preloaded first (see
+    ``preload_cuda_dlls``). onnxruntime's own warnings are silenced (severity ERROR and up); a
+    fallback from the preferred provider is reported through ``log`` instead.
+
+    Args:
+        model_path (str | Path): The ``.onnx`` file.
+        providers (list[str]): Execution providers in order of preference.
+        threads (int): ``intra_op_num_threads`` (0 = onnxruntime's default).
+        log (callable): Warning printer (stderr by default).
+
+    Returns:
+        tuple: ``(session, active_providers)``; ``active_providers[0]`` is the provider that
+            actually runs the model.
     """
     ort = import_onnxruntime()
+    if 'CUDAExecutionProvider' in providers:
+        preload_cuda_dlls(ort, log)
     options = ort.SessionOptions()
+    options.log_severity_level = 3
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     if threads:
         options.intra_op_num_threads = int(threads)
@@ -241,7 +319,13 @@ def create_session(model_path, providers, threads=0):
         options.enable_mem_pattern = False
         options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     session = ort.InferenceSession(str(model_path), sess_options=options, providers=providers)
-    return session, session.get_providers()
+    active = list(session.get_providers())
+    if providers and (not active or active[0] != providers[0]):
+        log(
+            f'warning: {Path(model_path).name} requested {providers[0]} but runs on '
+            f'{active[0] if active else "no provider"}'
+        )
+    return session, active
 
 
 def environment_report(profile_name=None):

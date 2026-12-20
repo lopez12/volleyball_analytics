@@ -28,13 +28,13 @@ UNKNOWN_JERSEY = '?'
 
 
 def load_gold(path, roster):
-    """Read a gold CSV.
+    """Read a gold CSV (UTF-8, with or without the BOM that Excel writes).
 
     Returns:
         tuple[list[dict], list]: Rows ``{line, set, t, team, jersey}`` and line-style issues.
     """
     rows, issues = [], []
-    with open(path, encoding='utf-8', newline='') as f:
+    with open(path, encoding='utf-8-sig', newline='') as f:
         reader = csv.reader(f)
         header = next(reader, None)
         if header != GOLD_HEADER:
@@ -119,6 +119,12 @@ def _ratio(num, den):
     return round(num / den, 4) if den else None
 
 
+def _f1(tp, n_pred, n_gold):
+    """F1 from raw counts, ``2 tp / (pred + gold)``; None (undefined) when both are empty."""
+    total = n_pred + n_gold
+    return round(2 * tp / total, 4) if total else None
+
+
 def top1_jersey(contact):
     """Return the committed jersey, else the best candidate's jersey, else None."""
     if contact.get('jersey') is not None:
@@ -130,6 +136,18 @@ def top1_jersey(contact):
 def evaluate_contacts(gold_rows, contacts_doc, window=None):
     """Score predicted contacts of one set against gold contacts.
 
+    Detection: per tolerance, matched pairs (tp), precision ``tp / pred``, recall
+    ``tp / gold`` and F1 ``2 tp / (pred + gold)`` from the raw counts (None when both are empty,
+    like precision and recall).
+
+    Identity (at ``PRIMARY_TOLERANCE``, over matched pairs): every matched own gold contact is
+    exactly one of *committed* (predicted own with a jersey), *abstained* (predicted own without
+    a jersey) or *wrong team* (predicted ``opponent`` or ``unknown``), so
+    ``matched_own = committed + abstained + own_wrong_team``; ``abstain_rate`` is
+    ``abstained / matched_own`` and ``own_wrong_team`` is the count. A wrong team, a wrong or
+    missing jersey on an own contact, and an own prediction for an opponent contact all count as
+    ``wrong_identities``; ``review_coverage`` is the share of those flagged ``needs_review``.
+
     Args:
         gold_rows (list[dict]): From ``load_gold``; only rows of the document's set are used.
         contacts_doc (dict): A validated contacts document.
@@ -138,8 +156,16 @@ def evaluate_contacts(gold_rows, contacts_doc, window=None):
 
     Returns:
         dict: Per-tolerance P/R/F1 and identity metrics at the primary tolerance.
+
+    Raises:
+        ValueError: The gold file has no contacts for the set, or ``window`` ends before it
+            starts.
     """
     set_index = contacts_doc['set_index']
+    if window is not None:
+        lo, hi = window
+        if not lo <= hi:
+            raise ValueError(f'window start {lo} is after its end {hi}')
     gold = [row for row in gold_rows if row['set'] == set_index]
     if not gold:
         raise ValueError(f'the gold file has no contacts for set {set_index}')
@@ -166,26 +192,20 @@ def evaluate_contacts(gold_rows, contacts_doc, window=None):
     for tol in TOLERANCES:
         pairs = match_events(gold_t, pred_t, tol)
         tp = len(pairs)
-        precision, recall = _ratio(tp, len(pred)), _ratio(tp, len(gold))
-        f1 = (
-            round(2 * precision * recall / (precision + recall), 4)
-            if precision and recall
-            else (0.0 if precision is not None and recall is not None else None)
-        )
         errors = [abs(gold_t[i] - pred_t[j]) for i, j in pairs]
         report['detection'][f'{tol:.2f}'] = {
             'tp': tp,
             'fp': len(pred) - tp,
             'fn': len(gold) - tp,
-            'precision': precision,
-            'recall': recall,
-            'f1': f1,
+            'precision': _ratio(tp, len(pred)),
+            'recall': _ratio(tp, len(gold)),
+            'f1': _f1(tp, len(pred), len(gold)),
             'median_abs_dt': round(statistics.median(errors), 4) if errors else None,
         }
         if tol == PRIMARY_TOLERANCE:
             primary_pairs = pairs
 
-    team_ok = own = top1_ok = committed = committed_ok = abstained = 0
+    team_ok = own = top1_ok = committed = committed_ok = abstained = own_wrong_team = 0
     wrong = flagged_wrong = 0
     unflagged_wrong = []
     for i, j in primary_pairs:
@@ -195,11 +215,13 @@ def evaluate_contacts(gold_rows, contacts_doc, window=None):
         if g['team'] == 'own':
             own += 1
             top1_ok += p['team'] == 'own' and top1_jersey(p) == g['jersey']
-            if p['team'] == 'own' and p.get('jersey') is not None:
+            if p['team'] != 'own':
+                own_wrong_team += 1
+            elif p.get('jersey') is None:
+                abstained += 1
+            else:
                 committed += 1
                 committed_ok += p['jersey'] == g['jersey']
-            else:
-                abstained += 1
             identity_ok = identity_ok and p.get('jersey') == g['jersey']
         if not identity_ok:
             wrong += 1
@@ -215,6 +237,7 @@ def evaluate_contacts(gold_rows, contacts_doc, window=None):
         'top1_jersey_accuracy': _ratio(top1_ok, own),
         'committed_jersey_accuracy': _ratio(committed_ok, committed),
         'abstain_rate': _ratio(abstained, own),
+        'own_wrong_team': own_wrong_team,
         'wrong_identities': wrong,
         'review_coverage': _ratio(flagged_wrong, wrong),
         'unflagged_wrong': unflagged_wrong,
@@ -328,6 +351,7 @@ def format_contacts_report(report):
         f'  top-1 jersey accuracy     {_fmt(ident["top1_jersey_accuracy"])}',
         f'  committed jersey accuracy {_fmt(ident["committed_jersey_accuracy"])}',
         f'  abstain rate              {_fmt(ident["abstain_rate"])}',
+        f'  own on another team       {ident["own_wrong_team"]}',
         f'  review coverage           {_fmt(ident["review_coverage"])} '
         f'({ident["wrong_identities"]} wrong identities, '
         f'{len(ident["unflagged_wrong"])} unflagged)',

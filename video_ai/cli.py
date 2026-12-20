@@ -24,10 +24,17 @@ def _print_issues(source, issues):
         print(line)
 
 
+def _refuse_overwrite(path, force):
+    """Print an error and return True when ``path`` exists and ``--force`` was not given."""
+    if path and Path(path).exists() and not force:
+        print(f'{path} already exists; pass --force to overwrite it', file=sys.stderr)
+        return True
+    return False
+
+
 def _write_text(path, text, force):
     path = Path(path)
-    if path.exists() and not force:
-        print(f'{path} already exists; pass --force to overwrite it', file=sys.stderr)
+    if _refuse_overwrite(path, force):
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, 'w', encoding='utf-8', newline='\n') as f:
@@ -186,6 +193,8 @@ def cmd_sample_rallies(args):
 def cmd_eval_contacts(args):
     from video_ai.evaluation import evaluate_contacts, format_contacts_report, load_gold
 
+    if _refuse_overwrite(args.json, args.force):
+        return 1
     data, issues = _load_contacts_or_report(args.pred, not args.no_corrections)
     if data is None or has_errors(issues):
         return 1
@@ -208,6 +217,8 @@ def cmd_eval_contacts(args):
 def cmd_weak_labels(args):
     from video_ai.evaluation import format_weak_label_report, weak_label_report
 
+    if _refuse_overwrite(args.json, args.force):
+        return 1
     data, issues = _load_contacts_or_report(args.pred, not args.no_corrections)
     if data is None or has_errors(issues):
         return 1
@@ -281,6 +292,13 @@ def cmd_calib_frame(args):
     from video_ai.common import match_log_path
     from video_ai.manifest import default_manifest_path, get_set, load_manifest, resolve_video
 
+    out = (
+        Path(args.out)
+        if args.out
+        else WORK_DIR / args.dataset / args.match / f's{args.set}-calib.jpg'
+    )
+    if _refuse_overwrite(out, args.force):
+        return 1
     path = Path(args.manifest) if args.manifest else default_manifest_path(args.dataset, args.match)
     manifest, issues = load_manifest(path, check_video=True)
     if manifest is None or has_errors(issues):
@@ -306,11 +324,6 @@ def cmd_calib_frame(args):
     image = calibrate.draw_grid(frame) if args.grid else frame
     if calibration:
         image = calibrate.draw_court(image, calibration)
-    out = (
-        Path(args.out)
-        if args.out
-        else WORK_DIR / args.dataset / args.match / f's{args.set}-calib.jpg'
-    )
     out.parent.mkdir(parents=True, exist_ok=True)
     calibrate.write_image(out, image)
     print(f'wrote {out} (t={t:.1f}s, median of {args.median} frames over {args.span:.0f}s)')
@@ -459,6 +472,7 @@ def build_parser():
     p.add_argument('--pred', required=True, help='contacts.json of one set')
     p.add_argument('--window', type=float, nargs=2, metavar=('START', 'END'))
     p.add_argument('--json', help='also write the report as JSON')
+    p.add_argument('--force', action='store_true', help='overwrite an existing --json file')
     p.add_argument('--no-corrections', action='store_true')
     p.set_defaults(func=cmd_eval_contacts)
 
@@ -466,6 +480,7 @@ def build_parser():
     p.add_argument('--pred', required=True, help='contacts.json of one whole set')
     p.add_argument('--margin', type=float, default=2.0, help='seconds around each @t: window')
     p.add_argument('--json', help='also write the report as JSON')
+    p.add_argument('--force', action='store_true', help='overwrite an existing --json file')
     p.add_argument('--no-corrections', action='store_true')
     p.set_defaults(func=cmd_weak_labels)
 
@@ -488,6 +503,7 @@ def build_parser():
     p.add_argument('--span', type=float, default=60.0, help='seconds the median frames cover')
     p.add_argument('--grid', action='store_true', help='draw a labeled pixel grid')
     p.add_argument('--out', help='default: <work>/<dataset>/<match>/s<N>-calib.jpg')
+    p.add_argument('--force', action='store_true', help='overwrite an existing image')
     p.set_defaults(func=cmd_calib_frame)
 
     p = sub.add_parser('env', help='machine, optional dependencies, profile and model status')
