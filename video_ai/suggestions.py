@@ -140,9 +140,7 @@ def validate_suggestions(data, teams_dir=None):
         issues.append((ERROR, '$', f'duplicate key "{key}"'))
     version = data.get('schema_version')
     if type(version) is not int or version != SCHEMA_VERSION:
-        issues.append(
-            (ERROR, 'schema_version', f'expected {SCHEMA_VERSION}, got {version!r}')
-        )
+        issues.append((ERROR, 'schema_version', f'expected {SCHEMA_VERSION}, got {version!r}'))
     if data.get('kind') != KIND:
         issues.append((ERROR, 'kind', f'expected "{KIND}", got {data.get("kind")!r}'))
     phase = data.get('phase')
@@ -315,9 +313,7 @@ def export_suggestions(
                 if c['team'] in ('own', 'unknown')
             ]
             opp_items = [
-                _opponent_context(c, offset_s)
-                for c in doc['contacts']
-                if c['team'] == 'opponent'
+                _opponent_context(c, offset_s) for c in doc['contacts'] if c['team'] == 'opponent'
             ]
             out_rallies.append(
                 {

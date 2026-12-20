@@ -485,9 +485,7 @@ def import_feedback(
         if rallies_dir
         else Path(work_dir or WORK_DIR, *dataset.split('/'), match_file, 'rallies')
     )
-    out_labels_path = (
-        Path(labels_path) if labels_path else default_labels_path(dataset, match_file)
-    )
+    out_labels_path = Path(labels_path) if labels_path else default_labels_path(dataset, match_file)
     manifest_path = default_manifest_path(dataset, match_file, manifests_dir)
     manifest = None
     if manifest_path.is_file():
