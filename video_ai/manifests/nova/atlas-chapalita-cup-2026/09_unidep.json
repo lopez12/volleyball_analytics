@@ -8,6 +8,14 @@
     "secondary_color": "#d4af37",
     "libero_color": null,
     "number_color": "#bcbe64",
+    "shirt_names": {
+      "2": "SARI",
+      "5": "MEDINA",
+      "11": "CHACON",
+      "12": "SALCEDO",
+      "13": "SAYU",
+      "22": "VALENCIA"
+    },
     "description": "black with golden stripes and numbers; no libero"
   },
   "opponent": {

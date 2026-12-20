@@ -30,7 +30,7 @@ video_ai/
 ├── detect.py        # contact model on a rally window (OpenCV + onnxruntime)
 ├── camera.py        # camera drift correction for the calibration
 ├── tracking.py      # player tracks across frames (stdlib)
-├── jersey.py        # closed-set jersey-number reader (OCR model + CTC scoring)
+├── jersey.py        # closed-set jersey-number and shirt-name reader (OCR model + CTC scoring)
 ├── phase1.py        # decoder: detections + log priors -> contacts (stdlib)
 ├── pipeline.py      # run-rallies: detections -> contacts.json -> review sheet
 ├── review.py        # review sheet: one tile per contact
@@ -117,6 +117,7 @@ scores, the deciding set's side switch); a person fills in the rest:
 | --- | --- |
 | `own_team.jersey_color`, `secondary_color`, `libero_color` | `#rrggbb`, documentation of our kit |
 | `own_team.number_color` | `#rrggbb` of our jersey numbers **as they appear on camera**; turns on jersey reading (Nova's gold numbers measure `#bcbe64`) |
+| `own_team.shirt_names` | optional, jersey → the name **printed on the back of the shirt** (e.g. `"11": "Chacón"`), not the `team.json` name; read with the numbers. Accents and case are ignored. Leave out players whose printed name is unknown |
 | `opponent.name`, `jersey_color`, `secondary_color` | the opponent's kit |
 | `*.description` | free text, e.g. "black with golden stripes and numbers; no libero" |
 | `sets[].video_file` | file name, looked up beside the manifest, then in `video_ai/videos/` (the tool never downloads) |
@@ -200,11 +201,15 @@ frame by frame.
    comes from the rotation. Other own touches combine the formation at the serve, an identity
    carried along each player track, role priors (setter on second touches, front row on third
    touches) and **jersey-number reads**: a text recognizer reads crops of the number color on
-   each own player box, scored only against the roster's numbers (`13` vs `11`, `2` vs `02`). Reads
-   of the touching player's track within ±1.5 s vote for the jersey.
-4. **Flags.** A touch without number reads near it is flagged `occluded_number` and its identity
-   confidence is capped at 0.55, because the formation and the carried identity alone were right
-   only about a quarter of the time.
+   each own player box, scored only against the roster's numbers (`13` vs `11`, `2` vs `02`).
+   When the manifest lists `shirt_names`, the band of letters above a back number is read too
+   and scored only against those names, whole or in part (`VALE…`, `…AYU`). A fragment that
+   fits several names (`SA` starts SARI, SAYU and SALCEDO) does not count, and letters that fit
+   no listed name count against all of them. Reads of the touching player's track within
+   ±1.5 s vote for the jersey.
+4. **Flags.** A touch without number or name reads near it is flagged `occluded_number` and its
+   identity confidence is capped at 0.55, because the formation and the carried identity alone
+   were right only about a quarter of the time.
 
 All decoder numbers are in `phase1.DEFAULT_PARAMS`; `run-rallies --param` overrides them.
 
@@ -223,13 +228,23 @@ Phase 1 targets are not met yet.
 | Own-touch jerseys matching the log, in order | 11/29 | — |
 | Rallies with the logged own-touch count | 3/10 | — |
 
-With cached detections a rally takes about 2 s (decoding plus its review sheet).
+With cached detections a rally takes about 2 s (decoding plus its review sheet). Reading numbers
+and names again (after new detections, a new number color or new names) took 76 s for the 10
+rallies.
+
+**Shirt names** leave every row above unchanged. They are read correctly: on the same player
+track, 80 of 88 confident name reads agree with the number reads, and 7 of the 8 disagreements
+are VALENCIA on #22, whose half-hidden number read as `2`. Names only adjust confidences, e.g.
+#22's attack in 03 set 2 rally 34 rises from 0.80 to 0.85. The remaining identity errors are
+not reading errors: the touch is given to the wrong player track (a neighbour's or the player
+who only moved for the ball), the player's printed name is not listed, or the player is hidden.
 
 ## Known limits
 
 - **Numbers are readable only on the near side, front-facing.** Far-court players (third sets
   after the side switch, Nova in 01 set 2 where Atlas A is the near team) and back-turned
-  players get few or no reads. Their touches are flagged `occluded_number`.
+  players get few or no reads. Their touches are flagged `occluded_number`. Printed names help
+  only from behind and only for the listed players.
 - **Post-rally pickups** (players catching or collecting the ball after the point) are the main
   source of false contacts. Neither ball height nor ball speed separates them; that needs the
   floor-contact detection of Phase 2.

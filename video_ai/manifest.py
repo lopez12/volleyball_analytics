@@ -26,6 +26,7 @@ from video_ai.common import (
     is_number,
     load_roster,
     match_log_path,
+    normalize_name,
     read_json,
     videos_dir,
 )
@@ -36,6 +37,7 @@ SIDES = ('near', 'far')
 COURT_POSITIONS = ('1', '2', '3', '4', '5', '6')
 DECIDING_SET_SWITCH = 8
 CALIBRATION_WARN_PX = 8.0
+MIN_NAME_LETTERS = 2
 _HEX_COLOR = re.compile(r'^#[0-9a-fA-F]{6}$')
 _SCORE = re.compile(r'^\d+-\d+$')
 _DATE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
@@ -215,6 +217,28 @@ def _check_team(data, key, issues):
     return team
 
 
+def _check_shirt_names(team, roster, issues):
+    names = team.get('shirt_names')
+    where = 'own_team.shirt_names'
+    if names is None:
+        return
+    if not isinstance(names, dict):
+        issues.append((ERROR, where, 'expected an object mapping jerseys to printed names'))
+        return
+    _duplicate_keys(names, where, issues, 'jersey')
+    for jersey, name in names.items():
+        _check_jersey(jersey, roster, f'{where}.{jersey}', issues)
+        if not isinstance(name, str) or len(normalize_name(name)) < MIN_NAME_LETTERS:
+            issues.append(
+                (
+                    ERROR,
+                    f'{where}.{jersey}',
+                    f'expected the name printed on the shirt (at least {MIN_NAME_LETTERS} '
+                    f'letters A-Z), got {name!r}',
+                )
+            )
+
+
 def validate_manifest(data, base_dir, check_video=True, teams_dir=None):
     """Validate a parsed manifest against its dataset's team.json.
 
@@ -262,6 +286,8 @@ def validate_manifest(data, base_dir, check_video=True, teams_dir=None):
             issues.append((ERROR, 'date', f'expected YYYY-MM-DD, got {date!r}'))
 
     own = _check_team(data, 'own_team', issues)
+    if own is not None:
+        _check_shirt_names(own, roster, issues)
     opponent = _check_team(data, 'opponent', issues)
     if (
         own is not None
@@ -416,6 +442,7 @@ def init_manifest(dataset, match_file, teams_dir=None):
             'secondary_color': None,
             'libero_color': None,
             'number_color': None,
+            'shirt_names': {},
         },
         'opponent': {'name': opponent, 'jersey_color': None, 'secondary_color': None},
         'net_height_m': None,

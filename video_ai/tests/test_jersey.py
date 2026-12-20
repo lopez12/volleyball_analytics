@@ -4,15 +4,21 @@ import math
 
 import pytest
 
+from video_ai.common import LETTERS, normalize_name
 from video_ai.jersey import (
+    best_path,
     color_ranges,
     ctc_log_likelihood,
+    ctc_prefix_log_likelihoods,
     hsv_target,
+    name_scores,
     other_score,
     roster_scores,
+    substring_distance,
 )
 
 ROSTER = ['2', '5', '7', '11', '13', '22']
+NAMES = {'2': 'SARI', '13': 'SAYU', '22': 'VALENCIA'}
 
 
 def _columns(*rows):
@@ -25,6 +31,20 @@ def _columns(*rows):
         for symbol, p in row.items():
             probs[index[symbol]] = p
         columns.append([math.log(p) for p in probs])
+    return columns
+
+
+def _letters(*rows):
+    """Probability columns over ``[blank, 'A'..'Z']``: a string spells one 0.9 column per
+    letter (``-`` is a blank column); a ``{symbol: p}`` dict sets one column."""
+    columns = []
+    for row in rows:
+        for spec in [row] if isinstance(row, dict) else [{c: 0.9} for c in row]:
+            rest = (1.0 - sum(spec.values())) / (27 - len(spec))
+            probs = [rest] * 27
+            for symbol, p in spec.items():
+                probs[0 if symbol == '-' else LETTERS.index(symbol) + 1] = p
+            columns.append(probs)
     return columns
 
 
@@ -79,3 +99,46 @@ def test_one_digit_numbers_also_score_their_leading_zero_form():
 )
 def test_other_score_only_for_readings_outside_the_roster(rows, is_other):
     assert (other_score(_columns(*rows), ROSTER) is not None) is is_other
+
+
+def test_one_prefix_pass_matches_the_forward_algorithm_for_every_prefix():
+    probs = _letters({'S': 0.6, 'A': 0.3}, {'A': 0.5, '-': 0.4}, {'Y': 0.7}, {'-': 0.5, 'U': 0.4})
+    label = [LETTERS.index(c) + 1 for c in 'SAYU']
+    log_probs = [[math.log(p) for p in row] for row in probs]
+    expected = [ctc_log_likelihood(log_probs, label[:k]) for k in range(len(label) + 1)]
+    assert ctc_prefix_log_likelihoods(probs, label) == pytest.approx(expected)
+
+
+def test_a_name_with_one_end_hidden_scores_through_its_suffix():
+    scores, empty = name_scores(_letters('-AYU-'), NAMES)
+    full, partial = scores['13']
+    assert partial > full + 3
+    assert partial > max(max(scores['2']), max(scores['22'])) + 3
+    assert empty < partial - 10
+    scores, _ = name_scores(_letters('VALEN-'), NAMES)
+    assert scores['22'][1] > max(max(scores['2']), max(scores['13'])) + 3
+
+
+def test_a_blank_band_scores_as_empty_and_short_names_have_no_partials():
+    scores, empty = name_scores(_letters('----'), NAMES)
+    assert empty > max(max(pair) for pair in scores.values()) + 5
+    scores, _ = name_scores(_letters('GIO'), {'7': 'GIO'})
+    assert scores['7'][1] == float('-inf') and scores['7'][0] > math.log(0.5)
+
+
+def test_best_path_collapses_repeats_and_drops_blanks():
+    text, logp = best_path(_letters('SS-A'), LETTERS)
+    assert text == 'SA' and logp == pytest.approx(4 * math.log(0.9))
+
+
+@pytest.mark.parametrize(
+    ('text', 'name', 'distance'),
+    [('AYU', 'SAYU', 0), ('LEN', 'VALENCIA', 0), ('SAYE', 'SAYU', 1), ('GIO', 'SALCEDO', 2)],
+)
+def test_substring_distance(text, name, distance):
+    assert substring_distance(text, name) == distance
+
+
+def test_shirt_names_are_compared_without_accents_or_spaces():
+    assert normalize_name('Chacón ') == 'CHACON'
+    assert normalize_name('de la O') == 'DELAO'

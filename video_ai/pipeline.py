@@ -26,6 +26,7 @@ from video_ai.common import (
     format_issues,
     has_errors,
     match_log_path,
+    normalize_name,
     read_json,
     write_json,
 )
@@ -202,8 +203,9 @@ def ensure_jersey_reads(
     """Return the rally's jersey reads (``jersey.read_rally``), or None when reading is off.
 
     Reading is off when the manifest has no ``own_team.number_color``, the profile names no
-    ``jersey_model`` or its weights are missing (``fetch-models``). The cache is reused while
-    it belongs to the same detections, number color and roster.
+    ``jersey_model`` or its weights are missing (``fetch-models``). Names are read too when
+    the manifest lists ``own_team.shirt_names``. The cache is reused while it belongs to the
+    same detections, number color, roster and names.
     """
     from video_ai.jersey import (
         SCHEMA_VERSION,
@@ -213,10 +215,16 @@ def ensure_jersey_reads(
         write_reads,
     )
 
-    color = (context.manifest.get('own_team') or {}).get('number_color')
+    own_team = context.manifest.get('own_team') or {}
+    color = own_team.get('number_color')
     if not color:
         return None
     roster = sorted(context.roster_positions, key=lambda j: (len(j), j))
+    names = {
+        jersey: normalize_name(name)
+        for jersey, name in (own_team.get('shirt_names') or {}).items()
+        if jersey in context.roster_positions
+    }
     path = jersey_reads_path(context.dataset, rally['rally_id'], work_dir)
     digest = detections_digest(detections)
     if path.is_file() and not reread:
@@ -226,8 +234,9 @@ def ensure_jersey_reads(
             doc.get('detections'),
             doc.get('color'),
             doc.get('roster'),
+            doc.get('names'),
         )
-        if cached == (SCHEMA_VERSION, digest, color, roster):
+        if cached == (SCHEMA_VERSION, digest, color, roster, names):
             return doc
     get_reader = getattr(loader, 'reader', None)
     reader = get_reader() if get_reader else None
@@ -235,7 +244,7 @@ def ensure_jersey_reads(
         reason = getattr(loader, 'state', {}).get('reader_off', 'no reader')
         log(f'  jersey reader off: {reason}')
         return None
-    doc = read_rally(video, detections, reader, roster, color, log)
+    doc = read_rally(video, detections, reader, roster, color, log, names)
     write_reads(path, doc)
     return doc
 

@@ -35,11 +35,31 @@ def test_track_reads_keeps_digit_reads_and_spreads_mass_to_other_numbers():
     ]
     per_track = track_reads(frames, reads, 30.0, P)
     assert list(per_track) == [4]
-    (t1, first), (t2, second) = per_track[4]
-    assert (t1, t2) == pytest.approx((1.0, 1.1))
+    (t1, first, w1), (t2, second, w2) = per_track[4]
+    assert (t1, t2, w1, w2) == pytest.approx((1.0, 1.1, 1.0, 1.0))
     assert first['13'] > 0.9
     norm = 2 * math.exp(-2.0) + math.exp(-0.5)
     assert second['13'] == pytest.approx(math.exp(-2.0) / norm)
+
+
+def _name_read(letters, scores, empty, other):
+    return {'f': 30, 'k': 0, 'ng': letters, 'n': scores, 'ne': empty, 'no': other}
+
+
+def test_track_reads_weighs_name_reads_and_skips_blank_or_ambiguous_bands():
+    frames = [{'f': 30, 'tid': [4]}]
+    reads = [
+        _name_read('AYU', {'13': [-6.0, -0.5, 0], '2': [-12.0, -9.0, 2]}, -16.0, -0.4),
+        _name_read('AY', {'13': [-9.0, -9.0, 0], '2': [-9.5, -9.5, 1]}, -0.5, -3.0),
+        _name_read('SA', {'13': [-1.0, -1.0, 0], '2': [-1.0, -1.0, 0]}, -20.0, -0.5),
+        _name_read('GIO', {'13': [-9.0, -9.5, 2], '2': [-9.0, -9.0, 2]}, -15.0, -1.0),
+    ]
+    entries = track_reads(frames, reads, 30.0, params_with({'name_weight': 0.5}))[4]
+    assert [w for _, _, w in entries] == [0.5, 0.5]
+    (_, sayu, _), (_, other_text, _) = entries
+    assert sayu['13'] > 0.99
+    assert sum(other_text.values()) < 0.01
+    assert track_reads(frames, reads, 30.0, params_with({'name_weight': 0.0})) == {}
 
 
 def test_jersey_votes_pool_reads_near_the_touch_with_prior_pseudo_reads():
@@ -49,6 +69,13 @@ def test_jersey_votes_pool_reads_near_the_touch_with_prior_pseudo_reads():
     assert votes == pytest.approx({'13': 1.6 / 5, '11': 0.1 / 5})
     assert jersey_votes(entries, 1.1, params_with({'ocr_min_reads': 3})) is None
     assert jersey_votes(None, 1.1, params) is None
+
+
+def test_jersey_votes_count_reads_by_weight():
+    entries = [(1.0, {'13': 1.0}, 1.0), (1.1, {'13': 0.8}, 0.5), (1.2, {'2': 1.0}, 0.5)]
+    params = params_with({'ocr_min_reads': 2, 'ocr_prior_reads': 2, 'ocr_window_s': 1.0})
+    assert jersey_votes(entries, 1.1, params) == pytest.approx({'13': 1.4 / 4, '2': 0.5 / 4})
+    assert jersey_votes(entries[1:], 1.1, params) is None
 
 
 def test_confident_read_pins_a_jersey_and_unseats_the_formation_guess():

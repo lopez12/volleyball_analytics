@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import unicodedata
 from pathlib import Path
 
 from analytics import _RE_ANY, load_team_config
@@ -17,6 +18,7 @@ SPLIT_PATH = REPO_ROOT / 'video_ai' / 'split.json'
 
 ERROR = 'ERROR'
 WARN = 'WARN'
+LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
 
 
 def videos_dir():
@@ -100,6 +102,12 @@ def token_jersey(token):
     if not match:
         raise ValueError(f'not a play token: {token!r}')
     return match.group(1)
+
+
+def normalize_name(text):
+    """Printed shirt text as the reader compares it: A-Z only (``'Chacón'`` -> ``'CHACON'``)."""
+    decomposed = unicodedata.normalize('NFKD', str(text)).upper()
+    return ''.join(c for c in decomposed if c in LETTERS)
 
 
 def format_t(seconds):

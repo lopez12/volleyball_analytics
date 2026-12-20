@@ -35,7 +35,11 @@ def manifest(tmp_path, dataset):
         'dataset': dataset,
         'match_file': '01_alpha',
         'date': '2026-01-10',
-        'own_team': {'jersey_color': '#1f3a93', 'libero_color': '#f4d03f'},
+        'own_team': {
+            'jersey_color': '#1f3a93',
+            'libero_color': '#f4d03f',
+            'shirt_names': {'12': 'Chacón', '2': 'Sari'},
+        },
         'opponent': {'name': 'Alpha', 'jersey_color': '#c0392b'},
         'net_height_m': 2.24,
         'sets': [
@@ -111,6 +115,14 @@ def _bad_number_color(m):
     m['own_team']['number_color'] = 'gold'
 
 
+def _shirt_name_not_in_roster(m):
+    m['own_team']['shirt_names'] = {'99': 'Sayu'}
+
+
+def _shirt_name_without_letters(m):
+    m['own_team']['shirt_names'] = {'12': '12'}
+
+
 def _empty_video(m):
     m['sets'][0]['video_file'] = ''
 
@@ -144,6 +156,8 @@ def _collinear_points(m):
         (_side_changes_backwards, 'sets[0].side_changes', 'strictly increasing'),
         (_bad_color, 'own_team.jersey_color', '#rrggbb'),
         (_bad_number_color, 'own_team.number_color', '#rrggbb'),
+        (_shirt_name_not_in_roster, 'own_team.shirt_names.99', 'not in the team.json roster'),
+        (_shirt_name_without_letters, 'own_team.shirt_names.12', 'at least 2 letters'),
         (_empty_video, 'sets[0].video_file', 'a file name or null'),
         (_three_points, 'sets[0].court_calibration.points', 'at least 4'),
         (_collinear_points, 'sets[0].court_calibration.points', 'degenerate'),

@@ -23,10 +23,12 @@ Steps:
    overruled by confident jersey-number reads (``pin_identities``; optional, ``jersey.py``),
    carried through the rally by an identity tracker (``follow_identities``) and combined
    with role priors (setter for second touches, front row for third touches) and the reads
-   of the touching player's track around the touch (``track_reads``, ``jersey_votes``).
-   A non-serve touch without readable number reads near it is flagged ``occluded_number``
-   and its identity confidence is capped at ``unread_id_cap``: on the tune rallies the
-   formation and carried identity alone were right only about a quarter of the time.
+   of the touching player's track around the touch (``track_reads``, ``jersey_votes``):
+   back numbers and, when the manifest lists them, the names printed above them.
+   A non-serve touch without readable number or name reads near it is flagged
+   ``occluded_number`` and its identity confidence is capped at ``unread_id_cap``: on the
+   tune rallies the formation and carried identity alone were right only about a quarter of
+   the time.
 
 Every number the decoder uses is in ``DEFAULT_PARAMS`` and is recorded in the output's
 ``generator.params``, so a run can be reproduced exactly.
@@ -104,6 +106,11 @@ DEFAULT_PARAMS = {
     'ocr_power': 2.0,
     'ocr_pin': 0.6,
     'unread_id_cap': 0.55,
+    # printed-name reads (optional, ``own_team.shirt_names``)
+    'name_weight': 1.0,
+    'name_partial_penalty': 1.5,
+    'name_max_empty': 0.5,
+    'name_fit_edits': 1,
     # flags
     'review_threshold': 0.6,
     'simultaneous_ratio': 0.8,
@@ -725,56 +732,107 @@ def follow_identities(identity, anchor, frames, grounded, side, fps, frame_step,
     return out
 
 
-def track_reads(frames, reads, fps, params):
-    """Per-track jersey reads (``jersey.read_rally``) as per-read posteriors.
+def _softmax(scores, extra=()):
+    values = list(scores.values()) + list(extra)
+    top = max(values)
+    norm = sum(math.exp(v - top) for v in values)
+    return {j: math.exp(v - top) / norm for j, v in scores.items()}
 
-    A read counts when its free reading holds a digit, the digits are large enough to be a
-    back number (``ocr_min_ratio`` of the box height; chest numbers are too small to read)
-    and its best roster number fits (``ocr_min_logp``). Its posterior is a softmax over the
-    roster plus "another number" (the read's ``o``), so partial reads spread their mass.
+
+def _number_posterior(read, params):
+    scores = read.get('s')
+    if not scores or not any(c.isdigit() for c in read.get('g', '')):
+        return None
+    if read.get('r', 1.0) < params['ocr_min_ratio']:
+        return None
+    if max(scores.values()) < params['ocr_min_logp']:
+        return None
+    return _softmax(scores, [read['o']] if read.get('o') is not None else [])
+
+
+def _name_posterior(read, params):
+    scores = read.get('n')
+    if not scores or params['name_weight'] <= 0:
+        return None
+    letters = read.get('ng', '')
+    allowed = params['name_fit_edits'] if len(letters) >= 4 else 0
+    fits = [j for j, value in scores.items() if value[2] <= allowed]
+    if len(fits) > 1:
+        return None
+    penalty = params['name_partial_penalty']
+    logits = {}
+    for jersey, (full, partial, _) in scores.items():
+        top = max(full, partial - penalty)
+        logits[jersey] = top + math.log(math.exp(full - top) + math.exp(partial - penalty - top))
+    extra = [read['no']] if not fits and read.get('no') is not None else []
+    empty = read.get('ne', float('-inf'))
+    if _softmax({'': empty}, list(logits.values()) + extra)[''] > params['name_max_empty']:
+        return None
+    return _softmax(logits, extra)
+
+
+def track_reads(frames, reads, fps, params):
+    """Per-track jersey reads (``jersey.read_rally``) as weighted per-read posteriors.
+
+    A number read counts when its free reading holds a digit, the digits are large enough to
+    be a back number (``ocr_min_ratio`` of the box height; chest numbers are too small to
+    read) and its best roster number fits (``ocr_min_logp``). Its posterior is a softmax over
+    the roster plus "another number" (the read's ``o``), so partial reads spread their mass.
+
+    A name read counts unless its greedy letters fit part of more than one listed name (``SA``
+    starts SARI, SAYU and SALCEDO), allowing ``name_fit_edits`` letter edits from four letters
+    on, or the band is likely blank (``name_max_empty``). Its posterior is a softmax over the
+    listed names (a partial reading costing ``name_partial_penalty``) plus, when the letters
+    fit no listed name, "other text" (the greedy reading's path score), so a name that is not
+    listed counts against the listed ones. It weighs ``name_weight`` reads.
 
     Returns:
-        dict: ``track id -> [(t, {jersey: probability}), ...]``.
+        dict: ``track id -> [(t, {jersey: probability}, weight), ...]``.
     """
     by_frame = {record['f']: record for record in frames}
     out = {}
     for read in reads or ():
         record = by_frame.get(read['f'])
         tids = (record or {}).get('tid') or []
-        if read['k'] >= len(tids) or not any(c.isdigit() for c in read.get('g', '')):
+        if read['k'] >= len(tids):
             continue
-        if read.get('r', 1.0) < params['ocr_min_ratio']:
-            continue
-        scores = read['s']
-        if max(scores.values()) < params['ocr_min_logp']:
-            continue
-        logits = list(scores.values()) + ([read['o']] if read.get('o') is not None else [])
-        top = max(logits)
-        norm = sum(math.exp(v - top) for v in logits)
-        posterior = {j: math.exp(v - top) / norm for j, v in scores.items()}
-        out.setdefault(tids[read['k']], []).append((read['f'] / fps, posterior))
-    return out
+        entries = out.setdefault(tids[read['k']], [])
+        number = _number_posterior(read, params)
+        if number is not None:
+            entries.append((read['f'] / fps, number, 1.0))
+        name = _name_posterior(read, params)
+        if name is not None:
+            entries.append((read['f'] / fps, name, params['name_weight']))
+    return {tid: entries for tid, entries in out.items() if entries}
 
 
 def jersey_votes(entries, t, params):
     """Smoothed vote share of each jersey among a track's reads within ``ocr_window_s`` of t.
 
     Consecutive crops of one back are far from independent and image tracks can jump to
-    another player, so reads are pooled only near the touch, as votes rather than as
+    another player, so reads are pooled only near the touch, as weighted votes rather than as
     multiplied likelihoods, and ``ocr_prior_reads`` pseudo-reads keep a few reads modest.
 
+    Args:
+        entries (list): ``track_reads`` entries ``(t, posterior[, weight])``.
+
     Returns:
-        dict | None: ``jersey -> share`` (shares sum to less than 1), or None with fewer than
-            ``ocr_min_reads`` reads.
+        dict | None: ``jersey -> share`` (shares sum to less than 1), or None when the reads
+            near t weigh less than ``ocr_min_reads``.
     """
-    near = [p for when, p in entries or () if abs(when - t) <= params['ocr_window_s']]
-    if len(near) < params['ocr_min_reads']:
+    near = [
+        (entry[1], entry[2] if len(entry) > 2 else 1.0)
+        for entry in entries or ()
+        if abs(entry[0] - t) <= params['ocr_window_s']
+    ]
+    weight = sum(w for _, w in near)
+    if not near or weight < params['ocr_min_reads'] - 1e-9:
         return None
-    total = len(near) + params['ocr_prior_reads']
+    total = weight + params['ocr_prior_reads']
     votes = {}
-    for posterior in near:
+    for posterior, w in near:
         for jersey, value in posterior.items():
-            votes[jersey] = votes.get(jersey, 0.0) + value
+            votes[jersey] = votes.get(jersey, 0.0) + w * value
     return {j: v / total for j, v in votes.items()}
 
 
