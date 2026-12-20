@@ -93,3 +93,12 @@ def test_a_serve_out_of_turn_is_reported():
     rallies, start = _set(['12S+ @won', '12S- @lost', '13R+ 7A# @won', '13S+ @won'])
     result = analyze_set(rallies, start, LINEUP)
     assert any('#13 served but rotation 1' in message for _, _, message in result['issues'])
+
+
+def test_a_first_rally_opening_with_a_dig_was_their_serve():
+    rallies, start = _set(['2D! 13B# @won', '2S+ @won', '2S- @lost'])
+    result = analyze_set(rallies, start, LINEUP)
+    assert [r['serving'] for r in result['rallies']] == ['opponent', 'own', 'own']
+    assert result['r0'] == 0
+    assert result['rallies'][1]['rotation'] == 1
+    assert result['issues'] == []

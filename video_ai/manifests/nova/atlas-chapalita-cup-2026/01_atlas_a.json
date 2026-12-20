@@ -93,7 +93,14 @@
       "t_offset_s": 0.0,
       "own_side_at_start": "far",
       "side_changes": [],
-      "start_lineup": null,
+      "start_lineup": {
+        "1": "5",
+        "2": "11",
+        "3": "12",
+        "4": "8",
+        "5": "22",
+        "6": "7"
+      },
       "liberos": [],
       "final_score": "13-25",
       "start_score": "4-6",

@@ -25,7 +25,14 @@
       "t_offset_s": 0.0,
       "own_side_at_start": "near",
       "side_changes": [],
-      "start_lineup": null,
+      "start_lineup": {
+        "1": "13",
+        "2": "2",
+        "3": "7",
+        "4": "11",
+        "5": "5",
+        "6": "12"
+      },
       "liberos": [],
       "final_score": "25-6",
       "start_score": "0-0"
@@ -37,7 +44,14 @@
       "t_offset_s": 0.0,
       "own_side_at_start": "near",
       "side_changes": [],
-      "start_lineup": null,
+      "start_lineup": {
+        "1": "12",
+        "2": "13",
+        "3": "8",
+        "4": "7",
+        "5": "22",
+        "6": "5"
+      },
       "liberos": [],
       "final_score": "25-17",
       "start_score": "0-0"

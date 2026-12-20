@@ -4,6 +4,8 @@ The match log only records our own touches, but that is enough to recover the ro
 our first touch tells who served (``nS`` = we served with ``n``, ``R`` = they served, a
 touchless ``@won:se`` = they served and faulted), the serve always goes to the previous
 rally's winner, and we rotate once on every side-out (a rally they served and we won).
+When the previous rally cannot tell (e.g. a set's first rally), any first touch other than
+a serve also means they served.
 
 With the set's starting lineup ``L`` (court positions 1..6 at 0-0, from the manifest), after
 ``r`` rotations court position ``p`` holds ``L[(p - 1 + r) % 6]`` and ``L[r % 6]`` serves.
@@ -77,6 +79,10 @@ def analyze_set(source_rallies, start_score=(0, 0), start_lineup=None, set_numbe
         if previous is not None:
             rule_serving = 'own' if previous == 'won' else 'opponent'
         serving = tok_serving or rule_serving
+        if serving is None and rally['tokens']:
+            # Our serve is always logged as our first touch, so a rally that opens with any
+            # other action (e.g. a set's first rally starting with a dig) was their serve.
+            serving = 'opponent'
         if tok_serving and rule_serving and tok_serving != rule_serving:
             issues.append(
                 (

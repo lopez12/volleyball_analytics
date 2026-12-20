@@ -123,7 +123,7 @@ scores, the deciding set's side switch); a person fills in the rest:
 | `sets[].t_offset_s` | local-file time = `@t:` time + offset (0 when the file is the uploaded video) |
 | `sets[].own_side_at_start` | `near` or `far`: our side as seen from the camera at t = 0 |
 | `sets[].side_changes` | video times (s) when the teams change sides, e.g. at 8 points in set 3 |
-| `sets[].start_lineup` | our six at **0-0**, court positions `"1"`–`"6"` → jersey (also when the video starts mid-set) |
+| `sets[].start_lineup` | our six, court positions `"1"`–`"6"` → jersey: at **0-0**, or at the recording start when the video starts mid-set (any rotation of the right serve order works; the rotations already played are voted) |
 | `sets[].liberos` | libero jerseys (not in the lineup) |
 | `sets[].start_score`, `final_score` | from the log's `@start:` and `@set:` lines |
 | `sets[].court_calibration` | `image_size`, a frame time `t` and at least four `{court, image}` point pairs |
@@ -133,7 +133,11 @@ Every jersey must exist in the dataset's `team.json`, which stays the roster aut
 
 `rotations` replays the log from `start_lineup`: we rotate on every side-out, the previous
 rally's winner serves, and when the video starts mid-set the rotations already played are voted
-from the servers seen. It warns when the serve order does not fit the lineup.
+from the servers seen. It warns when the serve order does not fit the lineup, which is a quick
+check of a lineup read off the video (in a 5-1 the setter is opposite the opposite hitter,
+the two middles opposite each other, and the two outsides opposite each other). It also infers
+substitutions from who touches the ball; when several overlap (e.g. 05 set 2) it can pick the
+wrong player going out, which shows up as serve warnings.
 
 **Court calibration.** Court coordinates are meters fixed to the camera: `x` 0–9 from the
 camera's left sideline to its right, `y` 0 = the near end line, 9 = the center line, 18 = the far
@@ -207,13 +211,14 @@ All decoder numbers are in `phase1.DEFAULT_PARAMS`; `run-rallies --param` overri
 ## Current results (tune sample, not an evaluation)
 
 Tune sample `phase1-tune-seed101` (10 development rallies), `gpu` profile. The "gold" rows use
-the contacts of 4 of those rallies, checked frame by frame during tuning (not yet a committed
-gold clip); the other rows compare against the human log. The Phase 1 targets are not met yet.
+the contacts of 4 of those rallies, checked frame by frame and corrected after the team owner's
+review (not yet a committed gold clip); the other rows compare against the human log. The
+Phase 1 targets are not met yet.
 
 | Metric | Result | Target (#72) |
 | --- | --- | --- |
-| Contact precision / recall / F1 (gold) | 0.58 / 0.90 / 0.70 | F1 ≥ 0.80 |
-| Top-1 jersey on own touches (gold) | 9/15 (0.60); 4/15 without number reads | ≥ 0.85 |
+| Contact precision / recall / F1 (gold) | 0.62 / 0.91 / 0.74 | F1 ≥ 0.80 |
+| Top-1 jersey on own touches (gold) | 8/15 (0.53); 3/15 without number reads | ≥ 0.85 |
 | Wrong identities flagged for review | 13 of 15 (87%) | ≥ 90% |
 | Own-touch jerseys matching the log, in order | 11/29 | — |
 | Rallies with the logged own-touch count | 3/10 | — |
@@ -223,16 +228,17 @@ With cached detections a rally takes about 2 s (decoding plus its review sheet).
 ## Known limits
 
 - **Numbers are readable only on the near side, front-facing.** Far-court players (third sets
-  after the side switch, Atlas A in 01 set 2) and back-turned players get few or no reads. Their
-  touches are flagged `occluded_number`.
+  after the side switch, Nova in 01 set 2 where Atlas A is the near team) and back-turned
+  players get few or no reads. Their touches are flagged `occluded_number`.
 - **Post-rally pickups** (players catching or collecting the ball after the point) are the main
   source of false contacts. Neither ball height nor ball speed separates them; that needs the
   floor-contact detection of Phase 2.
 - **Log timing:** a `@t:` start lags the serve by 0.5–6.5 s and its end can be up to ~8 s after
-  the last contact, so run windows are padded (3 s before, 2 s after).
+  the last contact, so run windows are padded (up to 7 s before, 2 s after).
 - **Far-half calibration** is extrapolated; depths beyond the net are coarse.
-- **Lineups:** 01 set 2 and the 05 Atlas B sets have no `start_lineup` yet (the rotation is
-  inferred from the serve order).
+- **A touch is not always on the side it looks:** a ball at a far player's hands can sit on a
+  near player's head in the image (e.g. 03 set 2 rally 34 around 1003.2 s), so team and player
+  for touches near the net need review.
 
 ## Development checks (per rally first)
 
@@ -242,7 +248,8 @@ are a development and tuning tool, not a CI job.
 1. `sample-rallies --phase 1 --purpose tune` draws 10 certified rallies from the development
    matches, spread over matches, sets, outcomes, rally length and side. Drawn rallies are
    remembered per phase in `work/<dataset>/drawn_rallies.json` and not drawn again (`--no-record`
-   skips that). Each rally gets a `run_window` = `@t:` window with 3 s before and 2 s after.
+   skips that). Each rally gets a `run_window`: the `@t:` window opened up to 7 s earlier (not
+   before the previous rally's end, but always at least 2 s) and closed 2 s later.
 2. `run-rallies` runs only those windows and writes a contacts file and a review sheet per rally.
 3. `compare-rallies` prints the human jersey order next to the model's contacts and pre-fills
    `rally_review.csv`. The reviewer watches each clip and fills `verdict`, `error_category`
