@@ -35,6 +35,7 @@ REVIEW_REASONS = (
     'unknown_team',
     'camera_moved',
     'inferred_contact',
+    'lineup_unknown',
 )
 FORBIDDEN_FIELDS = ('grade', 'action', 'outcome', 'zone', 'coordinates', 'quality')
 CONTACT_FIELDS = (

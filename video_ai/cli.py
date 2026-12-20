@@ -391,6 +391,84 @@ def cmd_run_rallies(args):
     return 0
 
 
+def cmd_export_suggestions(args):
+    from video_ai.suggestions import export_suggestions
+
+    out = (
+        Path(args.out)
+        if args.out
+        else Path(
+            args.work_dir, *args.dataset.split('/'), args.match, f'{args.match}.suggestions.json'
+        )
+    )
+    if _refuse_overwrite(out, args.force):
+        return 1
+    try:
+        doc = export_suggestions(
+            args.dataset,
+            args.match,
+            log_path=args.log,
+            rallies_dir=args.rallies_dir,
+            work_dir=args.work_dir,
+        )
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        print(f'export-suggestions: {exc}', file=sys.stderr)
+        return 1
+    write_json(out, doc)
+    rallies = sum(len(s['rallies']) for s in doc['sets'])
+    print(f'wrote {out} ({len(doc["sets"])} set(s), {rallies} rally/rallies)')
+    return 0
+
+
+def cmd_import_feedback(args):
+    from video_ai.feedback import format_feedback_summary, import_feedback, read_feedback
+
+    try:
+        data = read_feedback(args.feedback)
+        summary = import_feedback(
+            data,
+            rallies_dir=args.rallies_dir,
+            work_dir=args.work_dir,
+            labels_path=args.labels_out,
+            dry_run=args.dry_run,
+            force=args.force,
+        )
+    except (FileNotFoundError, FileExistsError, OSError, ValueError) as exc:
+        print(f'import-feedback: {exc}', file=sys.stderr)
+        return 1
+    print(format_feedback_summary(summary))
+    return 0
+
+
+def cmd_validate_labels(args):
+    from video_ai.feedback import validate_labels
+
+    target = Path(args.path)
+    if target.is_dir():
+        files = sorted(target.rglob('*.labels.json'))
+    elif target.is_file():
+        files = [target]
+    else:
+        print(f'validate-labels: not found: {target}', file=sys.stderr)
+        return 1
+    bad = 0
+    for path in files:
+        try:
+            data = read_json(path)
+        except (OSError, ValueError) as exc:
+            print(f'{path}: [ERROR] {exc}')
+            bad += 1
+            continue
+        issues = validate_labels(data)
+        _print_issues(path, issues)
+        if has_errors(issues):
+            bad += 1
+    if bad:
+        return 1
+    print(f'labels OK ({len(files)} file(s))')
+    return 0
+
+
 def build_parser():
     """Return the argparse parser for every command."""
     parser = argparse.ArgumentParser(
@@ -532,6 +610,33 @@ def build_parser():
     p.add_argument('--no-sheet', action='store_true', help='do not render review sheets')
     p.add_argument('--work-dir', default=str(WORK_DIR))
     p.set_defaults(func=cmd_run_rallies)
+
+    p = sub.add_parser(
+        'export-suggestions', help='export Phase 1 contacts as logger suggestions JSON (#77)'
+    )
+    p.add_argument('--dataset', required=True)
+    p.add_argument('--match', required=True)
+    p.add_argument('--log', help='override match log path (e.g. a pass-1 segmented .txt)')
+    p.add_argument('--rallies-dir', help='override folder with sN-rM.contacts.json files')
+    p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.add_argument('--out', help='default: <work>/<dataset>/<match>/<match>.suggestions.json')
+    p.add_argument('--force', action='store_true', help='overwrite an existing output file')
+    p.set_defaults(func=cmd_export_suggestions)
+
+    p = sub.add_parser(
+        'import-feedback', help='turn logger feedback.json into corrections and labels (#77)'
+    )
+    p.add_argument('feedback', help='path to <match>.feedback.json')
+    p.add_argument('--rallies-dir', help='override folder with sN-rM.contacts.json files')
+    p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.add_argument('--labels-out', help='default: video_ai/labels/<dataset>/<match>.labels.json')
+    p.add_argument('--dry-run', action='store_true', help='validate and print stats only')
+    p.add_argument('--force', action='store_true', help='overwrite existing outputs')
+    p.set_defaults(func=cmd_import_feedback)
+
+    p = sub.add_parser('validate-labels', help='validate committed *.labels.json files (#77)')
+    p.add_argument('path', nargs='?', default='video_ai/labels', help='file or folder')
+    p.set_defaults(func=cmd_validate_labels)
     return parser
 
 

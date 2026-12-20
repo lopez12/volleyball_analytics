@@ -161,3 +161,11 @@ def test_calib_frame_refuses_to_overwrite_before_reading_the_video(tmp_path, cap
     assert main([*args, '--force']) == 1
     assert 'cannot read manifest' in capsys.readouterr().out
     assert image.read_text(encoding='utf-8') == SENTINEL
+
+
+def test_cli_validate_labels_on_missing_empty_and_valid(tmp_path, capsys):
+    assert main(['validate-labels', str(tmp_path / 'does-not-exist')]) == 1
+    empty = tmp_path / 'labels'
+    empty.mkdir()
+    assert main(['validate-labels', str(empty)]) == 0
+    assert 'labels OK (0 file(s))' in capsys.readouterr().out

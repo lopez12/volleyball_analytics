@@ -102,6 +102,7 @@ DEFAULT_PARAMS = {
     'base_weight': 0.9,
     'base_lane_sigma_m': 1.0,
     'base_row_sigma_m': 2.5,
+    'bench_prior': 0.1,
     'max_candidates': 3,
     # jersey reads (optional, ``jersey.py``)
     'ocr_min_logp': -6.0,
@@ -947,7 +948,9 @@ def base_likelihood(where, spots, on_court, params):
     return {j: (1.0 - weight) + weight * fit.get(j, 0.0) / top for j in on_court}
 
 
-def identify(contact, known, on_court, front_row, setter, params, reads=None, base=None):
+def identify(
+    contact, known, on_court, front_row, setter, params, reads=None, base=None, bench=None
+):
     """Jersey scores for one own-team contact.
 
     Combines the carried identity ``known`` (``(jersey, confidence)`` or None) with role
@@ -955,11 +958,32 @@ def identify(contact, known, on_court, front_row, setter, params, reads=None, ba
     fit ``base`` (``base_likelihood``, jersey -> factor) and, when given, the jersey-read
     posterior of the contact's own track (``reads``, jersey -> probability).
 
+    When ``bench`` is given (e.g. segmentation-only pass-1 logs where substitutions cannot
+    be read from play tokens), bench jerseys join the candidate pool at ``bench_prior`` of
+    the mean on-court weight so a clear jersey read can still win while bench players never
+    win without reads. When ``on_court`` is empty and ``bench`` is given, the full roster
+    is scored with a uniform prior (plus the setter prior when known).
+
     Returns:
         list[tuple[str, float]]: ``(jersey, probability)`` sorted, highest first.
     """
-    if not on_court:
+    extra = [j for j in (bench or ()) if j not in on_court]
+    if not on_court and not extra:
         return []
+    if not on_court:
+        pool = list(extra)
+        prior = {j: 1.0 for j in pool}
+        if contact.get('touch_index') == 2 and setter in pool and len(pool) > 1:
+            rest = (1.0 - params['setter_prior']) / (len(pool) - 1)
+            prior = {j: (params['setter_prior'] if j == setter else rest) for j in pool}
+        likelihood = {j: 1.0 for j in pool}
+        if reads:
+            floor, power = params['ocr_floor'], params['ocr_power']
+            likelihood = {j: (floor + reads.get(j, 0.0)) ** power for j in pool}
+        scores = {j: prior[j] * likelihood[j] for j in pool}
+        total = sum(scores.values()) or 1.0
+        return sorted(((j, s / total) for j, s in scores.items()), key=lambda js: (-js[1], js[0]))
+
     prior = {j: 1.0 for j in on_court}
     touch_index = contact.get('touch_index')
     if touch_index == 2 and setter in on_court and len(on_court) > 1:
@@ -980,10 +1004,17 @@ def identify(contact, known, on_court, front_row, setter, params, reads=None, ba
         likelihood = {j: 1.0 for j in on_court}
     if base:
         likelihood = {j: likelihood[j] * base.get(j, 1.0) for j in on_court}
+    base_scores = {j: prior[j] * likelihood[j] for j in on_court}
+    if extra:
+        mean_on = (sum(base_scores.values()) / len(on_court)) or 1.0
+        bench_weight = params['bench_prior'] * mean_on
+        for j in extra:
+            base_scores[j] = bench_weight
     if reads:
         floor, power = params['ocr_floor'], params['ocr_power']
-        likelihood = {j: likelihood[j] * (floor + reads.get(j, 0.0)) ** power for j in on_court}
-    scores = {j: prior[j] * likelihood[j] for j in on_court}
+        scores = {j: s * (floor + reads.get(j, 0.0)) ** power for j, s in base_scores.items()}
+    else:
+        scores = base_scores
     total = sum(scores.values()) or 1.0
     return sorted(((j, s / total) for j, s in scores.items()), key=lambda js: (-js[1], js[0]))
 
@@ -1089,8 +1120,15 @@ def decode_rally(
 
     positions = (rotation_row or {}).get('positions') or {}
     on_court = sorted({j for j in positions.values() if j}, key=lambda j: (len(j), j))
+    lineup_unknown = bool((rotation_row or {}).get('lineup_unknown')) or not on_court
+    allow_bench = bool((rotation_row or {}).get('allow_bench')) or lineup_unknown
+    bench = []
+    if allow_bench:
+        roster = sorted(roster_positions, key=lambda j: (len(j), j))
+        bench = [j for j in roster if j not in on_court]
     front_row = [positions[p] for p in FRONT_ROW if positions.get(p)]
-    setter = next((j for j in on_court if (roster_positions.get(j) or '').upper() == 'S'), None)
+    setter_pool = on_court if on_court else bench
+    setter = next((j for j in setter_pool if (roster_positions.get(j) or '').upper() == 'S'), None)
     spots = base_spots(positions, roster_positions)
     identity, carried = {}, {}
     per_track = track_reads(frames, (jersey_reads or {}).get('reads'), fps, params)
@@ -1141,9 +1179,14 @@ def decode_rally(
                 in_base = serving == 'own' or own_possessions >= 2
                 where = _team_coords(cand['pos'], own_side) if cand.get('pos') else None
                 base = base_likelihood(where, spots, on_court, params) if in_base else None
-                ranked = identify(cand, known, on_court, front_row, setter, params, reads, base)
+                ranked = identify(
+                    cand, known, on_court, front_row, setter, params, reads, base, bench or None
+                )
                 unread = reads is None
             jersey, id_conf, reasons = commit_identity(ranked, unread, params)
+            top_jersey = jersey or (ranked[0][0] if ranked else None)
+            if lineup_unknown or (bench and top_jersey in bench):
+                reasons.append('lineup_unknown')
             candidates_out = [
                 {'jersey': j, 'score': _round(s)} for j, s in ranked[: params['max_candidates']]
             ]

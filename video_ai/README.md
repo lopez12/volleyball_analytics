@@ -338,3 +338,32 @@ are a development and tuning tool, not a CI job.
 `python -m pytest -q` runs `video_ai/tests/` with the rest of the suite. They need only the
 standard library and use synthetic fixtures (plus read-only checks of the committed Nova logs,
 manifests and `split.json`); no video, model or onnxruntime is needed.
+
+## Logger suggestions and feedback (#77)
+
+Standard-library commands that bridge Phase 1 outputs and the Match Logger on pass-1 segmented
+logs (`@t:` windows and outcomes, no play tokens):
+
+```bash
+python -m video_ai export-suggestions --dataset nova/atlas-chapalita-cup-2026 --match 03_arcano
+python -m video_ai import-feedback path/to/03_arcano.feedback.json
+python -m video_ai validate-labels video_ai/labels
+```
+
+- **`export-suggestions`** reads per-rally `sN-rM.contacts.json` (merging sibling
+  `*.corrections.json`), records raw `contacts_sha256` before corrections, shifts times from
+  local video time to the YouTube / `@t:` base using `t_offset_s`, splits opponent contacts into
+  context-only `opponent_contacts`, and writes `<match>.suggestions.json` (`kind:
+  "va-suggestions"`, `schema_version: 1`).
+- **`import-feedback`** validates `<match>.feedback.json` (`kind: "va-feedback"`), rejects any
+  rally whose local raw `contacts_sha256` changed, writes valid sibling `*.corrections.json`
+  files (including flagged `confirm` ops promoted to `source: "human"`, while rejecting
+  time-only edits on flagged own contacts without a jersey), writes text-only labels to
+  `video_ai/labels/<dataset>/<match>.labels.json` (`kind: "va-touch-labels"`, no names or
+  media), and prints acceptance and unflagged-vs-flagged error rates.
+- **`validate-labels`** checks one `.labels.json` file or every `*.labels.json` under a folder.
+- **Segmentation-only rotation:** manifests accept optional `sets[].first_serving`
+  (`"own"` / `"opponent"`) and `sets[].start_rotation` (`0`–`5`, an `r0` override = side-outs
+  since `start_lineup` at the first recorded rally; token votes still win when serves exist).
+  When a lineup is unknown or incomplete, Phase 1 widens the candidate pool to the full roster
+  (`bench_prior`, default `0.1×` on-court mean weight) and flags `lineup_unknown`.

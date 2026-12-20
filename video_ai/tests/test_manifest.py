@@ -260,3 +260,27 @@ def test_init_manifest_prefills_from_log_and_needs_human_fields(tmp_path, teams_
     path = tmp_path / 'manifest.json'
     write_json(path, data)
     assert _errors(read_json(path), tmp_path, teams_dir, check_video=False) == []
+
+
+def test_optional_first_serving_and_start_rotation_validation(tmp_path, teams_dir, dataset):
+    data = init_manifest(dataset, '01_alpha', teams_dir)
+    data['own_team']['jersey_color'] = '#1f3a93'
+    data['opponent']['jersey_color'] = '#c0392b'
+    for entry in data['sets']:
+        entry['video_file'] = f'set{entry["index"]}.mp4'
+        entry['own_side_at_start'] = 'near'
+        entry['start_lineup'] = {'1': '12', '2': '2', '3': '13', '4': '7', '5': '8', '6': '11'}
+    data['sets'][0]['first_serving'] = 'opponent'
+    data['sets'][0]['start_rotation'] = 0
+    data['sets'][1]['first_serving'] = None
+    data['sets'][1]['start_rotation'] = 5
+    assert _errors(data, tmp_path, teams_dir, check_video=False) == []
+
+    data['sets'][0]['first_serving'] = 'home'
+    data['sets'][0]['start_rotation'] = 6
+    data['sets'][1]['start_rotation'] = True
+    errors = _errors(data, tmp_path, teams_dir, check_video=False)
+    paths = [w for w, _ in errors]
+    assert 'sets[0].first_serving' in paths
+    assert 'sets[0].start_rotation' in paths
+    assert 'sets[1].start_rotation' in paths
