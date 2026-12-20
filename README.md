@@ -422,7 +422,7 @@ It reports two severities:
 
 The _outcome-completeness_ check is intentionally advisory: legacy logs without outcome tokens still work via the heuristic fallback, so they are exempt. Use `--strict` if you want warnings to fail too.
 
-On every pull request to `main`, `.github/workflows/qa.yml` runs two jobs in parallel:
+On every pull request to `main`, or to an epic integration branch (`fix_*`, e.g. `fix_71`, which collects a multi-phase epic's PRs before it merges into `main`), `.github/workflows/qa.yml` runs two jobs in parallel:
 
 - **`lint`** — `ruff check` (findings appear as inline PR annotations) and `ruff format --check`. See [Linting & formatting](#linting--formatting-ruff).
 - **`qa`** — installs the dev-only test requirements and runs the full engine pytest suite on every PR and manual run. It then validates only the match logs **changed in that PR** (so pre-existing legacy files are left alone). If a dataset's `team.json` changed, that whole dataset folder is validated instead, so a roster edit that orphans a player number is caught. If the grammar itself changed (`analytics.py` or `validate_logs.py`), the **whole repository** is validated, since a grammar change can break any log. It then runs a **smoke build** (`python generate.py`) and checks that `docs/index.html` was written.

@@ -2,7 +2,8 @@ name: QA — Validate Match Logs
 
 on:
   pull_request:
-    branches: [main]
+    # main, plus epic integration branches (e.g. fix_71) that collect the phase PRs.
+    branches: [main, 'fix_*']
   workflow_dispatch:   # allows manual trigger from GitHub UI
 
 permissions:
