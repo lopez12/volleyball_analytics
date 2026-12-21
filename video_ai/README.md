@@ -30,6 +30,7 @@ video_ai/
 ├── detect.py        # contact model on a rally window (OpenCV + onnxruntime)
 ├── camera.py        # camera drift correction for the calibration (+ per-rally sidecar)
 ├── camera_model.py  # 3D pinhole camera from the floor calibration + focal length (stdlib)
+├── ballistics.py    # robust 3D constant-gravity fit for one ball flight (stdlib)
 ├── tracking.py      # player tracks across frames (stdlib)
 ├── jersey.py        # closed-set jersey-number and shirt-name reader (OCR model + CTC scoring)
 ├── phase1.py        # decoder: detections + log priors -> contacts (stdlib)
@@ -189,6 +190,17 @@ frame. In our footage f ≈ 1072–1108 px (spread under 5 % per match), the cam
 4.7 m behind the near end line and 1.6–1.8 m high, residuals are at most 5.7 px, and the net tape
 lands on the real tape. The camera and the homography differ only along the lines, by at most
 0.17 m on the floor (the near end line, whose corners are extrapolated off-screen).
+
+**Ballistic fit (M2, experimental).** `ballistics.py` fits one flight to ordered image-space
+ball-centre observations and optional soft court-position anchors for the contacts. It assumes
+constant gravity (`9.81 m/s²`) and uses seeded RANSAC followed by a Huber-weighted
+Levenberg–Marquardt refinement. Pixel uncertainty is `max(2 px, 0.25 × width_px)`. The result
+includes inliers, pixel RMSE, the extrapolated floor landing, apex and net-crossing height, plus
+covariance-propagated uncertainties. It is a math API only: it does not read video or write
+trajectory files, classify actions, grade touches or decide point outcomes. M3 will connect
+these fits to cached detections and the trajectory contract. Ball width currently sets the
+pixel-error scale only; it is not yet a depth measurement, because the bias-corrected size prior
+needs validation against the manual video annotations.
 
 **`split.json`**: development matches (`01`, `03`, `04`, `05`) are used for tuning and checks;
 held-out matches (`07`, `08`, `09`) are kept for the final evaluation. `02_tacs` and
