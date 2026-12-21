@@ -597,7 +597,10 @@ def cmd_export_suggestions(args):
         Path(args.out)
         if args.out
         else Path(
-            args.work_dir, *args.dataset.split('/'), args.match, f'{args.match}.suggestions.json'
+            args.work_dir or WORK_DIR,
+            *args.dataset.split('/'),
+            args.match,
+            f'{args.match}.suggestions.json',
         )
     )
     if _refuse_overwrite(out, args.force):
@@ -609,6 +612,7 @@ def cmd_export_suggestions(args):
             log_path=args.log,
             rallies_dir=args.rallies_dir,
             work_dir=args.work_dir,
+            log=lambda message: print(message, file=sys.stderr),
         )
     except (FileNotFoundError, OSError, ValueError) as exc:
         print(f'export-suggestions: {exc}', file=sys.stderr)
@@ -671,6 +675,66 @@ def cmd_validate_labels(args):
     if bad:
         return 1
     print(f'labels OK ({len(files)} file(s))')
+    return 0
+
+
+def _read_landing_inputs(args):
+    from video_ai.landings import validate_landings_file
+
+    suggestions = None
+    if args.suggestions:
+        try:
+            suggestions = read_json(args.suggestions)
+        except (OSError, ValueError) as exc:
+            print(f'{args.suggestions}: cannot read suggestions: {exc}', file=sys.stderr)
+            return None, None
+        if suggestions is None:
+            print(f'{args.suggestions}: suggestions must be a JSON object', file=sys.stderr)
+            return None, None
+    try:
+        data, issues = validate_landings_file(args.landings, suggestions)
+    except (OSError, ValueError) as exc:
+        print(f'{args.landings}: cannot read landings: {exc}', file=sys.stderr)
+        return None, None
+    _print_issues(args.landings, issues)
+    return (None, None) if has_errors(issues) else (data, suggestions)
+
+
+def cmd_validate_landings(args):
+    data, _ = _read_landing_inputs(args)
+    if data is None:
+        return 1
+    count = sum(len(set_entry['landings']) for set_entry in data['sets'])
+    print(f'landings OK: {count} labelled rally/rallies')
+    return 0
+
+
+def cmd_compare_landings(args):
+    from video_ai.landings import compare_landings
+
+    landings, suggestions = _read_landing_inputs(args)
+    if landings is None:
+        return 1
+    summary = compare_landings(landings, suggestions)
+    print(
+        f'floor labels: {summary["human_floor_labels"]}; '
+        f'independently compared: {summary["compared"]}; '
+        f'missing suggestion/geometry: {summary["missing_suggestion_or_geometry"]}'
+    )
+    reviewed = summary['reviewed_suggestions']
+    if reviewed:
+        print(
+            f'accepted suggestions: {summary["accepted"]}/{reviewed} ({summary["accepted_rate"]:.0%})'
+        )
+    print(f'floor suggestions on net/no-landing labels: {summary["false_positive_non_floor"]}')
+    if summary['compared']:
+        within = summary['within_tolerance']
+        rates = summary['within_tolerance_rate']
+        print(
+            f'distance error (m): mean {summary["mean_error_m"]:.2f}, '
+            f'median {summary["median_error_m"]:.2f}; within 0.5 m: {within["0.5"]} '
+            f'({rates["0.5"]:.0%}), within 1.0 m: {within["1.0"]} ({rates["1.0"]:.0%})'
+        )
     return 0
 
 
@@ -896,7 +960,7 @@ def build_parser():
     p.add_argument('--match', required=True)
     p.add_argument('--log', help='override match log path (e.g. a pass-1 segmented .txt)')
     p.add_argument('--rallies-dir', help='override folder with sN-rM.contacts.json files')
-    p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.add_argument('--work-dir', help='cache root (default: video_ai/work)')
     p.add_argument('--out', help='default: <work>/<dataset>/<match>/<match>.suggestions.json')
     p.add_argument('--force', action='store_true', help='overwrite an existing output file')
     p.set_defaults(func=cmd_export_suggestions)
@@ -917,6 +981,18 @@ def build_parser():
         'path', nargs='?', default=None, help='file or folder (default: video_ai/labels)'
     )
     p.set_defaults(func=cmd_validate_labels)
+
+    p = sub.add_parser('validate-landings', help='validate a va-landings v1 sidecar (#73)')
+    p.add_argument('landings', help='path to <match>.landings.json')
+    p.add_argument(
+        '--suggestions', help='matching <match>.suggestions.json for reprojection checks'
+    )
+    p.set_defaults(func=cmd_validate_landings)
+
+    p = sub.add_parser('compare-landings', help='score model landing suggestions against labels')
+    p.add_argument('landings', help='path to <match>.landings.json')
+    p.add_argument('--suggestions', required=True, help='matching <match>.suggestions.json')
+    p.set_defaults(func=cmd_compare_landings)
     return parser
 
 
