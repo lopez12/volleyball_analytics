@@ -269,11 +269,11 @@ contact, in time order, from the contact to the next one (the last is capped at 
 | Field | Meaning |
 | --- | --- |
 | `origin` | the toucher's feet (`source: toucher_feet`) or `unknown` (human-added contact, no track), its zone, and the fitted ball height at the touch |
-| `destination.kind` | `next_contact` (the next toucher's feet), `floor` (first predicted landing), `net` (the last flight crosses the net plane below the tape, within the net's span; there is no floor landing after it, and a rebound is not modelled until M4), `out_of_view` (extrapolated past the image edge) or `unknown` (no fit) |
+| `destination.kind` | `next_contact` (the next toucher's feet), `floor` (first predicted landing), `net` (the last flight crosses the net plane below the tape, within the net's span, tracked up to the net, at most 0.1 s extrapolated, and not seen more than 0.5 m past it afterwards; there is no floor landing after it, and a rebound is not modelled), `out_of_view` (extrapolated past the image edge) or `unknown` (no fit, or a fit faster than 28 m/s horizontally) |
 | `zone` | `region` `court`/`out`/`net`/`unknown`, `out_kind` `long`/`side`/`long_side`, `side` `near`/`far`, `defending` `own`/`opponent`, `number` 1–6 (court only) |
 | `boundary_margin_m` | signed distance to the court boundary, positive inside (lines are in) |
-| `net_crossing` | the crossing within the segment's own time span (contact to next contact or landing): time, `x_m`, `height_above_tape_m` (ball bottom over the tape) and `between_antennae` |
-| `floor_contact` | the predicted landing with its 1-sigma `sigma_xy_m` and `extrapolated` (more than 0.25 s past the last fitted observation); for the last segment also past the 3 s cap |
+| `net_crossing` | the crossing within the segment's own time span (contact to next contact or landing): time, `x_m`, `height_above_tape_m` (ball bottom over the tape) and `between_antennae`; dropped when play continues after a crossing more than 0.6 m below the tape (the mesh is there) |
+| `floor_contact` | the predicted landing with its 1-sigma `sigma_xy_m` and `extrapolated` (more than 0.25 s past the last fitted observation); for the last segment also past the 3 s cap. Before a next contact it must come at least 0.15 s earlier (closer, it is a low dig or pickup) |
 | `fit` | apex height and time, pixel RMSE, inliers and the fitted initial state (`p0_m`, `v0_mps`, `t0`) |
 | `contact_check` | Phase 1 evidence: `ball_to_toucher_m` (horizontal distance from the feet to the ball's ray at 0.2–3.6 m), a `closer_track`, `after_floor_contact`, `net_crossings_since_previous` |
 
@@ -331,7 +331,8 @@ Phase 2 is checked on the rallies already used to tune Phase 1, so no new detect
 4. `review-summary --review rally_review.csv [--json out.json]` scores the provisional bars:
    at least 80% of clear landings in the zone the reviewer sees (near and far reported
    separately), every wrong close call flagged `near_line`, and an end state consistent with
-   the log in at least 90% of the rallies with a visible landing.
+   the log in at least 90% of the rallies with a visible landing (rallies without a model
+   landing are reported apart).
 
 ## How Phase 1 works
 

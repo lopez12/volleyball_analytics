@@ -213,11 +213,15 @@ def test_ball_beyond_reach_and_wrong_team_are_flagged(camera):
 def test_spike_into_the_tape_ends_at_the_net(camera):
     detections, contacts_doc = _rally(camera)
     t, feet, p0, v0, team, track = TOUCHES[2]
-    low = (p0[0], p0[1], 2.3)
+    low, vel = (p0[0], p0[1], 2.6), (-1.0, -3.0, 1.5)
     for record in detections['frames']:
         dt = record['f'] / FPS - t
-        if 0 <= dt < 0.66:
-            ball = _position(low, (-1.0, -8.0, 0.5), dt)
+        if 0 <= dt < 0.9:
+            ball = _position(low, vel, dt)
+            record['b'] = None
+            if ball[1] < 9.15:
+                # Stopped by the mesh and lost against it.
+                continue
             u, v = camera.project(*ball)
             record['b'] = [u, v, 0.8, camera.apparent_width(*ball, 0.21)]
     data = _build(detections, contacts_doc, camera)
@@ -229,6 +233,64 @@ def test_spike_into_the_tape_ends_at_the_net(camera):
     # The ball stops at the net: no landing through it on the other half.
     assert spike['floor_contact'] is None
     assert validate_trajectories(data, contacts_doc) == []
+
+
+def test_net_ball_must_be_tracked_up_to_the_net(camera):
+    detections, contacts_doc = _rally(camera)
+    t, feet, p0, v0, team, track = TOUCHES[2]
+    # The same tape ball, lost 0.27 s before it reaches the net.
+    _replace_flight(
+        detections, camera, t, 4.4, (p0[0], p0[1], 2.6), (-1.0, -3.0, 1.5), lambda b: b[1] > 9.8
+    )
+    data = _build(detections, contacts_doc, camera)
+    spike = data['segments'][2]
+    assert spike['net_crossing']['height_above_tape_m'] < 0
+    assert spike['destination']['kind'] != 'net'
+    assert validate_trajectories(data, contacts_doc) == []
+
+
+def test_implausibly_fast_fit_is_rejected(camera):
+    detections, contacts_doc = _rally(camera)
+    params = params_with_overrides({'max_horizontal_speed_mps': 5.0})
+    spike = _build(detections, contacts_doc, camera, params=params)['segments'][2]
+    assert spike['fit'] is None
+    assert 'fit_failed' in spike['review_reasons']
+
+
+def test_ball_seen_past_the_net_is_not_a_net_ball(camera):
+    detections, contacts_doc = _rally(camera)
+    t, feet, p0, v0, team, track = TOUCHES[2]
+    # Fitted below the tape (e.g. a serve off the tape), but tracked well into the other half.
+    _replace_flight(detections, camera, t, 4.4, (p0[0], p0[1], 2.3), (-1.0, -8.0, 0.5))
+    data = _build(detections, contacts_doc, camera)
+    spike = data['segments'][2]
+    assert spike['net_crossing']['height_above_tape_m'] < 0
+    assert spike['destination']['kind'] in ('floor', 'out_of_view')
+    assert spike['floor_contact'] is not None
+    assert spike['floor_contact']['court_xy_m'][1] < 9.0
+    assert validate_trajectories(data, contacts_doc) == []
+
+
+def test_crossing_far_below_the_tape_before_a_contact_is_dropped(camera):
+    detections, contacts_doc = _rally(camera)
+    # A low pass from the far court whose fit dips under the net before the next touch.
+    _replace_flight(detections, camera, 2.3, 3.5, (4.5, 10.5, 1.0), (0.83, -2.5, 3.0))
+    data = _build(detections, contacts_doc, camera)
+    reception = data['segments'][1]
+    assert reception['fit'] is not None
+    assert reception['net_crossing'] is None
+    assert validate_trajectories(data, contacts_doc) == []
+
+
+def test_landing_just_before_the_next_contact_is_a_dig(camera):
+    detections, contacts_doc = _rally(camera)
+    # The reception drops to ball height 0.05 s before the next touch: played off the floor.
+    _replace_flight(detections, camera, 2.3, 3.5, (4.5, 15.0, 1.0), (0.83, -3.33, 4.86))
+    data = _build(detections, contacts_doc, camera)
+    reception, spike = data['segments'][1:]
+    assert reception['fit'] is not None
+    assert reception['floor_contact'] is None
+    assert spike['contact_check']['after_floor_contact'] is False
 
 
 def _replace_flight(detections, camera, t_lo, t_hi, p0, v0, visible=None):

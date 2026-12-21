@@ -446,7 +446,14 @@ def summarize_trajectory_review(rows):
     near_line = {'wrong_close': 0, 'carried': 0}
     unflagged = {'errors': 0, 'scored': 0}
     crossings = {'n': 0, 'true': 0}
-    end = {'n': 0, 'consistent': 0, 'unverifiable': 0, 'invisible': 0, 'no_output': 0}
+    end = {
+        'n': 0,
+        'consistent': 0,
+        'unverifiable': 0,
+        'invisible': 0,
+        'no_output': 0,
+        'no_landing': 0,
+    }
     counts = {'upstream': 0, 'unreviewed': 0, 'not_seen': 0}
     for row in rows:
         if _cell(row, 'phase') != '2':
@@ -461,6 +468,9 @@ def summarize_trajectory_review(rows):
                 end['no_output'] += 1
             elif auto.startswith('unverifiable'):
                 end['unverifiable'] += 1
+            elif auto.startswith('no_landing'):
+                # The bar is over rallies with a landing; these are reported apart.
+                end['no_landing'] += 1
             elif verdict in NOT_SEEN:
                 end['invisible'] += 1
             else:
@@ -540,7 +550,7 @@ def format_trajectory_review(summary):
             f'end state     : {end["consistent"]}/{end["n"]} consistent ({_pct(end["rate"])})'
             f'   bar >= 90% -> {"met" if end_ok else "NOT met"}; '
             f'{end["unverifiable"]} unverifiable, {end["invisible"]} invisible, '
-            f'{end["no_output"]} without output',
+            f'{end["no_landing"]} without a landing, {end["no_output"]} without output',
             f'excluded      : {summary["upstream"]} upstream, {summary["not_seen"]} not seen, '
             f'{summary["unreviewed"]} unreviewed',
         ]
