@@ -6,6 +6,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from analytics import parse_log, youtube_video_id
+from replay_court import COURT_HZ
 from video_ai.ballistics import GRAVITY_MPS2
 from video_ai.camera import drifted_calibration_from_record, record_matches
 from video_ai.common import (
@@ -33,8 +34,6 @@ from video_ai.phase1 import ground_all, in_play_area, params_with
 from video_ai.tracking import MAX_GAP, track_players
 from video_ai.trajectories import file_sha256, validate_trajectories
 
-HZ = 5
-MAX_SET_BYTES = 300_000
 _UNUSABLE_FLIGHT_REASONS = frozenset(
     {'ball_lost', 'fit_failed', 'offscreen', 'calibration_uncertain'}
 )
@@ -186,8 +185,8 @@ def _sample_records(frames, window, fps, step, offset):
     frame_numbers = [record['f'] for record in frames]
     start, end = window
     indices = []
-    for n in range(math.floor((end - start) * HZ + 1e-8) + 1):
-        frame = (start + n / HZ + offset) * fps
+    for n in range(math.floor((end - start) * COURT_HZ + 1e-8) + 1):
+        frame = (start + n / COURT_HZ + offset) * fps
         i = bisect_left(frame_numbers, frame)
         options = [
             j
@@ -570,7 +569,7 @@ def export_court(
                 {
                     'set': number,
                     'video_id': replay_set['video_id'],
-                    'hz': HZ,
+                    'hz': COURT_HZ,
                     'rallies': rallies,
                 }
             )

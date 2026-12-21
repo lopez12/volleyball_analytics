@@ -625,7 +625,8 @@ def cmd_export_suggestions(args):
 
 
 def cmd_export_court(args):
-    from video_ai.export_court import MAX_SET_BYTES, export_court
+    from replay_court import COURT_MAX_SET_BYTES, court_json
+    from video_ai.export_court import export_court
 
     out = (
         Path(args.out)
@@ -642,12 +643,12 @@ def cmd_export_court(args):
             min_flight_confidence=args.min_flight_confidence,
         )
         for entry in doc['sets']:
-            size = len(json.dumps(entry, separators=(',', ':'), allow_nan=False).encode('utf-8'))
-            if size > MAX_SET_BYTES:
+            size = len(court_json(entry).encode('utf-8'))
+            if size > COURT_MAX_SET_BYTES:
                 print(
-                    f'[WARN] set {entry["set"]}: {size} bytes exceeds {MAX_SET_BYTES} byte budget'
+                    f'[WARN] set {entry["set"]}: {size} bytes exceeds {COURT_MAX_SET_BYTES} byte budget'
                 )
-        write_text(out, json.dumps(doc, separators=(',', ':'), allow_nan=False) + '\n')
+        write_text(out, court_json(doc))
     except (OSError, ValueError) as exc:
         print(f'export-court: {exc}', file=sys.stderr)
         return 1

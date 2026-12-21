@@ -212,6 +212,59 @@
 .replay-status, .replay-muted { color: var(--text-muted); font-size: 0.82rem; }
 .replay-status { margin: 7px 0 16px; min-height: 1.3em; }
 .replay-muted { margin: 0 0 10px; }
+.replay-court {
+    margin: 0 0 16px;
+    border: 1px solid var(--text-soft);
+    border-radius: 12px;
+    background: var(--card-bg);
+}
+.replay-court > summary {
+    min-height: 44px;
+    box-sizing: border-box;
+    padding: 10px 12px;
+    border-radius: 11px;
+    color: var(--text-main);
+    font-weight: 700;
+    cursor: pointer;
+}
+.replay-court > summary:focus-visible { outline-offset: -3px; }
+.replay-court-body { padding: 0 12px 12px; }
+.replay-court-art {
+    display: block;
+    width: 100%;
+    max-width: 16rem;
+    height: auto;
+    margin: 0 auto 8px;
+    border-radius: 8px;
+    background: var(--surface-2);
+}
+.replay-court-floor { fill: var(--surface-3); stroke: var(--text-soft); stroke-width: 0.06; }
+.replay-court-lines { stroke: var(--text-soft); stroke-width: 0.06; stroke-dasharray: 0.16 0.12; }
+.replay-court-net { stroke: var(--text-main); stroke-width: 0.1; }
+.replay-court-own { fill: var(--primary); }
+.replay-court-opponent { fill: var(--card-bg); stroke: var(--text-main); stroke-width: 0.1; }
+.replay-court-jersey, .replay-court-floor-human, .replay-court-floor-model {
+    text-anchor: middle;
+    dominant-baseline: central;
+    font-weight: 700;
+}
+.replay-court-jersey { fill: var(--card-bg); font-size: 0.5px; }
+.replay-court-ball { fill: var(--text-main); stroke: var(--card-bg); stroke-width: 0.1; }
+.replay-court-trail { stroke: var(--text-main); stroke-width: 0.09; stroke-linecap: round; }
+.replay-court-contact, .replay-court-crossing { fill: var(--surface-2); stroke: var(--primary); stroke-width: 0.09; }
+.replay-court-contact-label {
+    fill: var(--text-main);
+    stroke: var(--surface-2);
+    stroke-width: 0.13;
+    paint-order: stroke;
+    font-size: 0.55px;
+    font-weight: 700;
+}
+.replay-court-floor-human { fill: var(--text-main); font-size: 0.95px; }
+.replay-court-floor-model { fill: var(--text-soft); font-size: 0.95px; }
+.replay-court-touch { min-height: 1.3em; }
+.replay-court-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; }
+.replay-court-legend span:first-child { color: var(--primary); }
 .general-stats.replay-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .replay-cards .stat-card { margin: 0; width: auto; }
 .replay-cards .stat-value { overflow-wrap: anywhere; }

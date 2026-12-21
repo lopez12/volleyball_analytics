@@ -35,6 +35,7 @@ Rules:
                                            alignment/window check; mismatched
                                            rallies warn and fall back to rally
                                            end so log edits never fail CI.
+    R14 (WARN) ``.court.json`` sidecar   - optional court data aligned to watch sets.
 Grammar is imported from ``analytics.py`` (single source of truth); it is never
 re-hard-coded here.
 
@@ -68,6 +69,7 @@ from analytics import (
     touches_sidecar_path,
     validate_and_align_touches,
 )
+from replay_court import court_sidecar_path, load_court_sidecar
 
 TEAMS_ROOT = Path('teams')
 
@@ -405,6 +407,7 @@ def validate_file(txt_path, roster):
                 )
             )
 
+    replay = None
     # R12 - optional sibling video/<stem>.touches.json sidecar (WARN only).
     sidecar = touches_sidecar_path(txt_path)
     if sidecar.is_file():
@@ -417,15 +420,28 @@ def validate_file(txt_path, roster):
             for msg, token in align_warnings:
                 issues.append((0, WARN, 'R12', msg, token))
 
+    sidecar = court_sidecar_path(txt_path)
+    if sidecar.is_file():
+        if replay is None:
+            replay = parse_log(text)['replay']
+        _, court_warnings = load_court_sidecar(sidecar, replay, txt_path.stem, roster)
+        issues.extend((0, WARN, 'R14', msg, sidecar.name) for msg in court_warnings)
     return issues
 
 
-def _paired_match_for_touches(touches_path):
-    """Return the matching ``matches/<stem>.txt`` path for a ``*.touches.json`` file."""
-    path = Path(touches_path)
-    if not path.name.endswith('.touches.json') or path.parent.name != 'video':
+_SIDECAR_RULES = {'.touches.json': 'R12', '.court.json': 'R14'}
+
+
+def _sidecar_suffix(path):
+    return next((suffix for suffix in _SIDECAR_RULES if path.name.endswith(suffix)), None)
+
+
+def _paired_match_for_sidecar(path):
+    """Return the matching ``matches/<stem>.txt`` path for a replay sidecar."""
+    suffix = _sidecar_suffix(path)
+    if suffix is None or path.parent.name != 'video':
         return None
-    stem = path.name[: -len('.touches.json')]
+    stem = path.name.removesuffix(suffix)
     return path.parent.parent / 'matches' / f'{stem}.txt'
 
 
@@ -435,7 +451,7 @@ def _iter_match_files(paths, orphan_sidecars=None):
     Args:
         paths (list[str]): Explicit files/dirs to validate. Empty -> whole repo.
         orphan_sidecars (list[Path] | None): Optional collector for explicit
-            ``*.touches.json`` files whose paired ``.txt`` does not exist.
+            sidecars whose paired ``.txt`` does not exist.
 
     Yields:
         tuple[Path, Path | None]: A match .txt file and its dataset team.json
@@ -453,7 +469,7 @@ def _iter_match_files(paths, orphan_sidecars=None):
                 targets.append(txt)
 
         def add_sidecar(sidecar):
-            paired = _paired_match_for_touches(sidecar)
+            paired = _paired_match_for_sidecar(sidecar)
             if paired is not None and paired.is_file():
                 add_txt(paired)
             elif orphan_sidecars is not None:
@@ -467,11 +483,12 @@ def _iter_match_files(paths, orphan_sidecars=None):
             if path.is_dir():
                 for txt in sorted(path.rglob('*.txt')):
                     add_txt(txt)
-                for sidecar in sorted(path.rglob('*.touches.json')):
-                    add_sidecar(sidecar)
+                for suffix in _SIDECAR_RULES:
+                    for sidecar in sorted(path.rglob(f'*{suffix}')):
+                        add_sidecar(sidecar)
             elif path.suffix == '.txt':
                 add_txt(path)
-            elif path.name.endswith('.touches.json'):
+            elif _sidecar_suffix(path):
                 add_sidecar(path)
         for txt in targets:
             yield txt, _find_team_json(txt)
@@ -491,8 +508,8 @@ def _iter_match_files(paths, orphan_sidecars=None):
                     yield txt, team_json
             video_dir = ds_dir / 'video'
             if orphan_sidecars is not None and video_dir.is_dir():
-                for sidecar in sorted(video_dir.glob('*.touches.json')):
-                    paired = _paired_match_for_touches(sidecar)
+                for sidecar in sorted(p for p in video_dir.iterdir() if _sidecar_suffix(p)):
+                    paired = _paired_match_for_sidecar(sidecar)
                     if paired is None or not paired.is_file():
                         orphan_sidecars.append(sidecar)
 
@@ -547,7 +564,13 @@ def main(argv=None):
         files_checked += 1
         rel = _rel(sidecar)
         files_report[rel] = [
-            (0, WARN, 'R12', 'touches sidecar has no matching matches/*.txt log', sidecar.name)
+            (
+                0,
+                WARN,
+                _SIDECAR_RULES[_sidecar_suffix(sidecar)],
+                f'{sidecar.name.split(".")[-2]} sidecar has no matching matches/*.txt log',
+                sidecar.name,
+            )
         ]
 
     # Emit the grouped report.

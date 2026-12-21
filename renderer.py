@@ -1059,7 +1059,14 @@ def _replay_notice(replay, watch_href=None, viewer=False):
 
 
 def render_watch_page(
-    match_title, replay, names, report_href, team_name='Equipo', opponent_name='Rival'
+    match_title,
+    replay,
+    names,
+    report_href,
+    team_name='Equipo',
+    opponent_name='Rival',
+    *,
+    court_urls=None,
 ):
     """Render a spoiler-safe, read-only viewer with source-derived snapshots.
 
@@ -1070,6 +1077,7 @@ def render_watch_page(
         report_href (str): Relative full-report backlink (contains final results).
         team_name (str): Display name for the left side of the scoreboard.
         opponent_name (str): Display name for the right side of the scoreboard.
+        court_urls (dict | None): Optional per-set court asset filenames.
 
     Returns:
         str: A static HTML document; synchronized playback requires HTTP(S).
@@ -1092,6 +1100,8 @@ def render_watch_page(
         }
         if item.get('touch_events'):
             entry['touch_events'] = item['touch_events']
+        if court_urls and item['number'] in court_urls:
+            entry['court_url'] = court_urls[item['number']]
         sets.append(entry)
     payload = json.dumps({'sets': sets, 'names': names}, ensure_ascii=False, allow_nan=False)
     # HTML parsers recognize script end tags even in application/json. Escape
@@ -1167,6 +1177,25 @@ def render_watch_page(
         if any(not item['eligible'] for item in replay['sets'])
         else ''
     )
+    court_section = ''
+    if any('court_url' in item for item in sets):
+        court_section = """
+  <details id="replay-court" class="replay-court">
+    <summary>Vista de cancha</summary>
+    <div class="replay-court-body">
+      <p class="replay-muted">Reconstrucción aproximada · Nuestro equipo abajo</p>
+      <div id="replay-court-status" class="replay-muted" role="status"></div>
+      <svg id="replay-court-art" class="replay-court-art" viewBox="-2 -2 13 22"
+           role="img" aria-label="Cancha vista desde arriba">
+        <rect class="replay-court-floor" x="0" y="0" width="9" height="18"/>
+        <path class="replay-court-lines" d="M0 6H9 M0 12H9"/>
+        <path class="replay-court-net" d="M-0.4 9H9.4"/>
+        <g id="replay-court-marks" aria-hidden="true"></g>
+      </svg>
+      <p id="replay-court-touch" class="replay-muted replay-court-touch"></p>
+      <p class="replay-muted replay-court-legend"><span>● Equipo</span><span>○ Rival</span><span>◇ Cruce de red</span><span>× Caída</span></p>
+    </div>
+  </details>"""
     return f"""<!DOCTYPE html>
 <html lang="es">
 <head>
@@ -1209,7 +1238,7 @@ def render_watch_page(
   <a id="replay-youtube" class="replay-link" hidden href="https://www.youtube.com/watch?v={_html_escape(first_video, quote=True)}"
       target="_blank" rel="noopener noreferrer">Abrir el video en YouTube \u2197</a>
   </div>
-  <div class="replay-details">
+  <div class="replay-details">{court_section}
   {players_section}
   {stats_section}
   {rally_section}

@@ -364,8 +364,11 @@ Check the warnings for skipped rallies, and use `--force` to replace an earlier 
   reprojected from its raw image click. Explicit `net`, `not_visible` and `none` labels
   suppress model landings. No grades, outcomes, image pixels, or cache paths are exported.
 
-The offline export can be inspected now; the watch-page loader and court panel are separate
-M2 work. Check 10 seeded random rallies against the footage before exporting a whole match.
+For local watch-page preview, place the reviewed export at
+`teams/<team>/<tournament>/video/<match>.court.json`, validate it with `python validate_logs.py`,
+and run `python generate.py`. Open **Vista de cancha** on the match's watch page over HTTP(S).
+The build publishes one compact JSON per usable set, without needing the cache or footage.
+Check 10 seeded random rallies against the footage before exporting a whole match.
 
 ## How Phase 1 works
 

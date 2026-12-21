@@ -422,6 +422,12 @@ It reports two severities:
 
 **R12 (`video/<match>.touches.json`):** optional per-touch timing sidecar (always **WARN**, never fails a log edit unless `--strict` is given). Checks schema, file size budget (`100 KB`, `TOUCHES_MAX_BYTES`; `.court.json` adds its own budget in M2), `set_index` / `rally_index`, exact `tokens` match against the log, finite non-decreasing times within `run_window` (or `[prev_end, rally.end + 2.0]` when omitted), warns on touches overlapping an adjacent rally window, and reports orphan `video/*.touches.json` files without a paired `matches/*.txt` log (including in directory and whole-repo scans). Missing or mismatched rallies fall back to rally-end updates. On PRs, `qa.yml` also triggers validation when only `teams/*/*/video/*.touches.json` changes.
 
+**R14 (`video/<match>.court.json`):** optional court reconstruction. Checks the video,
+rally IDs, player samples and marker/flight times against the watch timeline; mismatched
+data is skipped, and sets over 300 KB receive a warning. A missing, invalid or orphaned
+sidecar never blocks normal replay. Pass the sidecar or its dataset directory to
+`python validate_logs.py` to check it before committing.
+
 The _outcome-completeness_ check is intentionally advisory: legacy logs without outcome tokens still work via the heuristic fallback, so they are exempt. Use `--strict` if you want warnings to fail too.
 
 On every pull request to `main`, or to an epic integration branch (`fix_*`, e.g. `fix_71`, which collects a multi-phase epic's PRs before it merges into `main`), `.github/workflows/qa.yml` runs two jobs in parallel:
@@ -596,6 +602,13 @@ reconciliation. Verified-set status and ordinary 0–0 scope are not repeated.
 Playback starts at 0–0 unless `@start: V-R` records a late recording start: a rally's score and touches appear only when playback reaches its recorded end. Rewinding restores the corresponding earlier snapshot. The full-report backlink contains final results. This is spoiler-safe presentation, not secrecy: the embedded public JSON contains all snapshots.
 
 When an optional `teams/<team>/<tournament>/video/<match>.touches.json` sidecar is present, matched rallies also update player and team statistics **per touch** at `t + 1.0 s` (`TOUCH_REVEAL_DELAY_S`, clamped to `[prev_rally.end, rally.end]`), using the same Python rating formulas. Score, rally outcome chips, and longest rally still change only at the rally's recorded end. Matches without a sidecar (or rallies whose tokens do not match the log) behave identically to rally-end playback.
+
+**Vista de cancha** appears when a set has a checked court reconstruction from
+[`export-court`](video_ai/README.md#export-a-sampled-court-replay-78-m2). It loads the
+selected set only when opened and follows the same video clock. Your team is drawn at
+the bottom, missing samples leave gaps, and touches, net crossings and landings appear
+only when playback reaches them. Human-marked landings are distinguished from estimates.
+The reduced-motion setting disables trails and steps between samples.
 
 Eligibility is strict and **per set**, not a new log-validation requirement:
 

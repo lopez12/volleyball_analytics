@@ -55,6 +55,123 @@
     };
     function pollers() { return Object.keys(intervals).length; }
     function lifecycle(name) { window.dispatchEvent(new Event(name)); }
+    var courtRequests = [];
+    var courtFrames = new Map();
+    var releaseCourt;
+    if (new URLSearchParams(location.search).get('scenario') === 'court') {
+        var fetchCourt = window.fetch.bind(window);
+        window.fetch = function (url, options) {
+            courtRequests.push(url);
+            return fetchCourt(url, options).then(function (response) {
+                if (url !== 'court-two.json') return response;
+                return new Promise(function (resolve) {
+                    releaseCourt = function () { resolve(response); };
+                });
+            });
+        };
+        var nextFrame = 0;
+        window.requestAnimationFrame = function (callback) {
+            courtFrames.set(++nextFrame, callback);
+            return nextFrame;
+        };
+        window.cancelAnimationFrame = function (id) { courtFrames.delete(id); };
+    }
+
+    async function checkCourt() {
+        async function waitFor(test, message) {
+            for (var i = 0; i < 200; i++) {
+                if (test()) return;
+                await new Promise(function (resolve) { setTimeout(resolve, 10); });
+            }
+            throw new Error(message);
+        }
+        function seek(time) { clock = time; update(); }
+        function select(index) {
+            var chooser = document.getElementById('replay-set');
+            chooser.value = String(index);
+            chooser.dispatchEvent(new Event('change'));
+            update();
+        }
+        function mark(name) { return document.querySelector('#replay-court-marks .replay-court-' + name); }
+        var panel = document.getElementById('replay-court');
+        var summary = panel.querySelector('summary');
+        var status = document.getElementById('replay-court-status');
+        var video = document.querySelector('.replay-video').getBoundingClientRect();
+        var reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+        var wantsReduced = new URLSearchParams(location.search).get('motion') === 'reduced';
+        assert(reduced === wantsReduced, 'Reduced-motion test did not use the requested preference');
+        assert(!panel.open && courtRequests.length === 0, 'Court fetched before opening');
+        summary.focus({preventScroll: true});
+        assert(document.activeElement === summary && summary.getBoundingClientRect().height >= 44,
+            'Court toggle is not focusable or has inadequate target height');
+        summary.click();
+        await waitFor(function () { return status.textContent.includes('este momento'); }, 'Court did not load');
+        assert(courtRequests.join(',') === 'court-one.json', 'Opening did not fetch exactly the current set');
+        var opened = document.querySelector('.replay-video').getBoundingClientRect();
+        assert(opened.top === video.top && opened.width === video.width, 'Opening court shifted the video');
+        assert(document.documentElement.scrollWidth <= innerWidth, 'Court causes horizontal overflow');
+        seek(10.1);
+        assert(mark('own') && mark('ball') && !mark('contact') && !mark('crossing') && !mark('floor-human'),
+            'Court does not draw the current frame or reveals future markers');
+        assert(Math.abs(Number(mark('own').getAttribute('cx')) - (reduced ? 1 : 2)) < 0.001,
+            'Court player is not sampled at the video clock');
+        assert(Boolean(mark('trail')) !== reduced, 'Trail disagrees with reduced-motion preference');
+        seek(10.4);
+        assert(!mark('own') && mark('contact') && !mark('crossing'), 'Gap filled or touch not revealed');
+        seek(10.84);
+        assert(mark('crossing') && mark('floor-human') && !mark('ball'), 'Landing/crossing did not reveal');
+        summary.click();
+        await waitFor(function () { return !panel.open && !mark('floor-human'); }, 'Closing did not clear the court');
+        clock = 10.05;
+        summary.click();
+        await waitFor(function () { return status.textContent === 'Jugada 1'; }, 'Court did not reopen');
+        assert(!mark('floor-human'), 'Reopening after a native seek showed the old landing');
+        seek(10.05);
+        assert(!mark('floor-human') && !mark('crossing') && !mark('contact'), 'Rewind left future markers visible');
+
+        state = 1;
+        seek(10.2);
+        assert(pollers() === 1 && courtFrames.size === (reduced ? 0 : 1), 'Wrong playback loops');
+        if (!reduced) {
+            clock = 10.48;
+            var callback = courtFrames.values().next().value;
+            courtFrames.clear();
+            callback();
+            assert(mark('crossing') && !mark('floor-human'), 'Animation frame did not use the live clock');
+        }
+        state = 2;
+        update();
+        assert(courtFrames.size === 0 && pollers() === 1, 'Court animation did not pause independently');
+        select(1);
+        await waitFor(function () { return releaseCourt; }, 'Second set request not made');
+        assert(!mark('ball') && !mark('floor-human'), 'Old set still painted while loading');
+        select(2);
+        await waitFor(function () { return status.textContent.startsWith('No se pudo'); }, 'Bad data did not degrade');
+        releaseCourt();
+        await new Promise(function (resolve) { setTimeout(resolve, 50); });
+        assert(!mark('ball') && status.textContent.startsWith('No se pudo') &&
+            score() === '3 – 6', 'Stale response or invalid JSON broke another set or its scoreboard');
+        select(1);
+        seek(10.3);
+        await waitFor(function () { return mark('contact'); }, 'Cached second set did not draw after switching back');
+        assert(courtRequests.filter(function (url) { return url === 'court-two.json'; }).length === 1,
+            'Loaded set was fetched again');
+        state = 1;
+        update();
+        lifecycle('pagehide');
+        assert(courtFrames.size === 0 && pollers() === 0, 'Page hide leaked playback work');
+        lifecycle('pageshow');
+        assert(pollers() === 1 && courtFrames.size === (reduced ? 0 : 1), 'Court did not resume on restore');
+        summary.click();
+        await waitFor(function () { return !panel.open && courtFrames.size === 0; }, 'Closing leaked an animation frame');
+        assert(pollers() === 1, 'Closing court stopped normal playback');
+        if (innerWidth <= 375) {
+            document.body.style.zoom = '2';
+            summary.click();
+            assert(document.documentElement.scrollWidth <= innerWidth, 'Court overflows at 200% zoom');
+        }
+    }
+
     function finish(message) {
         result.textContent = message;
         document.body.dataset.testViewport = String(window.innerWidth);
@@ -112,6 +229,12 @@
                 try {
                     events.onReady();
                     var scenario = new URLSearchParams(location.search).get('scenario');
+                    if (scenario === 'court') {
+                        checkCourt().then(function () { finish('PASS'); }, function (error) {
+                            finish('FAIL: ' + error.message);
+                        });
+                        return;
+                    }
                     if (scenario) {
                         var scenarioSet = document.getElementById('replay-set');
                         scenarioSet.value = scenario === 'boundaries' ? '2' :
