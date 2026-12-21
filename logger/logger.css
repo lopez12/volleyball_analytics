@@ -1158,6 +1158,366 @@
   flex-wrap: wrap;
 }
 
+/* ----- Phase 1 assisted review (#77 v1) — theme tokens only ----- */
+.lg-va-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 12px;
+}
+
+.lg-va-import-btn,
+.lg-va-btn,
+.lg-va-jbtn,
+.lg-va-chip,
+.lg-va-opp {
+  min-height: 44px;
+  min-width: 44px;
+}
+
+.lg-va-import-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lg-va-status,
+.lg-va-summary {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.lg-va-status[hidden],
+.lg-va-summary[hidden],
+.lg-va-banner[hidden],
+.lg-va-strip[hidden],
+.lg-action-btn[hidden] {
+  display: none;
+}
+
+.lg-va-summary {
+  margin: 0 0 12px;
+}
+
+.lg-va-banner {
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--regular-border);
+  border-style: solid;
+  background: var(--regular-bg);
+  color: var(--regular-text);
+  font-size: 0.84rem;
+}
+
+.lg-va-banner--error {
+  border-color: var(--bad-border);
+  background: var(--bad-bg);
+  color: var(--bad-text);
+}
+
+.lg-va-banner--info {
+  border-color: var(--info-border);
+  background: var(--pos-bg);
+  color: var(--pos-text);
+}
+
+.lg-va-banner__list {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.lg-va-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.lg-va-strip__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lg-va-strip__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lg-va-strip__title {
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: var(--text-muted);
+}
+
+.lg-va-strip__summary {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.lg-va-rot-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--regular-border);
+  background: var(--regular-bg);
+  color: var(--regular-text);
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+
+.lg-va-strip__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lg-va-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lg-va-btn--danger {
+  border-color: var(--bad-border);
+  color: var(--bad-text);
+  background: var(--bad-bg);
+}
+
+.lg-va-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.lg-va-chip {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2px;
+  padding: 6px 10px;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--card-bg);
+  color: var(--text-main);
+  font-size: 0.8rem;
+  cursor: pointer;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.lg-va-chip.is-selected {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft);
+}
+
+.lg-va-chip__main {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.lg-va-chip__badge {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.lg-va-chip--flagged {
+  border-color: var(--regular-border);
+  background: var(--regular-bg);
+  color: var(--regular-text);
+}
+
+.lg-va-chip--flagged .lg-va-chip__badge {
+  color: var(--regular-text);
+}
+
+.lg-va-chip--confirmed {
+  border-color: var(--good-border);
+  background: var(--good-bg);
+  color: var(--good-text);
+}
+
+.lg-va-chip--confirmed .lg-va-chip__badge {
+  color: var(--good-text);
+}
+
+.lg-va-chip--edited,
+.lg-va-chip--added {
+  border-color: var(--info-border);
+  background: var(--pos-bg);
+  color: var(--pos-text);
+}
+
+.lg-va-chip--edited .lg-va-chip__badge,
+.lg-va-chip--added .lg-va-chip__badge {
+  color: var(--pos-text);
+}
+
+.lg-va-chip--deleted {
+  border-style: dashed;
+  border-color: var(--bad-border);
+  background: var(--bad-bg);
+  color: var(--bad-text);
+  opacity: 0.85;
+}
+
+.lg-va-chip--deleted .lg-va-chip__main {
+  text-decoration: line-through;
+}
+
+.lg-va-chip--deleted .lg-va-chip__badge {
+  color: var(--bad-text);
+}
+
+.lg-va-opp {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 10px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  background: var(--surface-3);
+  color: var(--text-muted);
+  font-size: 0.76rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.lg-va-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1.5px solid var(--primary);
+  border-radius: 10px;
+  background: var(--card-bg);
+  min-width: 0;
+}
+
+.lg-va-editor__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lg-va-editor__orig {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--text-main);
+  overflow-wrap: anywhere;
+}
+
+.lg-va-editor__reasons,
+.lg-va-editor__hint {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--regular-text);
+}
+
+.lg-va-editor__error {
+  margin: 0;
+}
+
+.lg-va-editor__section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.lg-va-jerseys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lg-va-jbtn {
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.lg-va-jbtn--cand {
+  border-color: var(--info-border);
+}
+
+.lg-va-jbtn.is-selected {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--card-bg);
+}
+
+.lg-va-time-row,
+.lg-va-delete-row,
+.lg-va-editor__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.lg-va-time-row input[type="number"],
+.lg-va-delete-row select,
+.lg-va-note-input {
+  min-height: 44px;
+  padding: 6px 10px;
+  border: 1.5px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text-main);
+  font-family: inherit;
+  font-size: 0.85rem;
+  min-width: 0;
+}
+
+.lg-va-time-row input[type="number"] {
+  width: 100px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lg-va-note-input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
 /* ----- Footer ----- */
 .lg-footer {
   margin-top: 28px;
