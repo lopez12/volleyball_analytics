@@ -330,7 +330,7 @@ def _replace_flight(detections, camera, t_lo, t_hi, p0, v0, visible=None):
 def test_wide_ball_below_the_tape_is_not_a_net_ball(camera):
     detections, contacts_doc = _rally(camera)
     # A shank from 1.5 m crosses y = 9 at x = -1 m, below tape height but outside the net.
-    _replace_flight(detections, camera, 3.5, 4.4, (1.5, 11.0, 2.3), (-10.0, -8.0, 0.5))
+    _replace_flight(detections, camera, 3.5, 4.4, (1.5, 11.0, 2.3), (-10.0, -8.0, -1.5))
     contacts_doc['contacts'][2]['track_id'] = None
     data = _build(detections, contacts_doc, camera)
     spike = data['segments'][2]
@@ -341,6 +341,41 @@ def test_wide_ball_below_the_tape_is_not_a_net_ball(camera):
     assert spike['destination']['zone']['region'] == 'out'
     assert spike['floor_contact'] is not None
     assert validate_trajectories(data, contacts_doc) == []
+
+
+def test_landing_far_outside_the_court_is_implausible(camera):
+    detections, contacts_doc = _rally(camera)
+    # The fit carries the last ball 5.7 m beyond the sideline: farther than any out ball lands.
+    _replace_flight(detections, camera, 3.5, 4.4, (1.5, 11.0, 2.3), (-10.0, -8.0, 0.5))
+    contacts_doc['contacts'][2]['track_id'] = None
+    data = _build(detections, contacts_doc, camera)
+    spike = data['segments'][2]
+    assert spike['fit'] is not None
+    assert spike['floor_contact'] is None
+    assert spike['destination']['kind'] == 'unknown'
+    assert 'implausible_landing' in spike['review_reasons']
+    assert validate_trajectories(data, contacts_doc) == []
+    relaxed = params_with_overrides({'landing_max_out_m': 10.0})
+    spike = _build(detections, contacts_doc, camera, params=relaxed)['segments'][2]
+    assert spike['floor_contact']['court_xy_m'][0] < -5.0
+    assert 'implausible_landing' not in spike['review_reasons']
+
+
+def test_mid_rally_landing_before_play_crosses_the_net_is_dropped(camera):
+    detections, contacts_doc = _rally(camera)
+    # The reception "lands" at 3.3 s, but the spike after it goes over the tape.
+    _replace_flight(detections, camera, 2.3, 3.5, (4.5, 15.0, 1.0), (0.83, -3.33, 4.0))
+    params = params_with_overrides({'landing_rejected_after_crossings': 1})
+    data = _build(detections, contacts_doc, camera, params=params)
+    reception, spike = data['segments'][1:]
+    assert spike['net_crossing']['height_above_tape_m'] >= 0
+    assert reception['floor_contact'] is None
+    assert 'implausible_landing' in reception['review_reasons']
+    assert spike['contact_check']['after_floor_contact'] is False
+    assert validate_trajectories(data, contacts_doc) == []
+    # One crossing can be a post-rally toss back over the net: by default the landing stays.
+    reception = _build(detections, contacts_doc, camera)['segments'][1]
+    assert reception['floor_contact'] is not None
 
 
 def test_last_flight_landing_after_the_segment_cap_keeps_its_landing(camera):
