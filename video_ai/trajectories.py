@@ -112,6 +112,15 @@ DEFAULT_PARAMS = {
     # A landing this long after the last fitted observation is an extrapolation.
     'extrapolation_s': 0.25,
     'floor_before_contact_s': 0.15,
+    # A crossing more than this far below the tape (a positive depth) cannot precede another
+    # contact: the mesh is there.
+    'crossing_max_below_tape_m': 0.6,
+    # A ball fitted this far past the net after crossing it did not stop at the net.
+    'net_pass_margin_m': 0.5,
+    # A net ball is tracked up to the net: a hit predicted later than this is extrapolated.
+    'net_support_s': 0.1,
+    # Faster than any spike or serve in these leagues: a degenerate depth fit.
+    'max_horizontal_speed_mps': 28.0,
     'rmse_scale_px': 6.0,
     'review_threshold': 0.6,
     'ransac_trials': 80,
@@ -472,6 +481,11 @@ def build_segment(
         reasons.append('ball_lost')
     else:
         fit = _fit_segment(camera, observations, start_anchor, end_anchor, CENTER_Y_M, params)
+        if (
+            fit is not None
+            and math.hypot(fit.v0[0], fit.v0[1]) > params['max_horizontal_speed_mps']
+        ):
+            fit = None
         if fit is None:
             reasons.append('fit_failed')
     if contact.get('team') == 'unknown':
@@ -505,6 +519,10 @@ def build_segment(
         net_t, height, sigma = crossing
         x = fit.position(net_t)[0]
         above_tape = height - BALL_RADIUS_M - net_height_m
+        if nxt is not None and -above_tape > params['crossing_max_below_tape_m']:
+            # Play went on, so the ball did not go through the mesh: a poorly fitted depth.
+            crossing = None
+    if crossing is not None:
         net_crossing = {
             't': _s(net_t),
             'x_m': _m(x),
@@ -512,15 +530,27 @@ def build_segment(
             'sigma_m': _m(sigma),
             'between_antennae': between_antennae(x, BALL_RADIUS_M),
         }
+        # A ball seen well past the net after the crossing went over (e.g. off the tape). The
+        # horizontal velocity is constant, so the last inlier is the farthest past the net.
+        last_t = observations[fit.inliers[-1]].t
+        past_net = (fit.position(last_t)[1] - CENTER_Y_M) * math.copysign(1.0, fit.v0[1])
+        passed = last_t > net_t and past_net > params['net_pass_margin_m']
         hits_net = (
-            -NET_OVERHANG_M <= x <= COURT_WIDTH_M + NET_OVERHANG_M
+            not passed
+            and net_t <= last_t + params['net_support_s']
+            and -NET_OVERHANG_M <= x <= COURT_WIDTH_M + NET_OVERHANG_M
             and -(NET_MESH_HEIGHT_M + 2.0 * BALL_RADIUS_M) <= above_tape < 0
         )
 
     floor_contact = None
     last_inlier = observations[fit.inliers[-1]] if fit is not None else None
     landed = fit is not None and fit.landing_t is not None
-    if landed and not (nxt is None and hits_net) and (nxt is None or fit.landing_t <= t_end):
+    # Mid-rally, a "landing" just before the next touch is a low dig or pickup, not the floor
+    # (the same margin, on the same rounded time, contact_check uses for after_floor_contact).
+    before_next = nxt is None or (
+        landed and _s(fit.landing_t) < t_end - params['floor_before_contact_s']
+    )
+    if landed and not (nxt is None and hits_net) and before_next:
         x, y, _ = fit.landing_xyz
         extrapolated = fit.landing_t - last_inlier.t > params['extrapolation_s']
         sigma = fit.landing_sigma_xy

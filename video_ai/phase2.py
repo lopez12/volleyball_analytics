@@ -12,7 +12,8 @@ For every rally of a sample (``sample-rallies``) that Phase 1 already ran (``run
    and writes ``work/<dataset>/<match>/rallies/<sN-rM>.trajectories.json``;
 4. optionally draws a top-down SVG of the rally beside it (``topdown.py``).
 
-Everything except the camera refresh and the overlay strips (`strip`) is standard library\nonly.
+Everything except the camera refresh and the overlay strips (`strip`) is standard library
+only.
 """
 
 import math
@@ -234,7 +235,13 @@ def strip_tiles(doc, detections, camera, net_height_m):
         if center is None or not all(math.isfinite(c) for c in center):
             continue
         overlay = list(grid)
-        flight_end = target['t'] if target['kind'] == 'landing' else segment['t_end']
+        flight_end = segment['t_end']
+        if target['kind'] == 'landing':
+            flight_end = target['t']
+        elif segment['floor_contact'] is not None:
+            flight_end = min(flight_end, segment['floor_contact']['t'])
+        if target['kind'] == 'crossing':
+            flight_end = max(flight_end, target['t'])
         for run in _flight(camera, segment, flight_end):
             overlay.append({'polyline': run, 'color': YELLOW, 'width': 1})
         if target['kind'] == 'landing' and target['sigma_xy']:

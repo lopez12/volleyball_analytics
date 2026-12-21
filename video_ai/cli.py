@@ -274,7 +274,7 @@ def cmd_review_summary(args):
     except (OSError, UnicodeError, csv.Error) as exc:
         print(f'review-summary: {exc}', file=sys.stderr)
         return 1
-    if not any(str(row.get('phase')) == '2' for row in rows):
+    if not any(str(row.get('phase') or '').strip() == '2' for row in rows):
         print(f'review-summary: {args.review} has no phase 2 rows', file=sys.stderr)
         return 1
     if _refuse_overwrite(args.json, args.force):
