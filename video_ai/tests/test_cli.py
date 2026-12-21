@@ -244,7 +244,9 @@ def test_reuse_sample_and_review_summary(tmp_path, capsys):
     assert main([*base, '--count', '3', '--seed', '5']) == 0
     samples = work / 'nova' / 'atlas-chapalita-cup-2026' / 'samples'
     reuse = ['sample-rallies', '--phase', '2', '--purpose', 'tune', '--work-dir', str(work)]
-    assert main([*reuse, '--reuse', str(samples / 'phase1-tune-seed5.json'), '--seed', '1']) == 1
+    for extra in (['--seed', '0'], ['--count', '0']):
+        assert main([*reuse, '--reuse', str(samples / 'phase1-tune-seed5.json'), *extra]) == 1
+        assert 'takes no --count' in capsys.readouterr().err
     assert main([*reuse, '--reuse', str(samples / 'phase1-tune-seed5.json')]) == 0
     reused = read_json(samples / 'phase2-tune-seedreuse.json')
     assert (reused['phase'], reused['seed'], len(reused['rallies'])) == (2, None, 3)
@@ -262,3 +264,8 @@ def test_reuse_sample_and_review_summary(tmp_path, capsys):
     out_json = tmp_path / 'summary.json'
     assert main(['review-summary', '--review', str(review), '--json', str(out_json)]) == 0
     assert read_json(out_json)['landings']['clear']['correct'] == 1
+    assert main(['review-summary', '--review', str(review), '--json', str(out_json)]) == 1
+    assert 'pass --force' in capsys.readouterr().err
+    assert (
+        main(['review-summary', '--review', str(review), '--json', str(out_json), '--force']) == 0
+    )

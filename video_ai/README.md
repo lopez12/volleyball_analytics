@@ -304,7 +304,8 @@ Phase 2 is checked on the rallies already used to tune Phase 1, so no new detect
 
 1. `sample-rallies --phase 2 --purpose tune --reuse <phase1 sample> [--reuse …]` copies those
    rallies unchanged (same `run_window`, so the cached detections stay valid) into
-   `phase2-tune-seedreuse.json`. A `--purpose check` sample never contains a rally drawn for
+   `phase2-tune-seedreuse.json`. Only tune samples can reuse rallies, and only from the
+   development matches. A `--purpose check` sample never contains a rally drawn for
    this phase or an earlier one.
 2. `trajectories --sample … --strips` also writes `<sN-rM>.landing.jpg`: three frames around each
    predicted landing (±6 frames) and net crossing (±3 frames), cropped to 640×360 around the
@@ -314,14 +315,16 @@ Phase 2 is checked on the rallies already used to tune Phase 1, so no new detect
    `rally_review.csv`:
    - `c<id>_landing`: model `<code> <margin m>` (`n5`, `f6`, `nout`, `fout`, or `net`). `auto` is
      `clear` (more than 0.30 m from a boundary), `close`, `near_line` or `net`, plus
-     `,flagged` when the segment needs review. Verdict: `ok`, the code the reviewer sees,
+     `,flagged` when the segment needs review. A landing that is only extrapolated before the
+     next contact is not listed. Verdict: `ok`, the code the reviewer sees,
      `none` (no landing there) or `?` / `invisible`.
    - `c<id>_crossing`: model `x<x m> <height above the tape>`. Verdict: `ok` or `none`.
    - `end_state`: the model's first landing (ignoring extrapolated landings before a next
-     contact) as `floor_own`, `floor_opp`, `out` or `net`, compared with the end states the log
-     allows (for example `@won:se` allows `net` or `out`, and an own `A#` allows `floor_opp`).
-     `auto` is `consistent`, `inconsistent`, `no_landing` or `unverifiable`. Leave the
-     verdict empty or `ok` to accept it, or write `invisible`.
+     contact) as `floor_own` / `floor_opp` (by the team defending that half), `out` or `net`,
+     compared with the end states the log allows (for example `@won:se` allows `net` or `out`,
+     and an own `A#` allows `floor_opp` or `out`). `auto` is `consistent`, `inconsistent`,
+     `no_landing`, `unverifiable` (also when the team sides are unknown) or `no_output`. Leave
+     the verdict empty or `ok` to accept it, or write `invisible` / `?`.
    - `error_category`: `calibration`, `wrong_zone`, `wrong_region`, `missed_floor_contact`,
      `missed_net_crossing`, `fit_failed`, `ball_lost` or `upstream` (a Phase 1 error,
      counted separately and left out of the bars).

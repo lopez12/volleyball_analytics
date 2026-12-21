@@ -12,14 +12,14 @@ For every rally of a sample (``sample-rallies``) that Phase 1 already ran (``run
    and writes ``work/<dataset>/<match>/rallies/<sN-rM>.trajectories.json``;
 4. optionally draws a top-down SVG of the rally beside it (``topdown.py``).
 
-Everything except the camera refresh is standard library only.
+Everything except the camera refresh and the overlay strips (`strip`) is standard library\nonly.
 """
 
 import math
 import time
 from pathlib import Path
 
-from video_ai.ballistics import BALL_RADIUS_M
+from video_ai.ballistics import BALL_RADIUS_M, GRAVITY_MPS2
 from video_ai.camera_model import Camera, resolve_focal
 from video_ai.common import format_issues, has_errors, read_json, write_json, write_text
 from video_ai.compare import rally_contacts_path, review_targets
@@ -35,7 +35,12 @@ from video_ai.detect import read_detections
 from video_ai.manifest import net_height, own_side_at
 from video_ai.phase1 import params_with
 from video_ai.pipeline import MatchContext, camera_record_path, detections_path, ensure_drift
-from video_ai.trajectories import build_trajectories, file_sha256, validate_trajectories
+from video_ai.trajectories import (
+    DEFAULT_PARAMS,
+    build_trajectories,
+    file_sha256,
+    validate_trajectories,
+)
 
 
 class StaleCameraError(ValueError):
@@ -121,48 +126,73 @@ CROSSING_OFFSETS = (-3, 0, 3)
 ZONE_LINES = (((3.0, 0.0), (3.0, 18.0)), ((6.0, 0.0), (6.0, 18.0)))
 
 
+def _pixel_runs(camera, points):
+    """Project 3D points; split into runs (>= 2 points) where a point is behind the camera."""
+    runs, run = [], []
+    for point in points:
+        p = camera.project(*point)
+        if p is None or not all(math.isfinite(c) for c in p):
+            if len(run) >= 2:
+                runs.append(run)
+            run = []
+        else:
+            run.append([p[0], p[1]])
+    if len(run) >= 2:
+        runs.append(run)
+    return runs
+
+
 def _polyline(camera, points, steps=12):
-    """Project a court-frame 3D polyline, densified so long lines stay straight in pixels."""
-    pixels = []
+    """Project a court-frame 3D polyline, densified so long lines stay straight in pixels.
+
+    Returns:
+        list[list[list[float]]]: Pixel runs; a run breaks where a point is behind the camera.
+    """
+    dense = [points[0]] if points else []
     for a, b in zip(points, points[1:], strict=False):
-        for k in range(steps + 1):
+        for k in range(1, steps + 1):
             s = k / steps
-            p = camera.project(*(a[i] + (b[i] - a[i]) * s for i in range(3)))
-            if p is not None:
-                pixels.append([p[0], p[1]])
-    return pixels
+            dense.append(tuple(a[i] + (b[i] - a[i]) * s for i in range(3)))
+    return _pixel_runs(camera, dense)
 
 
 def _grid_overlay(camera, net_height_m):
     items = []
     for lines, color, width in ((COURT_LINES, LINE_WHITE, 2), (ZONE_LINES, ZONE_GREY, 1)):
         for (x1, y1), (x2, y2) in lines:
-            items.append(
-                {
-                    'polyline': _polyline(camera, [(x1, y1, 0.0), (x2, y2, 0.0)]),
-                    'color': color,
-                    'width': width,
-                }
-            )
+            for run in _polyline(camera, [(x1, y1, 0.0), (x2, y2, 0.0)]):
+                items.append({'polyline': run, 'color': color, 'width': width})
     top = net_height_m + ANTENNA_HEIGHT_ABOVE_NET_M
     for path in (
         [(0.0, CENTER_Y_M, net_height_m), (COURT_WIDTH_M, CENTER_Y_M, net_height_m)],
         [(0.0, CENTER_Y_M, net_height_m), (0.0, CENTER_Y_M, top)],
         [(COURT_WIDTH_M, CENTER_Y_M, net_height_m), (COURT_WIDTH_M, CENTER_Y_M, top)],
     ):
-        items.append({'polyline': _polyline(camera, path), 'color': CYAN, 'width': 2})
+        for run in _polyline(camera, path):
+            items.append({'polyline': run, 'color': CYAN, 'width': 2})
     return items
 
 
 def _ellipse(camera, x, y, sigma_xy, k=2.0, steps=24):
     sx, sy = sigma_xy
+    angles = [2 * math.pi * i / steps for i in range(steps + 1)]
+    return _pixel_runs(
+        camera, [(x + k * sx * math.cos(a), y + k * sy * math.sin(a), 0.0) for a in angles]
+    )
+
+
+def _flight(camera, segment, t_end, step_s=1 / 30):
+    """Pixel runs of the segment's fitted flight from its contact to ``t_end``."""
+    fit = segment.get('fit')
+    if not fit or t_end is None or t_end <= segment['t_start']:
+        return []
+    (px, py, pz), (vx, vy, vz), t0 = fit['p0_m'], fit['v0_mps'], fit['t0']
+    count = max(2, math.ceil((t_end - segment['t_start']) / step_s) + 1)
     points = []
-    for i in range(steps + 1):
-        a = 2 * math.pi * i / steps
-        p = camera.project(x + k * sx * math.cos(a), y + k * sy * math.sin(a), 0.0)
-        if p is not None:
-            points.append([p[0], p[1]])
-    return points
+    for i in range(count):
+        dt = segment['t_start'] + (t_end - segment['t_start']) * i / (count - 1) - t0
+        points.append((px + vx * dt, py + vy * dt, pz + vz * dt - 0.5 * GRAVITY_MPS2 * dt * dt))
+    return _pixel_runs(camera, points)
 
 
 def _crop_box(center, image_size, size=CROP):
@@ -177,9 +207,10 @@ def strip_tiles(doc, detections, camera, net_height_m):
     """Overlay-strip tiles for every review target (``compare.review_targets``) of a rally.
 
     Each target gets a few frames around its time, cropped around the predicted point, with
-    the court lines (white), zone borders (grey), net tape and antennae (cyan), the
-    predicted landing or crossing (yellow; a landing also gets its 2 sigma ellipse) and the
-    detected ball (magenta). Standard library only; ``review.render_sheet`` draws them.
+    the court lines (white), zone borders (grey), net tape and antennae (cyan), the fitted
+    flight up to the target (thin yellow), the predicted landing or crossing (yellow; a landing
+    also gets its 2 sigma ellipse) and the detected ball (magenta). Frames before the video
+    start are clamped to frame 0. Standard library only; ``review.render_sheet`` draws them.
 
     Returns:
         list[dict]: ``review.draw_tile`` specs with ``frame``.
@@ -188,6 +219,8 @@ def strip_tiles(doc, detections, camera, net_height_m):
     image_size = detections['image_size']
     by_frame = {record['f']: record for record in detections['frames']}
     grid = _grid_overlay(camera, net_height_m)
+    params = (doc.get('generator') or {}).get('params') or {}
+    ball_min_score = params.get('ball_min_score', DEFAULT_PARAMS['ball_min_score'])
     tiles = []
     for target in review_targets(doc):
         segment = target['segment']
@@ -198,20 +231,22 @@ def strip_tiles(doc, detections, camera, net_height_m):
         elif z is None:
             z = net_height_m
         center = camera.project(x, y, z)
-        if center is None:
+        if center is None or not all(math.isfinite(c) for c in center):
             continue
         overlay = list(grid)
+        flight_end = target['t'] if target['kind'] == 'landing' else segment['t_end']
+        for run in _flight(camera, segment, flight_end):
+            overlay.append({'polyline': run, 'color': YELLOW, 'width': 1})
         if target['kind'] == 'landing' and target['sigma_xy']:
-            overlay.append(
-                {'polyline': _ellipse(camera, x, y, target['sigma_xy']), 'color': YELLOW}
-            )
+            for run in _ellipse(camera, x, y, target['sigma_xy']):
+                overlay.append({'polyline': run, 'color': YELLOW})
         overlay.append({'point': list(center), 'radius': 10, 'color': YELLOW, 'width': 3})
         base = round(target['t'] * fps)
         offsets = CROSSING_OFFSETS if target['kind'] == 'crossing' else LANDING_OFFSETS
         margin = '' if target['margin'] is None else f' m{target["margin"]:.2f}'
         reasons = ','.join(segment['review_reasons'])
         for offset in offsets:
-            frame = base + offset
+            frame = max(0, base + offset)
             ball = (by_frame.get(frame) or {}).get('b')
             lines = [
                 f'c{target["contact_id"]} {target["kind"]} {target["code"]}{margin} {offset:+d}f',
@@ -226,7 +261,7 @@ def strip_tiles(doc, detections, camera, net_height_m):
                     'lines': lines,
                     'flagged': segment['needs_review'],
                     'overlay': overlay,
-                    'ball': ball[:2] if ball and ball[2] >= 0.25 else None,
+                    'ball': ball[:2] if ball and ball[2] >= ball_min_score else None,
                     'crop': _crop_box(center, image_size),
                 }
             )

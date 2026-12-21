@@ -10,6 +10,7 @@ once for a phase is not drawn again for that phase (memory in the git-ignored wo
 later phase's sample from earlier samples (e.g. Phase 2 tunes on the Phase 1 tune rallies).
 """
 
+import copy
 import random
 from pathlib import Path
 
@@ -337,38 +338,51 @@ def sample_rallies(
     }
 
 
-def reuse_sample(dataset, samples, phase, purpose):
-    """A sample for ``phase`` made of the rallies of earlier samples (e.g. Phase 1 tune).
+def reuse_sample(split, samples, phase, purpose):
+    """A tune sample for ``phase`` made of the rallies of earlier samples (e.g. Phase 1 tune).
 
     Rally entries are copied unchanged, so their ``run_window`` (and the cached detections
-    keyed on it) stay valid. Duplicates keep their first occurrence.
+    keyed on it) stay valid. Duplicates keep their first occurrence. Only tune samples can
+    reuse rallies: a check sample must be fresh.
 
     Args:
+        split (dict): The validated development / held-out split; every reused rally must
+            come from one of its (not excluded) development matches.
         samples (list[dict]): Sample documents written by ``sample-rallies``.
 
     Returns:
         dict: The sample document; ``seed`` is None and ``reused_from`` lists the sources.
 
     Raises:
-        ValueError: Bad arguments, or a source sample from another dataset.
+        ValueError: Bad arguments, a malformed source sample, a source sample from another
+            dataset or a rally outside the development matches.
     """
     if phase not in PHASES:
         raise ValueError(f'phase must be one of {PHASES}')
-    if purpose not in PURPOSES:
-        raise ValueError(f'purpose must be one of {PURPOSES}')
+    if purpose != 'tune':
+        raise ValueError('only a tune sample can reuse rallies; a check sample must be fresh')
     if not samples:
         raise ValueError('give at least one sample to reuse')
+    dataset = split['dataset']
+    allowed = set(development_matches(split))
     rallies, seen, sources = [], set(), []
     for sample in samples:
-        if sample.get('dataset') != dataset:
-            raise ValueError(f'a reused sample is for {sample.get("dataset")}, not {dataset}')
-        sources.append(
-            {'phase': sample['phase'], 'purpose': sample['purpose'], 'seed': sample['seed']}
-        )
-        for rally in sample['rallies']:
-            if rally['rally_id'] not in seen:
-                seen.add(rally['rally_id'])
-                rallies.append(dict(rally))
+        try:
+            if sample.get('dataset') != dataset:
+                raise ValueError(f'a reused sample is for {sample.get("dataset")}, not {dataset}')
+            sources.append(
+                {'phase': sample['phase'], 'purpose': sample['purpose'], 'seed': sample['seed']}
+            )
+            for rally in sample['rallies']:
+                if rally['match_file'] not in allowed:
+                    raise ValueError(
+                        f'{rally["rally_id"]} is not from a development match ({rally["match_file"]})'
+                    )
+                if rally['rally_id'] not in seen:
+                    seen.add(rally['rally_id'])
+                    rallies.append(copy.deepcopy(rally))
+        except (AttributeError, KeyError, TypeError) as exc:
+            raise ValueError(f'not a rally sample: missing or bad {exc}') from exc
     rallies.sort(key=lambda r: (r['match_file'], r['set'], r['rally']))
     return {
         'schema_version': SCHEMA_VERSION,

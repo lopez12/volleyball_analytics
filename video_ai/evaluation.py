@@ -404,15 +404,23 @@ NOT_SEEN = ('?', 'invisible')
 
 def _landing_model(model):
     parts = (model or '').split()
-    code = parts[0] if parts else '?'
-    margin = float(parts[1]) if len(parts) > 1 else None
+    code = parts[0].lower() if parts else '?'
+    try:
+        margin = float(parts[1]) if len(parts) > 1 else None
+    except ValueError:
+        margin = None
     return code, margin
 
 
 def _half(code):
+    code = code.lower()
     if code == 'net':
         return 'net'
     return {'n': 'near', 'f': 'far'}.get(code[:1], 'unknown')
+
+
+def _cell(row, key):
+    return str(row.get(key) or '').strip()
 
 
 def summarize_trajectory_review(rows):
@@ -421,7 +429,8 @@ def summarize_trajectory_review(rows):
     Landing rows: ``verdict`` ``ok`` (the overlay shows the model's zone), a zone code (what
     the overlay shows instead), ``none`` (no landing there) or ``?`` (not visible). Crossing
     rows: ``ok`` or ``none``. ``end_state`` rows: empty or ``ok`` accepts the automatic
-    consistency check, ``invisible`` means the rally's landing cannot be seen. Rows with
+    consistency check, ``invisible`` or ``?`` means the rally's landing cannot be seen; rallies
+    without model output (``no_output``) are counted apart from ``unverifiable`` ones. Rows with
     ``error_category`` ``upstream`` (a Phase 1 error) are excluded and counted separately.
     Unreviewed rows (empty verdict on landings and crossings) are counted, not scored.
 
@@ -437,20 +446,22 @@ def summarize_trajectory_review(rows):
     near_line = {'wrong_close': 0, 'carried': 0}
     unflagged = {'errors': 0, 'scored': 0}
     crossings = {'n': 0, 'true': 0}
-    end = {'n': 0, 'consistent': 0, 'unverifiable': 0, 'invisible': 0}
+    end = {'n': 0, 'consistent': 0, 'unverifiable': 0, 'invisible': 0, 'no_output': 0}
     counts = {'upstream': 0, 'unreviewed': 0, 'not_seen': 0}
     for row in rows:
-        if str(row.get('phase')) != '2':
+        if _cell(row, 'phase') != '2':
             continue
-        verdict = (row.get('verdict') or '').strip().lower()
-        if (row.get('error_category') or '').strip() == 'upstream':
+        verdict = _cell(row, 'verdict').lower()
+        if _cell(row, 'error_category').lower() == 'upstream':
             counts['upstream'] += 1
             continue
-        item, auto = row.get('item', ''), row.get('auto', '')
+        item, auto = _cell(row, 'item'), _cell(row, 'auto')
         if item == 'end_state':
-            if auto.startswith('unverifiable') or auto == 'no_output':
+            if auto == 'no_output':
+                end['no_output'] += 1
+            elif auto.startswith('unverifiable'):
                 end['unverifiable'] += 1
-            elif verdict == 'invisible':
+            elif verdict in NOT_SEEN:
                 end['invisible'] += 1
             else:
                 end['n'] += 1
@@ -469,10 +480,10 @@ def summarize_trajectory_review(rows):
         if not item.endswith('_landing'):
             continue
         code, margin = _landing_model(row.get('model'))
-        correct = verdict in ('ok', code.lower())
+        correct = verdict in ('ok', code)
         keys = ['all', _half(code)]
         if margin is not None:
-            clear = margin > CLEAR_MARGIN_M
+            clear = abs(margin) > CLEAR_MARGIN_M
             keys.append('clear' if clear else 'close')
             if clear and _half(code) in ('near', 'far'):
                 keys.append(f'clear_{_half(code)}')
@@ -510,6 +521,10 @@ def format_trajectory_review(summary):
     nl, end, cross = summary['near_line'], summary['end_state'], summary['crossings']
     clear_ok = land['clear']['accuracy'] is not None and land['clear']['accuracy'] >= 0.80
     end_ok = end['rate'] is not None and end['rate'] >= 0.90
+    if not land['close']['n']:
+        near_line_bar = 'n/a (no close call reviewed)'
+    else:
+        near_line_bar = 'met' if nl['carried'] == nl['wrong_close'] else 'NOT met'
     return '\n'.join(
         [
             f'landings      : {acc("all")}  near {acc("near")} · far {acc("far")} · '
@@ -518,13 +533,14 @@ def format_trajectory_review(summary):
             f'far {acc("clear_far")}   bar >= 80% -> {"met" if clear_ok else "NOT met"}',
             f'close         : {acc("close")}; wrong close calls carrying near_line '
             f'{nl["carried"]}/{nl["wrong_close"]}   bar all -> '
-            f'{"met" if nl["carried"] == nl["wrong_close"] else "NOT met"}',
+            f'{near_line_bar}',
             f'unflagged     : {summary["unflagged_errors"]["errors"]} wrong landings without '
             f'a flag, of {summary["unflagged_errors"]["scored"]}',
             f'crossings     : {cross["true"]}/{cross["n"]} real ({_pct(cross["precision"])})',
             f'end state     : {end["consistent"]}/{end["n"]} consistent ({_pct(end["rate"])})'
             f'   bar >= 90% -> {"met" if end_ok else "NOT met"}; '
-            f'{end["unverifiable"]} unverifiable, {end["invisible"]} invisible',
+            f'{end["unverifiable"]} unverifiable, {end["invisible"]} invisible, '
+            f'{end["no_output"]} without output',
             f'excluded      : {summary["upstream"]} upstream, {summary["not_seen"]} not seen, '
             f'{summary["unreviewed"]} unreviewed',
         ]

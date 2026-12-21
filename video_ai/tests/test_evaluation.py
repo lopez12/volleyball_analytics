@@ -239,3 +239,23 @@ def test_trajectory_review_summary_scores_the_m4_bars():
     assert (summary['upstream'], summary['not_seen'], summary['unreviewed']) == (1, 1, 1)
     text = format_trajectory_review(summary)
     assert 'bar >= 80% -> NOT met' in text and 'carrying near_line 1/2' in text
+
+
+def test_trajectory_review_summary_edge_cases():
+    rows = [
+        _review_row('c1_landing', 'fout -2.50', 'clear', 'f5'),
+        _review_row('c2_landing', 'NOUT -1.00', 'clear', 'nout'),
+        _review_row('end_state', 'floor_own n5', 'consistent', '?'),
+        _review_row('end_state', '', 'no_output'),
+        {**_review_row('c3_landing', 'n4 x', 'clear', 'ok', 'Upstream'), 'phase': ' 2 '},
+        {'rally_id': 'r', 'phase': '2', 'item': None, 'model': None, 'auto': None},
+    ]
+    summary = summarize_trajectory_review(rows)
+    land = summary['landings']
+    # A landing 2.5 m out is a clear call, not a close one.
+    assert (land['clear']['correct'], land['clear']['n'], land['close']['n']) == (1, 2, 0)
+    assert summary['near_line'] == {'wrong_close': 0, 'carried': 0}
+    end = summary['end_state']
+    assert (end['n'], end['invisible'], end['no_output'], end['unverifiable']) == (0, 1, 1, 0)
+    assert summary['upstream'] == 1
+    assert 'bar all -> n/a' in format_trajectory_review(summary)

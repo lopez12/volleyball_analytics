@@ -225,7 +225,7 @@ def format_sheet_block(rally, result, sample):
     lo, hi = rally['run_window']
     header = (
         f'{rally["rally_id"]}   @t:{format_t(rally["start"])}-{format_t(rally["end"])}   '
-        f'run {lo:.1f}-{hi:.1f}   {sample["purpose"]}, seed {sample["seed"]}'
+        f'run {lo:.1f}-{hi:.1f}   {sample["purpose"]}, seed {_seed_label(sample)}'
     )
     widths = [max(len(str(h)), len(str(m))) + 3 for h, m in result['columns']]
     human_line = ''.join(
@@ -244,6 +244,30 @@ def format_sheet_block(rally, result, sample):
             f'auto              : {result["summary"]}',
         ]
     )
+
+
+def _seed_label(sample):
+    return sample['seed'] if sample.get('seed') is not None else 'reuse'
+
+
+def _load_trajectories(path, expected, issues):
+    """Read and check one rally's trajectories.json; None (with an ERROR) if unusable."""
+    from video_ai.trajectories import validate_trajectories
+
+    try:
+        data = read_json(path)
+    except (OSError, ValueError) as exc:
+        issues.append((ERROR, path.name, f'cannot be read: {exc}'))
+        return None
+    found_issues = validate_trajectories(data)
+    issues += [(sev, f'{path.name}:{where}', msg) for sev, where, msg in found_issues]
+    if any(sev == ERROR for sev, _, _ in found_issues):
+        return None
+    found = (data['match_file'], data['set_index'], (data.get('rally') or {}).get('rally_id'))
+    if found != expected:
+        issues.append((ERROR, path.name, f'is for {found}, expected {expected}'))
+        return None
+    return data
 
 
 def compare_sample(sample, work_dir=None, teams_dir=None):
@@ -277,13 +301,7 @@ def compare_sample(sample, work_dir=None, teams_dir=None):
             trajectories = None
             traj_path = rally_trajectories_path(dataset, rally['rally_id'], work_dir)
             if doc is not None and traj_path.is_file():
-                trajectories = read_json(traj_path)
-                found = (trajectories.get('rally') or {}).get('rally_id')
-                if found != rally['rally_id']:
-                    issues.append(
-                        (ERROR, traj_path.name, f'is for {found}, expected {rally["rally_id"]}')
-                    )
-                    trajectories = None
+                trajectories = _load_trajectories(traj_path, expected, issues)
             result = compare_trajectories(rally, doc, trajectories, sample['purpose'])
             blocks.append(format_trajectory_block(rally, result, sample))
         else:
@@ -297,7 +315,7 @@ def compare_sample(sample, work_dir=None, teams_dir=None):
 
 # Rally end states, from the first ball-floor contact (or net) of the rally, by the team
 # defending the half it landed in.
-END_STATES = ('floor_own', 'floor_opp', 'out', 'net', 'none')
+END_STATES = ('floor_own', 'floor_opp', 'floor_unknown', 'out', 'net', 'none')
 CLEAR_MARGIN_M = 0.30
 
 
@@ -319,17 +337,26 @@ def zone_code(zone):
     return UNKNOWN
 
 
+def _own_side(zone):
+    """The own team's half implied by a zone's ``side`` and ``defending``, or None."""
+    side, defending = (zone or {}).get('side'), (zone or {}).get('defending')
+    if side not in ('near', 'far') or defending not in ('own', 'opponent'):
+        return None
+    return side if defending == 'own' else ('far' if side == 'near' else 'near')
+
+
 def review_targets(doc):
     """The physical events a reviewer checks on the overlay strips, in time order.
 
     A ``landing`` is every first floor contact (the segment's ``floor_contact``, including a
-    landing before the next contact) or a ball stopped by the net; a ``crossing`` is every
-    net-plane crossing.
+    seen landing before the next contact, but not one only extrapolated before it) or a ball
+    stopped by the net; a ``crossing`` is every net-plane crossing.
 
     Returns:
         list[dict]: ``kind``, ``contact_id``, ``t``, ``xyz`` (court meters), ``code``,
-            ``margin`` (m, None for the net), ``sigma_xy``, ``extrapolated``,
-            ``destination`` (the segment's destination kind) and ``segment``.
+            ``margin`` (m, None for the net), ``defending`` (the team defending the half it
+            landed in, None if unknown), ``sigma_xy``, ``extrapolated``, ``destination``
+            (the segment's destination kind) and ``segment``.
     """
     targets = []
     for segment in doc['segments']:
@@ -344,6 +371,7 @@ def review_targets(doc):
                     'xyz': [cross['x_m'], CENTER_Y_M, None],
                     'code': f'x{cross["x_m"]:.1f}',
                     'margin': None,
+                    'defending': None,
                     'sigma_xy': None,
                     'extrapolated': False,
                     'destination': dest['kind'],
@@ -359,6 +387,7 @@ def review_targets(doc):
                     'xyz': [dest['court_xy_m'][0], CENTER_Y_M, dest['ball_height_m']],
                     'code': 'net',
                     'margin': None,
+                    'defending': dest['zone']['defending'],
                     'sigma_xy': None,
                     'extrapolated': False,
                     'destination': 'net',
@@ -369,12 +398,20 @@ def review_targets(doc):
         floor = segment['floor_contact']
         if floor is None:
             continue
+        if dest['kind'] == 'next_contact' and floor['extrapolated']:
+            # A landing predicted from a fit that ended before the next touch was not seen.
+            continue
         x, y = floor['court_xy_m']
         if dest['kind'] in ('floor', 'out_of_view'):
             code, margin = zone_code(dest['zone']), dest['boundary_margin_m']
+            defending = dest['zone']['defending']
         else:
             region = floor_region(x, y)
             code, margin = zone_code(region), region['boundary_margin_m']
+            own_side = _own_side(dest.get('zone')) or _own_side(segment['origin'].get('zone'))
+            defending = None
+            if own_side is not None and region['side'] is not None:
+                defending = 'own' if region['side'] == own_side else 'opponent'
         targets.append(
             {
                 'kind': 'landing',
@@ -383,6 +420,7 @@ def review_targets(doc):
                 'xyz': [x, y, 0.0],
                 'code': code,
                 'margin': margin,
+                'defending': defending,
                 'sigma_xy': floor['sigma_xy_m'],
                 'extrapolated': floor['extrapolated'],
                 'destination': dest['kind'],
@@ -392,8 +430,11 @@ def review_targets(doc):
     return sorted(targets, key=lambda t: t['t'])
 
 
-def model_end(targets, contacts_doc, own_side):
+def model_end(targets, contacts_doc):
     """The rally's end as the model sees it: its first landing (floor, out or net).
+
+    An in-court landing is ``floor_own`` / ``floor_opp`` by the team defending that half
+    (from trajectories.json), or ``floor_unknown`` when the team sides are unknown.
 
     Returns:
         dict: ``state`` (one of ``END_STATES``), ``code``, ``contact_id``, ``team`` (of the
@@ -414,7 +455,9 @@ def model_end(targets, contacts_doc, own_side):
         elif code == UNKNOWN:
             state = 'none'
         else:
-            state = 'floor_own' if code[0] == (own_side or '?')[0] else 'floor_opp'
+            state = {'own': 'floor_own', 'opponent': 'floor_opp'}.get(
+                target.get('defending'), 'floor_unknown'
+            )
         return {
             'state': state,
             'code': code,
@@ -446,17 +489,23 @@ def expected_end(rally):
         return frozenset({'out', 'net', 'floor_opp'}), 'opponent error: out, net or their floor'
     if result == 'won':
         if action in ('A', 'S', 'B') and grade == '#':
-            return frozenset({'floor_opp'}), f'{tokens[-1]} kill: floor in the opponent half'
+            return (
+                frozenset({'floor_opp', 'out'}),
+                f'{tokens[-1]} kill: their floor, or out off their touch',
+            )
         return None, '@won without a kill or cause'
     if result == 'lost':
         if action in ('A', 'S') and grade == '-':
             return frozenset({'out', 'net', 'floor_own'}), f'{tokens[-1]}: out, net or blocked'
         if action == 'B':
-            return frozenset({'floor_own', 'out'}), f'{tokens[-1]}: our floor or off the block'
+            return (
+                frozenset({'floor_own', 'out', 'net'}),
+                f'{tokens[-1]}: our floor, off the block or into the net',
+            )
         if action == 'E' and grade == '-':
             return frozenset({'floor_own', 'out', 'net'}), f'{tokens[-1]}: set error'
         if action in ('R', 'D') and grade == '-':
-            return frozenset({'floor_own', 'out'}), f'{tokens[-1]}: our floor or out'
+            return frozenset({'floor_own', 'out', 'net'}), f'{tokens[-1]}: our floor, out or net'
         return frozenset({'floor_own'}), 'opponent point: floor in our half'
     return None, 'no outcome in the log'
 
@@ -475,7 +524,7 @@ def _target_auto(target):
     if target['kind'] == 'landing' and 'near_line' in reasons:
         return 'near_line'
     if target['kind'] == 'landing' and target['margin'] is not None:
-        clear = target['margin'] > CLEAR_MARGIN_M
+        clear = abs(target['margin']) > CLEAR_MARGIN_M
         base = 'clear' if clear else 'close'
     else:
         base = 'crossing' if target['kind'] == 'crossing' else 'net'
@@ -518,8 +567,8 @@ def compare_trajectories(rally, contacts_doc, doc, purpose):
             'end': None,
         }
     targets = review_targets(doc)
-    end = model_end(targets, contacts_doc, rally.get('own_side'))
-    if allowed is None:
+    end = model_end(targets, contacts_doc)
+    if allowed is None or end['state'] == 'floor_unknown':
         auto = 'unverifiable'
     elif end['state'] == 'none':
         auto = 'no_landing'
@@ -556,8 +605,7 @@ def format_trajectory_block(rally, result, sample):
         mark += f':{outcome["cause"]}'
     header = (
         f'{rally["rally_id"]}   @t:{format_t(rally["start"])}-{format_t(rally["end"])}   '
-        f'run {lo:.1f}-{hi:.1f}   {sample["purpose"]}, '
-        f'seed {sample["seed"] if sample.get("seed") is not None else "reuse"}   '
+        f'run {lo:.1f}-{hi:.1f}   {sample["purpose"]}, seed {_seed_label(sample)}   '
         f'own side {rally.get("own_side") or "?"}'
     )
     return '\n'.join([header, f'human        : {tokens} @{mark}', *result['lines']])

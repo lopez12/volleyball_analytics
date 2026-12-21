@@ -151,10 +151,10 @@ def cmd_sample_rallies(args):
     drawn_file = drawn_path(dataset, args.work_dir)
     try:
         if args.reuse:
-            if args.count or args.seed or args.match:
+            if args.count is not None or args.seed is not None or args.match:
                 raise ValueError('--reuse takes no --count, --seed or --match')
             sample = reuse_sample(
-                dataset, [read_json(p) for p in args.reuse], args.phase, args.purpose
+                split, [read_json(p) for p in args.reuse], args.phase, args.purpose
             )
         else:
             sample = sample_rallies(
@@ -184,7 +184,12 @@ def cmd_sample_rallies(args):
         return 1
     if not args.no_record:
         record_drawn(drawn_file, dataset, sample)
-    print(f'seed {seed_label}: {len(sample["rallies"])} of {sample["pool_size"]} undrawn rallies')
+    if args.reuse:
+        print(f'reused {len(sample["rallies"])} rallies from {len(args.reuse)} sample(s)')
+    else:
+        print(
+            f'seed {seed_label}: {len(sample["rallies"])} of {sample["pool_size"]} undrawn rallies'
+        )
     for rally in sample['rallies']:
         tokens = ' '.join(rally['human_tokens']) or '(no own touches)'
         lo, hi = rally['run_window']
@@ -264,13 +269,15 @@ def cmd_review_summary(args):
     from video_ai.evaluation import format_trajectory_review, summarize_trajectory_review
 
     try:
-        with open(args.review, encoding='utf-8', newline='') as handle:
+        with open(args.review, encoding='utf-8-sig', newline='') as handle:
             rows = list(csv.DictReader(handle))
-    except OSError as exc:
+    except (OSError, UnicodeError, csv.Error) as exc:
         print(f'review-summary: {exc}', file=sys.stderr)
         return 1
     if not any(str(row.get('phase')) == '2' for row in rows):
         print(f'review-summary: {args.review} has no phase 2 rows', file=sys.stderr)
+        return 1
+    if _refuse_overwrite(args.json, args.force):
         return 1
     summary = summarize_trajectory_review(rows)
     print(format_trajectory_review(summary))
@@ -743,7 +750,10 @@ def build_parser():
     p.add_argument('--force', action='store_true')
     p.set_defaults(func=cmd_sample_rallies)
 
-    p = sub.add_parser('compare-rallies', help='human log vs model contacts for a rally sample')
+    p = sub.add_parser(
+        'compare-rallies',
+        help='human log vs model output (contacts or trajectories) for a rally sample',
+    )
     p.add_argument('--sample', required=True, help='a sample written by sample-rallies')
     p.add_argument('--out', help='review CSV (default: beside the sample)')
     p.add_argument('--work-dir', default=str(WORK_DIR))
@@ -755,6 +765,7 @@ def build_parser():
     )
     p.add_argument('--review', required=True, help='rally_review.csv from compare-rallies')
     p.add_argument('--json', help='also write the summary as JSON')
+    p.add_argument('--force', action='store_true')
     p.set_defaults(func=cmd_review_summary)
 
     p = sub.add_parser('eval-contacts', help='score contacts against a gold CSV')

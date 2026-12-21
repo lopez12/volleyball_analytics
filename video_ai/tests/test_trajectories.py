@@ -569,3 +569,43 @@ def test_review_rows_end_state_and_overlay_strip(doc, camera):
     x1, y1, x2, y2 = middle['crop']
     assert 0 <= x1 <= u <= x2 <= IMAGE_SIZE[0] and 0 <= y1 <= v <= y2 <= IMAGE_SIZE[1]
     assert (x2 - x1, y2 - y1) == (640, 360)
+
+
+class _HalfCamera:
+    """Projects (x, y, z) to (100 x, 100 y); points with y < 0 are behind the camera."""
+
+    def project(self, x, y, z):
+        return None if y < 0 else (100.0 * x, 100.0 * y)
+
+
+def test_overlay_lines_break_behind_the_camera():
+    from video_ai.phase2 import _ellipse, _polyline
+
+    runs = _polyline(_HalfCamera(), [(0.0, 1.0, 0.0), (0.0, -1.0, 0.0), (0.0, 1.0, 0.0)], 4)
+    assert len(runs) == 2 and all(len(run) >= 2 for run in runs)
+    assert all(v >= 0 for run in runs for _, v in run)
+    assert len(_ellipse(_HalfCamera(), 0.0, 0.0, (1.0, 1.0))) == 1
+
+
+def test_overlay_segments_are_clipped_to_the_frame():
+    from video_ai.review import _clip_segment
+
+    box = (0, 0, 100, 50)
+    assert _clip_segment((-1e12, 25.0), (1e12, 25.0), box) == ((0.0, 25.0), (100.0, 25.0))
+    assert _clip_segment((10.0, 60.0), (90.0, 80.0), box) is None
+    assert _clip_segment((10.0, 10.0), (float('inf'), 10.0), box) is None
+
+
+def test_missing_frames_keep_the_strip_grid_aligned(tmp_path, monkeypatch):
+    pytest.importorskip('cv2')
+    np = pytest.importorskip('numpy')
+    from video_ai import review
+
+    image = np.zeros((720, 1280, 3), dtype=np.uint8)
+    monkeypatch.setattr(review, 'read_frames', lambda path, frames: {5: image})
+    tiles = [{'frame': f, 'lines': [f'f{f}'], 'crop': [-50, -50, 20000, 20000]} for f in (0, 5, 9)]
+    out = tmp_path / 'strip.jpg'
+    assert review.render_sheet('unused.mp4', tiles, out) == 3
+    import cv2
+
+    assert cv2.imread(str(out)).shape[:2] == (review.TILE[1], 3 * review.TILE[0])
