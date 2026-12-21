@@ -8,6 +8,7 @@ the Phase 1 contract (reusing ``contacts.forbidden_keys``).
 """
 
 import hashlib
+import json
 from pathlib import Path
 
 from analytics import parse_log, youtube_video_id
@@ -53,6 +54,111 @@ _CONTACT_COPY_KEYS = (
     'needs_review',
     'review_reasons',
 )
+_HOMOGRAPHY_SIZE = 3
+
+
+def _calibration_sha256(calibration):
+    """Hash the stable source fields that define a set's floor calibration."""
+    payload = {
+        'image_size': list(calibration['image_size']),
+        't': calibration.get('t'),
+        'points': [
+            {'court': list(point['court']), 'image': list(point['image'])}
+            for point in calibration['points']
+        ],
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _homography(court):
+    """Return a JSON-ready image-to-court 3x3 matrix."""
+    return [[float(value) for value in row] for row in court.to_court]
+
+
+def _point2(value):
+    return (
+        isinstance(value, list)
+        and len(value) == 2
+        and all(is_number(coordinate) for coordinate in value)
+    )
+
+
+def _valid_homography(value):
+    if not (
+        isinstance(value, list)
+        and len(value) == _HOMOGRAPHY_SIZE
+        and all(
+            isinstance(row, list)
+            and len(row) == _HOMOGRAPHY_SIZE
+            and all(is_number(element) for element in row)
+            for row in value
+        )
+    ):
+        return False
+    a, b, c = value
+    det = (
+        a[0] * (b[1] * c[2] - b[2] * c[1])
+        - a[1] * (b[0] * c[2] - b[2] * c[0])
+        + a[2] * (b[0] * c[1] - b[1] * c[0])
+    )
+    return abs(det) > 1e-15
+
+
+def _check_geometry(s_entry, s_where, issues):
+    """Validate optional floor mapping metadata added for the landing marker."""
+    image_size = s_entry.get('image_size')
+    if image_size is not None and not (
+        isinstance(image_size, list)
+        and len(image_size) == 2
+        and all(type(value) is int and value > 0 for value in image_size)
+    ):
+        issues.append((ERROR, f'{s_where}.image_size', 'expected positive integer [width, height]'))
+    fps = s_entry.get('fps')
+    if fps is not None and (not is_number(fps) or fps <= 0):
+        issues.append((ERROR, f'{s_where}.fps', 'expected a finite number > 0'))
+    own_side = s_entry.get('own_side')
+    if own_side is not None and own_side not in ('near', 'far'):
+        issues.append((ERROR, f'{s_where}.own_side', 'expected "near", "far" or null'))
+    calibration_sha = s_entry.get('calibration_sha256')
+    if calibration_sha is not None and not is_sha256(calibration_sha):
+        issues.append((ERROR, f'{s_where}.calibration_sha256', 'expected a 64-hex SHA-256 string'))
+    floor_homography = s_entry.get('floor_homography')
+    if floor_homography is not None and not _valid_homography(floor_homography):
+        issues.append(
+            (ERROR, f'{s_where}.floor_homography', 'expected a nonsingular finite 3x3 matrix')
+        )
+
+    rallies = s_entry.get('rallies')
+    if not isinstance(rallies, list):
+        return
+    for ri, rally in enumerate(rallies):
+        if not isinstance(rally, dict):
+            continue
+        r_where = f'{s_where}.rallies[{ri}]'
+        matrix = rally.get('floor_homography')
+        if matrix is not None and not _valid_homography(matrix):
+            issues.append(
+                (ERROR, f'{r_where}.floor_homography', 'expected a nonsingular finite 3x3 matrix')
+            )
+        landing = rally.get('landing_suggestion')
+        if landing is None:
+            continue
+        if not isinstance(landing, dict):
+            issues.append((ERROR, f'{r_where}.landing_suggestion', 'expected an object or null'))
+            continue
+        if not is_number(landing.get('t')) or landing['t'] < 0:
+            issues.append(
+                (ERROR, f'{r_where}.landing_suggestion.t', 'expected a finite number >= 0')
+            )
+        if landing.get('image_px') is not None and not _point2(landing['image_px']):
+            issues.append(
+                (ERROR, f'{r_where}.landing_suggestion.image_px', 'expected [u, v] or null')
+            )
+        if not _point2(landing.get('court_xy_m')):
+            issues.append(
+                (ERROR, f'{r_where}.landing_suggestion.court_xy_m', 'expected finite [x, y]')
+            )
 
 
 def raw_file_sha256(path):
@@ -182,6 +288,7 @@ def validate_suggestions(data, teams_dir=None):
         if not isinstance(rallies, list):
             issues.append((ERROR, f'{s_where}.rallies', 'expected a list of rallies'))
             continue
+        _check_geometry(s_entry, s_where, issues)
         for ri, rally in enumerate(rallies):
             r_where = f'{s_where}.rallies[{ri}]'
             if not isinstance(rally, dict):
@@ -282,6 +389,9 @@ def export_suggestions(
         if rallies_dir
         else Path(work_dir or WORK_DIR, *dataset.split('/'), match_file, 'rallies')
     )
+    from video_ai.camera import drifted_calibration_from_record, record_matches
+    from video_ai.court import Court
+    from video_ai.pipeline import camera_record_path
 
     out_sets = []
     generator = None
@@ -289,6 +399,9 @@ def export_suggestions(
     for replay_set in replay_sets:
         set_index = replay_set['number']
         entry = get_set(manifest, set_index) if manifest else None
+        calibration = (entry or {}).get('court_calibration')
+        set_court = Court(calibration) if calibration else None
+        set_fps = None
         offset_s = float((entry or {}).get('t_offset_s') or 0.0)
         yt_url = replay_set['source'].get('youtube_url') or (entry or {}).get('youtube_url')
         video_id = youtube_video_id(yt_url) if yt_url else None
@@ -306,6 +419,22 @@ def export_suggestions(
             doc, c_issues = load_contacts(contacts_file, use_corrections=True, teams_dir=teams_dir)
             if doc is None or has_errors(c_issues):
                 raise ValueError('\n'.join(format_issues(str(contacts_file), c_issues)))
+            video = doc.get('video') or {}
+            rally_fps = video.get('fps')
+            if is_number(rally_fps) and rally_fps > 0:
+                if set_fps is not None and abs(set_fps - rally_fps) > 0.01:
+                    raise ValueError(
+                        f'{contacts_file}: inconsistent fps in set {set_index}: '
+                        f'{set_fps} vs {rally_fps}'
+                    )
+                set_fps = float(rally_fps)
+            if calibration and video.get('width') and video.get('height'):
+                actual_size = [video['width'], video['height']]
+                if actual_size != calibration['image_size']:
+                    raise ValueError(
+                        f'{contacts_file}: video image_size {actual_size} does not match '
+                        f'set {set_index} court_calibration {calibration["image_size"]}'
+                    )
             if generator is None:
                 gen = doc.get('generator') or {}
                 generator = {
@@ -339,34 +468,99 @@ def export_suggestions(
             opp_items = [
                 _opponent_context(c, offset_s) for c in doc['contacts'] if c['team'] == 'opponent'
             ]
-            out_rallies.append(
-                {
-                    'rally_id': (doc.get('rally') or {}).get('rally_id')
-                    or f'{match_file}:s{set_index}-r{idx}',
-                    'rally_index': idx,
-                    'window': window,
-                    'run_window': run_window,
-                    'own_side': own_side,
-                    'serving': rot_row.get('serving'),
-                    'rotation_status': rotation_info.get('rotation_status', 'unknown'),
-                    'config_sha': (doc.get('generator') or {}).get('config_sha'),
-                    'contacts_sha256': contacts_sha256,
-                    'corrections_sha256': corrections_sha256,
-                    'contacts_file': contacts_file.name,
-                    'contacts': own_items,
-                    'opponent_contacts': opp_items,
-                }
-            )
+            rally_id = (doc.get('rally') or {}).get(
+                'rally_id'
+            ) or f'{match_file}:s{set_index}-r{idx}'
+            rally_item = {
+                'rally_id': rally_id,
+                'rally_index': idx,
+                'window': window,
+                'run_window': run_window,
+                'own_side': own_side,
+                'serving': rot_row.get('serving'),
+                'rotation_status': rotation_info.get('rotation_status', 'unknown'),
+                'config_sha': (doc.get('generator') or {}).get('config_sha'),
+                'contacts_sha256': contacts_sha256,
+                'corrections_sha256': corrections_sha256,
+                'contacts_file': contacts_file.name,
+                'contacts': own_items,
+                'opponent_contacts': opp_items,
+            }
+            if set_court is not None:
+                rally_item['landing_suggestion'] = None
+                raw_run_window = (doc.get('rally') or {}).get('run_window')
+                camera_file = camera_record_path(dataset, rally_id, work_dir)
+                rally_court = None
+                if camera_file.is_file():
+                    camera_record = read_json(camera_file)
+                    camera_start = raw_run_window[0] if raw_run_window else start_t + offset_s
+                    video_name = Path((entry or {}).get('video_file') or '').name or None
+                    if not record_matches(camera_record, camera_start, calibration, video_name):
+                        raise ValueError(
+                            f'{camera_file}: stale camera calibration for {rally_id}; rerun '
+                            'run-rallies before exporting suggestions'
+                        )
+                    drifted = drifted_calibration_from_record(calibration, camera_record)
+                    rally_court = Court(drifted)
+                    rally_item['floor_homography'] = _homography(rally_court)
+
+                trajectory_file = contacts_file.with_name(
+                    contacts_file.name.replace('.contacts.json', '.trajectories.json')
+                )
+                if trajectory_file.is_file() and rally_court is not None:
+                    from video_ai.trajectories import validate_trajectories
+
+                    trajectories = read_json(trajectory_file)
+                    trajectory_issues = validate_trajectories(
+                        trajectories, doc, contacts_sha256, corrections_sha256
+                    )
+                    if has_errors(trajectory_issues):
+                        raise ValueError(
+                            '\n'.join(format_issues(str(trajectory_file), trajectory_issues))
+                        )
+                    segments = trajectories.get('segments') or []
+                    if segments:
+                        last = segments[-1]
+                        floor = last.get('floor_contact')
+                        if (
+                            isinstance(floor, dict)
+                            and not last.get('needs_review')
+                            and (last.get('destination') or {}).get('kind') == 'floor'
+                            and is_number(floor.get('t'))
+                            and _point2(floor.get('court_xy_m'))
+                        ):
+                            image_px = rally_court.image_point(*floor['court_xy_m'])
+                            if image_px is not None and all(map(is_number, image_px)):
+                                rally_item['landing_suggestion'] = {
+                                    't': _shift_time(floor['t'], offset_s),
+                                    'image_px': [round(float(value), 1) for value in image_px],
+                                    'court_xy_m': [
+                                        round(float(value), 2) for value in floor['court_xy_m']
+                                    ],
+                                }
+            out_rallies.append(rally_item)
         if out_rallies:
-            out_sets.append(
-                {
-                    'set_index': set_index,
-                    'video_id': video_id,
-                    'video_file': (entry or {}).get('video_file'),
-                    't_offset_s': offset_s,
-                    'rallies': out_rallies,
-                }
-            )
+            set_item = {
+                'set_index': set_index,
+                'video_id': video_id,
+                'video_file': (entry or {}).get('video_file'),
+                't_offset_s': offset_s,
+                'rallies': out_rallies,
+            }
+            if set_court is not None:
+                set_item.update(
+                    {
+                        'image_size': list(calibration['image_size']),
+                        'calibration_sha256': _calibration_sha256(calibration),
+                        'floor_homography': _homography(set_court),
+                        'own_side': own_side_at(entry, out_rallies[0]['run_window'][0])
+                        if out_rallies[0]['run_window']
+                        else entry.get('own_side_at_start'),
+                    }
+                )
+                if set_fps is not None:
+                    set_item['fps'] = set_fps
+            out_sets.append(set_item)
 
     if not out_sets:
         raise FileNotFoundError(f'no contacts.json files found in {rallies_root}')

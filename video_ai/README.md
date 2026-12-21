@@ -474,13 +474,31 @@ logs (`@t:` windows and outcomes, no play tokens):
 python -m video_ai export-suggestions --dataset nova/atlas-chapalita-cup-2026 --match 03_arcano
 python -m video_ai import-feedback path/to/03_arcano.feedback.json
 python -m video_ai validate-labels video_ai/labels
+python -m video_ai validate-landings path/to/03_arcano.landings.json --suggestions path/to/03_arcano.suggestions.json
+python -m video_ai compare-landings path/to/03_arcano.landings.json --suggestions path/to/03_arcano.suggestions.json
 ```
 
 - **`export-suggestions`** reads per-rally `sN-rM.contacts.json` (merging sibling
   `*.corrections.json`), records raw `contacts_sha256` before corrections, shifts times from
   local video time to the YouTube / `@t:` base using `t_offset_s`, splits opponent contacts into
   context-only `opponent_contacts`, and writes `<match>.suggestions.json` (`kind:
-  "va-suggestions"`, `schema_version: 1`).
+  "va-suggestions"`, `schema_version: 1`). When a set has a court calibration, it also exports
+  `image_size`, `fps`, `own_side`, a SHA-256 calibration fingerprint and a row-major 3x3
+  image-to-court `floor_homography` (homogeneous divide by `w`). Each rally may include its
+  drift-corrected homography and `landing_suggestion: {t, image_px, court_xy_m}`. A landing
+  suggestion is emitted only for an unflagged final `floor_contact`; otherwise it is `null`.
+  Rally homographies are rebuilt from the existing camera-drift sidecars, so export does not
+  need the video or OpenCV. Missing calibration metadata is omitted for backward compatibility.
+- **Human landing labels** are `teams/<team>/<tournament>/video/<match>.landings.json`
+  (`kind: "va-landings"`, `schema_version: 1`). The logger stores the clicked `image_px` as the
+  source of truth; `court_xy_m` may be null in a raw export. A `floor` label needs `t` and
+  `image_px`; `net`, `not_visible` and `none` have no floor point. Rallies omitted from the file
+  are unlabeled; an explicit non-floor kind never falls back to the model suggestion.
+- **`validate-landings`** checks the sidecar schema, source points and reprojection against the
+  matching suggestions export. **`compare-landings`** scores human floor labels against model
+  points with mean/median distance error and 0.5 m / 1.0 m tolerance counts. If calibration
+  changed, the raw click is reprojected through the current rally homography and the mismatch is
+  reported as a warning.
 - **`import-feedback`** validates `<match>.feedback.json` (`kind: "va-feedback"`), rejects any
   rally whose local raw `contacts_sha256` changed, writes valid sibling `*.corrections.json`
   files (including flagged `confirm` ops promoted to `source: "human"`, while rejecting

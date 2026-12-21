@@ -2,7 +2,11 @@
 
 import pytest
 
+from video_ai.camera import drift_record
 from video_ai.common import ERROR, write_json
+from video_ai.court import Court
+from video_ai.manifest import default_manifest_path
+from video_ai.pipeline import camera_record_path
 from video_ai.suggestions import (
     export_suggestions,
     raw_file_sha256,
@@ -55,6 +59,52 @@ def _contacts_doc(dataset, match_file='01_alpha', set_index=1, rally_id='01_alph
                 'needs_review': False,
                 'review_reasons': [],
             },
+        ],
+    }
+
+
+def _calibration():
+    return {
+        'image_size': [1280, 720],
+        't': 0.0,
+        'points': [
+            {'court': [0.0, 0.0], 'image': [-179.0, 593.0]},
+            {'court': [9.0, 0.0], 'image': [1840.0, 737.0]},
+            {'court': [0.0, 9.0], 'image': [411.0, 376.0]},
+            {'court': [9.0, 9.0], 'image': [1092.0, 405.0]},
+            {'court': [4.5, 6.0], 'image': [736.7, 428.8]},
+        ],
+    }
+
+
+def _manifest(dataset, calibration):
+    return {
+        'schema_version': 1,
+        'dataset': dataset,
+        'match_file': '01_alpha',
+        'date': '2026-01-10',
+        'own_team': {'jersey_color': '#1f3a93', 'shirt_names': {'12': 'Fer'}},
+        'opponent': {'name': 'Alpha', 'jersey_color': '#c0392b'},
+        'sets': [
+            {
+                'index': 1,
+                'video_file': 'set1.mp4',
+                'youtube_url': 'https://youtu.be/AAAAAAAAAAA',
+                't_offset_s': 0.0,
+                'own_side_at_start': 'near',
+                'side_changes': [],
+                'start_lineup': {
+                    '1': '12',
+                    '2': '2',
+                    '3': '13',
+                    '4': '7',
+                    '5': '8',
+                    '6': '11',
+                },
+                'liberos': [],
+                'final_score': '3-1',
+                'court_calibration': calibration,
+            }
         ],
     }
 
@@ -134,3 +184,142 @@ def test_validate_suggestions_rejects_forbidden_fields_and_bad_sha(tmp_path, tea
     errors = [(w, m) for s, w, m in issues if s == ERROR]
     assert any('grade' in m for _, m in errors)
     assert any('contacts_sha256' in w for w, _ in errors)
+
+
+@pytest.mark.parametrize(
+    ('needs_review', 'destination_kind', 'has_landing'),
+    [(False, 'floor', True), (True, 'floor', False), (False, 'net', False)],
+)
+def test_export_suggestions_adds_calibration_and_drifted_landing(
+    tmp_path, teams_dir, dataset, monkeypatch, needs_review, destination_kind, has_landing
+):
+    from video_ai import trajectories
+
+    calibration = _calibration()
+    manifests_dir = tmp_path / 'manifests'
+    write_json(
+        default_manifest_path(dataset, '01_alpha', manifests_dir),
+        _manifest(dataset, calibration),
+    )
+
+    rallies_dir = tmp_path / 'rallies'
+    contacts_file = rallies_dir / 's1-r1.contacts.json'
+    contacts_doc = _contacts_doc(dataset)
+    write_json(contacts_file, contacts_doc)
+    camera_file = camera_record_path(dataset, '01_alpha:s1-r1', tmp_path / 'work')
+    write_json(
+        camera_file,
+        drift_record(
+            '01_alpha:s1-r1',
+            3.0,
+            calibration,
+            {'warp': [[1.0, 0.0, 4.0], [0.0, 1.0, -3.0]], 'correlation': 0.9, 'shift_px': 5.0},
+            video='set1.mp4',
+        ),
+    )
+    trajectory_file = contacts_file.with_name('s1-r1.trajectories.json')
+    write_json(
+        trajectory_file,
+        {
+            'segments': [
+                {
+                    'needs_review': needs_review,
+                    'destination': {'kind': destination_kind},
+                    'floor_contact': {'t': 18.0, 'court_xy_m': [4, 15]},
+                }
+            ]
+        },
+    )
+    monkeypatch.setattr(trajectories, 'validate_trajectories', lambda *args: [])
+
+    doc = export_suggestions(
+        dataset,
+        '01_alpha',
+        rallies_dir=rallies_dir,
+        work_dir=tmp_path / 'work',
+        teams_dir=teams_dir,
+        manifests_dir=manifests_dir,
+    )
+    set_entry = doc['sets'][0]
+    rally = set_entry['rallies'][0]
+    assert set_entry['image_size'] == [1280, 720]
+    assert set_entry['fps'] == 30.0
+    assert set_entry['own_side'] == 'near'
+    assert len(set_entry['calibration_sha256']) == 64
+    assert set_entry['floor_homography'] == Court(calibration).to_court
+    assert rally['floor_homography'] != set_entry['floor_homography']
+    assert (rally['landing_suggestion'] is not None) is has_landing
+    if has_landing:
+        assert rally['landing_suggestion']['t'] == 18.0
+        assert rally['landing_suggestion']['court_xy_m'] == [4.0, 15.0]
+        drifted = {
+            **calibration,
+            'points': [
+                {
+                    'court': point['court'],
+                    'image': [point['image'][0] + 4.0, point['image'][1] - 3.0],
+                }
+                for point in calibration['points']
+            ],
+        }
+        assert rally['landing_suggestion']['image_px'] == pytest.approx(
+            Court(drifted).image_point(4, 15), abs=0.1
+        )
+    assert validate_suggestions(doc, teams_dir=teams_dir) == []
+
+
+def test_export_suggestions_without_calibration_remains_backward_compatible(
+    tmp_path, teams_dir, dataset
+):
+    rallies_dir = tmp_path / 'rallies'
+    write_json(rallies_dir / 's1-r1.contacts.json', _contacts_doc(dataset))
+    doc = export_suggestions(
+        dataset,
+        '01_alpha',
+        rallies_dir=rallies_dir,
+        teams_dir=teams_dir,
+        manifests_dir=tmp_path / 'no_manifests',
+    )
+    set_entry = doc['sets'][0]
+    assert 'floor_homography' not in set_entry
+    assert 'image_size' not in set_entry
+    assert 'fps' not in set_entry
+    assert 'own_side' not in set_entry
+
+
+def test_validate_suggestions_rejects_invalid_landing_geometry(tmp_path, teams_dir, dataset):
+    rallies_dir = tmp_path / 'rallies'
+    write_json(rallies_dir / 's1-r1.contacts.json', _contacts_doc(dataset))
+    doc = export_suggestions(
+        dataset,
+        '01_alpha',
+        rallies_dir=rallies_dir,
+        teams_dir=teams_dir,
+        manifests_dir=tmp_path / 'no_manifests',
+    )
+    set_entry = doc['sets'][0]
+    set_entry.update(
+        {
+            'image_size': [0, 720],
+            'fps': 0,
+            'own_side': 'left',
+            'floor_homography': [[1, 0, 0], [2, 0, 0], [0, 0, 1]],
+        }
+    )
+    set_entry['rallies'][0]['landing_suggestion'] = {
+        't': -1,
+        'image_px': [float('nan'), 1],
+        'court_xy_m': [1],
+    }
+
+    errors = [
+        (where, message)
+        for severity, where, message in validate_suggestions(doc)
+        if severity == ERROR
+    ]
+
+    assert any('image_size' in where for where, _ in errors)
+    assert any('fps' in where for where, _ in errors)
+    assert any('own_side' in where for where, _ in errors)
+    assert any('floor_homography' in where for where, _ in errors)
+    assert any('landing_suggestion' in where for where, _ in errors)

@@ -674,6 +674,54 @@ def cmd_validate_labels(args):
     return 0
 
 
+def cmd_validate_landings(args):
+    from video_ai.landings import validate_landings_file
+
+    try:
+        suggestions = read_json(args.suggestions) if args.suggestions else None
+        data, issues = validate_landings_file(args.landings, suggestions)
+    except (OSError, ValueError) as exc:
+        print(f'{args.landings}: cannot read landings: {exc}', file=sys.stderr)
+        return 1
+    _print_issues(args.landings, issues)
+    if has_errors(issues):
+        return 1
+    count = sum(
+        len(set_entry.get('landings', []))
+        for set_entry in data.get('sets', [])
+        if isinstance(set_entry, dict) and isinstance(set_entry.get('landings'), list)
+    )
+    print(f'landings OK: {count} labelled rally/rallies')
+    return 0
+
+
+def cmd_compare_landings(args):
+    from video_ai.landings import compare_landings, validate_landings_file
+
+    try:
+        suggestions = read_json(args.suggestions)
+        landings, issues = validate_landings_file(args.landings, suggestions)
+    except (OSError, ValueError) as exc:
+        print(f'landing comparison: {exc}', file=sys.stderr)
+        return 1
+    _print_issues(args.landings, issues)
+    if has_errors(issues):
+        return 1
+    summary = compare_landings(landings, suggestions)
+    print(
+        f'floor labels: {summary["human_floor_labels"]}; compared: {summary["compared"]}; '
+        f'missing suggestion/geometry: {summary["missing_suggestion_or_geometry"]}'
+    )
+    if summary['compared']:
+        within = summary['within_tolerance']
+        print(
+            f'distance error (m): mean {summary["mean_error_m"]:.2f}, '
+            f'median {summary["median_error_m"]:.2f}; within 0.5 m: {within["0.5"]}, '
+            f'within 1.0 m: {within["1.0"]}'
+        )
+    return 0
+
+
 def build_parser():
     """Return the argparse parser for every command."""
     parser = argparse.ArgumentParser(
@@ -917,6 +965,18 @@ def build_parser():
         'path', nargs='?', default=None, help='file or folder (default: video_ai/labels)'
     )
     p.set_defaults(func=cmd_validate_labels)
+
+    p = sub.add_parser('validate-landings', help='validate a va-landings v1 sidecar (#73)')
+    p.add_argument('landings', help='path to <match>.landings.json')
+    p.add_argument(
+        '--suggestions', help='matching <match>.suggestions.json for reprojection checks'
+    )
+    p.set_defaults(func=cmd_validate_landings)
+
+    p = sub.add_parser('compare-landings', help='score model landing suggestions against labels')
+    p.add_argument('landings', help='path to <match>.landings.json')
+    p.add_argument('--suggestions', required=True, help='matching <match>.suggestions.json')
+    p.set_defaults(func=cmd_compare_landings)
     return parser
 
 
