@@ -112,8 +112,9 @@ DEFAULT_PARAMS = {
     # A landing this long after the last fitted observation is an extrapolation.
     'extrapolation_s': 0.25,
     'floor_before_contact_s': 0.15,
-    # A crossing this far below the tape cannot precede another contact (the mesh is there).
-    'crossing_min_above_tape_m': 0.6,
+    # A crossing more than this far below the tape (a positive depth) cannot precede another
+    # contact: the mesh is there.
+    'crossing_max_below_tape_m': 0.6,
     # A ball fitted this far past the net after crossing it did not stop at the net.
     'net_pass_margin_m': 0.5,
     # A net ball is tracked up to the net: a hit predicted later than this is extrapolated.
@@ -518,7 +519,7 @@ def build_segment(
         net_t, height, sigma = crossing
         x = fit.position(net_t)[0]
         above_tape = height - BALL_RADIUS_M - net_height_m
-        if nxt is not None and above_tape < -params['crossing_min_above_tape_m']:
+        if nxt is not None and -above_tape > params['crossing_max_below_tape_m']:
             # Play went on, so the ball did not go through the mesh: a poorly fitted depth.
             crossing = None
     if crossing is not None:
@@ -529,17 +530,14 @@ def build_segment(
             'sigma_m': _m(sigma),
             'between_antennae': between_antennae(x, BALL_RADIUS_M),
         }
-        start_y = fit.position(t_start)[1] - CENTER_Y_M
-        # A ball seen well past the net after the crossing went over (e.g. off the tape).
-        passed = any(
-            observations[i].t > net_t
-            and (fit.position(observations[i].t)[1] - CENTER_Y_M) * start_y < 0
-            and abs(fit.position(observations[i].t)[1] - CENTER_Y_M) > params['net_pass_margin_m']
-            for i in fit.inliers
-        )
+        # A ball seen well past the net after the crossing went over (e.g. off the tape). The
+        # horizontal velocity is constant, so the last inlier is the farthest past the net.
+        last_t = observations[fit.inliers[-1]].t
+        past_net = (fit.position(last_t)[1] - CENTER_Y_M) * math.copysign(1.0, fit.v0[1])
+        passed = last_t > net_t and past_net > params['net_pass_margin_m']
         hits_net = (
             not passed
-            and net_t <= observations[fit.inliers[-1]].t + params['net_support_s']
+            and net_t <= last_t + params['net_support_s']
             and -NET_OVERHANG_M <= x <= COURT_WIDTH_M + NET_OVERHANG_M
             and -(NET_MESH_HEIGHT_M + 2.0 * BALL_RADIUS_M) <= above_tape < 0
         )
@@ -548,9 +546,9 @@ def build_segment(
     last_inlier = observations[fit.inliers[-1]] if fit is not None else None
     landed = fit is not None and fit.landing_t is not None
     # Mid-rally, a "landing" just before the next touch is a low dig or pickup, not the floor
-    # (the same margin contact_check uses for after_floor_contact).
+    # (the same margin, on the same rounded time, contact_check uses for after_floor_contact).
     before_next = nxt is None or (
-        landed and fit.landing_t < t_end - params['floor_before_contact_s']
+        landed and _s(fit.landing_t) < t_end - params['floor_before_contact_s']
     )
     if landed and not (nxt is None and hits_net) and before_next:
         x, y, _ = fit.landing_xyz

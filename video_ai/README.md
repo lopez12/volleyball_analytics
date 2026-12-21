@@ -273,7 +273,7 @@ contact, in time order, from the contact to the next one (the last is capped at 
 | `zone` | `region` `court`/`out`/`net`/`unknown`, `out_kind` `long`/`side`/`long_side`, `side` `near`/`far`, `defending` `own`/`opponent`, `number` 1–6 (court only) |
 | `boundary_margin_m` | signed distance to the court boundary, positive inside (lines are in) |
 | `net_crossing` | the crossing within the segment's own time span (contact to next contact or landing): time, `x_m`, `height_above_tape_m` (ball bottom over the tape) and `between_antennae`; dropped when play continues after a crossing more than 0.6 m below the tape (the mesh is there) |
-| `floor_contact` | the predicted landing with its 1-sigma `sigma_xy_m` and `extrapolated` (more than 0.25 s past the last fitted observation); for the last segment also past the 3 s cap. Before a next contact it must come at least 0.15 s earlier (closer, it is a low dig or pickup) |
+| `floor_contact` | the predicted landing with its 1-sigma `sigma_xy_m` and `extrapolated` (more than 0.25 s past the last fitted observation); for the last segment also past the 3 s cap. Before a next contact it must come more than 0.15 s earlier (closer, it is a low dig or pickup) |
 | `fit` | apex height and time, pixel RMSE, inliers and the fitted initial state (`p0_m`, `v0_mps`, `t0`) |
 | `contact_check` | Phase 1 evidence: `ball_to_toucher_m` (horizontal distance from the feet to the ball's ray at 0.2–3.6 m), a `closer_track`, `after_floor_contact`, `net_crossings_since_previous` |
 
@@ -331,8 +331,9 @@ Phase 2 is checked on the rallies already used to tune Phase 1, so no new detect
 4. `review-summary --review rally_review.csv [--json out.json]` scores the provisional bars:
    at least 80% of clear landings in the zone the reviewer sees (near and far reported
    separately), every wrong close call flagged `near_line`, and an end state consistent with
-   the log in at least 90% of the rallies with a visible landing (rallies without a model
-   landing are reported apart).
+   the log in at least 90% of the rallies with a visible landing. A visible landing the model
+   did not predict is reported as lost `coverage` (no bar yet), so the consistency rate cannot
+   rise by predicting fewer landings unnoticed.
 
 ## How Phase 1 works
 

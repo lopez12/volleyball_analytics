@@ -280,6 +280,23 @@ def test_crossing_far_below_the_tape_before_a_contact_is_dropped(camera):
     assert reception['fit'] is not None
     assert reception['net_crossing'] is None
     assert validate_trajectories(data, contacts_doc) == []
+    relaxed = params_with_overrides({'crossing_max_below_tape_m': 10.0})
+    data = _build(detections, contacts_doc, camera, params=relaxed)
+    assert data['segments'][1]['net_crossing']['height_above_tape_m'] < -0.6
+
+
+def test_low_serve_seen_in_the_far_half_is_not_a_net_ball(camera):
+    detections, contacts_doc = _rally(camera)
+    # Only the serve: a near -> far serve fitted below the tape, tracked well into the far half.
+    contacts_doc['contacts'] = contacts_doc['contacts'][:1]
+    _replace_flight(detections, camera, 1.0, 4.4, (3.0, -1.0, 2.5), (0.5, 20.0, 0.5))
+    serve = _build(detections, contacts_doc, camera)['segments'][0]
+    assert serve['net_crossing']['height_above_tape_m'] < 0
+    assert serve['destination']['kind'] != 'net'
+    assert serve['floor_contact']['court_xy_m'][1] > 9.0
+    stuck = params_with_overrides({'net_pass_margin_m': 100.0})
+    serve = _build(detections, contacts_doc, camera, params=stuck)['segments'][0]
+    assert serve['destination']['kind'] == 'net'
 
 
 def test_landing_just_before_the_next_contact_is_a_dig(camera):
@@ -291,6 +308,9 @@ def test_landing_just_before_the_next_contact_is_a_dig(camera):
     assert reception['fit'] is not None
     assert reception['floor_contact'] is None
     assert spike['contact_check']['after_floor_contact'] is False
+    relaxed = params_with_overrides({'floor_before_contact_s': 0.0})
+    reception = _build(detections, contacts_doc, camera, params=relaxed)['segments'][1]
+    assert reception['floor_contact'] is not None
 
 
 def _replace_flight(detections, camera, t_lo, t_hi, p0, v0, visible=None):

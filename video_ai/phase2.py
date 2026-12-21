@@ -240,6 +240,8 @@ def strip_tiles(doc, detections, camera, net_height_m):
             flight_end = target['t']
         elif segment['floor_contact'] is not None:
             flight_end = min(flight_end, segment['floor_contact']['t'])
+        if target['kind'] == 'crossing':
+            flight_end = max(flight_end, target['t'])
         for run in _flight(camera, segment, flight_end):
             overlay.append({'polyline': run, 'color': YELLOW, 'width': 1})
         if target['kind'] == 'landing' and target['sigma_xy']:

@@ -223,6 +223,7 @@ def test_trajectory_review_summary_scores_the_m4_bars():
         _review_row('end_state', 'floor_own n5', 'consistent'),
         _review_row('end_state', 'floor_opp f2', 'inconsistent', 'ok'),
         _review_row('end_state', 'none -', 'no_landing'),
+        _review_row('end_state', 'none -', 'no_landing', 'invisible'),
         _review_row('end_state', 'net net', 'unverifiable'),
         {**_review_row('c1_landing', 'n5 1.00', 'clear', 'f5'), 'phase': '1'},
     ]
@@ -235,12 +236,15 @@ def test_trajectory_review_summary_scores_the_m4_bars():
     assert summary['unflagged_errors'] == {'errors': 1, 'scored': 5}
     assert (summary['crossings']['true'], summary['crossings']['n']) == (1, 2)
     end = summary['end_state']
-    # A rally without a landing is reported apart, not counted against the bar.
+    # A missed visible landing is lost coverage, not counted against the bar; a landing the
+    # reviewer cannot see either is the camera's, not the model's.
     assert (end['consistent'], end['n'], end['no_landing'], end['unverifiable']) == (1, 2, 1, 1)
-    assert end['invisible'] == 0
+    assert end['invisible'] == 1
+    assert end['coverage'] == 0.6667
     assert (summary['upstream'], summary['not_seen'], summary['unreviewed']) == (1, 1, 1)
     text = format_trajectory_review(summary)
     assert 'bar >= 80% -> NOT met' in text and 'carrying near_line 1/2' in text
+    assert 'coverage 2/3 (67%) with 1 visible landings missed' in text
 
 
 def test_trajectory_review_summary_edge_cases():
