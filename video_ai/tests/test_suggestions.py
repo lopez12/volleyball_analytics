@@ -6,7 +6,6 @@ from video_ai.camera import drift_record
 from video_ai.common import ERROR, write_json
 from video_ai.court import Court
 from video_ai.manifest import default_manifest_path
-from video_ai.pipeline import camera_record_path
 from video_ai.suggestions import (
     export_suggestions,
     raw_file_sha256,
@@ -186,72 +185,137 @@ def test_validate_suggestions_rejects_forbidden_fields_and_bad_sha(tmp_path, tea
     assert any('contacts_sha256' in w for w, _ in errors)
 
 
-@pytest.mark.parametrize(
-    ('needs_review', 'destination_kind', 'has_landing'),
-    [(False, 'floor', True), (True, 'floor', False), (False, 'net', False)],
-)
-def test_export_suggestions_adds_calibration_and_drifted_landing(
-    tmp_path, teams_dir, dataset, monkeypatch, needs_review, destination_kind, has_landing
-):
-    from video_ai import trajectories
-
-    calibration = _calibration()
-    manifests_dir = tmp_path / 'manifests'
-    write_json(
-        default_manifest_path(dataset, '01_alpha', manifests_dir),
-        _manifest(dataset, calibration),
-    )
-
-    rallies_dir = tmp_path / 'rallies'
-    contacts_file = rallies_dir / 's1-r1.contacts.json'
-    contacts_doc = _contacts_doc(dataset)
-    write_json(contacts_file, contacts_doc)
-    camera_file = camera_record_path(dataset, '01_alpha:s1-r1', tmp_path / 'work')
-    write_json(
-        camera_file,
-        drift_record(
-            '01_alpha:s1-r1',
-            3.0,
-            calibration,
-            {'warp': [[1.0, 0.0, 4.0], [0.0, 1.0, -3.0]], 'correlation': 0.9, 'shift_px': 5.0},
-            video='set1.mp4',
-        ),
-    )
-    trajectory_file = contacts_file.with_name('s1-r1.trajectories.json')
-    write_json(
-        trajectory_file,
-        {
-            'segments': [
-                {
-                    'needs_review': needs_review,
-                    'destination': {'kind': destination_kind},
-                    'floor_contact': {'t': 18.0, 'court_xy_m': [4, 15]},
-                }
-            ]
+def _trajectories(contacts_file, contacts_doc, floor, *, flagged=False, destination='floor'):
+    unknown_zone = {'region': 'unknown', 'side': None, 'defending': None, 'number': None}
+    segments = []
+    for contact in contacts_doc['contacts']:
+        segments.append(
+            {
+                'contact_id': contact['id'],
+                't_start': contact['t'],
+                't_end': 20,
+                'origin': {'source': 'unknown', 'zone': unknown_zone},
+                'destination': {'kind': 'unknown', 'zone': unknown_zone},
+                'floor_contact': None,
+                'confidence': 0.9,
+                'review_reasons': [],
+                'needs_review': False,
+                'contact_check': {'after_floor_contact': False},
+            }
+        )
+    segments[-1].update(
+        floor_contact={'t': 18.0, 'court_xy_m': floor, 'extrapolated': False},
+        needs_review=flagged,
+        destination={
+            'kind': destination,
+            'court_xy_m': floor,
+            'zone': (
+                {'region': 'net', 'side': 'far', 'defending': 'opponent', 'number': None}
+                if destination == 'net'
+                else unknown_zone
+            ),
         },
     )
-    monkeypatch.setattr(trajectories, 'validate_trajectories', lambda *args: [])
+    return {
+        'schema_version': 1,
+        'review_threshold': 0.6,
+        'dataset': contacts_doc['dataset'],
+        'match_file': contacts_doc['match_file'],
+        'set_index': contacts_doc['set_index'],
+        'inputs': {'contacts_sha256': raw_file_sha256(contacts_file), 'corrections_sha256': None},
+        'segments': segments,
+    }
+
+
+@pytest.mark.parametrize(
+    ('case', 'expected_suggestion', 'expected_pixel'),
+    [
+        ('visible', True, True),
+        ('start_only', True, True),
+        ('flagged', False, False),
+        ('net', False, False),
+        ('offscreen', True, False),
+        ('behind_camera', True, False),
+        ('missing_camera', False, False),
+        ('stale_camera', False, False),
+        ('stale_trajectory', False, False),
+    ],
+)
+def test_export_suggestions_adds_calibration_and_drifted_landing(
+    tmp_path, teams_dir, dataset, case, expected_suggestion, expected_pixel
+):
+    calibration = _calibration()
+    manifests_dir = tmp_path / 'manifests'
+    manifest = _manifest(dataset, calibration)
+    manifest['sets'][0]['side_changes'] = [8.0]
+    write_json(
+        default_manifest_path(dataset, '01_alpha', manifests_dir),
+        manifest,
+    )
+    rallies_dir = tmp_path / 'rallies'
+    contacts_file = rallies_dir / 's1-r2.contacts.json'
+    rally_id = '01_alpha:s1-r2'
+    contacts_doc = _contacts_doc(dataset, rally_id=rally_id)
+    write_json(contacts_file, contacts_doc)
+    if case != 'missing_camera':
+        write_json(
+            tmp_path / 'detections' / 's1-r2.camera.json',
+            drift_record(
+                rally_id,
+                3.0 if case == 'stale_camera' else 10.0,
+                calibration,
+                {'warp': [[1.0, 0.0, 4.0], [0.0, 1.0, -3.0]], 'correlation': 0.9, 'shift_px': 5.0},
+                video='set1.mp4',
+            ),
+        )
+    floor = {'offscreen': [0, 0], 'behind_camera': [4.5, -20.0]}.get(case, [4, 15])
+    trajectory = _trajectories(
+        contacts_file,
+        contacts_doc,
+        floor,
+        flagged=case == 'flagged',
+        destination='net' if case == 'net' else 'floor',
+    )
+    if case == 'stale_trajectory':
+        trajectory['inputs']['contacts_sha256'] = 'f' * 64
+    write_json(rallies_dir / 's1-r2.trajectories.json', trajectory)
+    log_path = teams_dir.joinpath(*dataset.split('/'), 'matches', '01_alpha.txt')
+    if case == 'start_only':
+        log_path.write_text(
+            log_path.read_text(encoding='utf-8').replace('@t:10-20.5', '@t:10'), encoding='utf-8'
+        )
+    logs = []
 
     doc = export_suggestions(
         dataset,
         '01_alpha',
         rallies_dir=rallies_dir,
-        work_dir=tmp_path / 'work',
         teams_dir=teams_dir,
         manifests_dir=manifests_dir,
+        log=logs.append,
     )
     set_entry = doc['sets'][0]
     rally = set_entry['rallies'][0]
     assert set_entry['image_size'] == [1280, 720]
     assert set_entry['fps'] == 30.0
     assert set_entry['own_side'] == 'near'
+    assert rally['own_side'] == 'far'
+    assert rally['run_window'][0] == 3.0
     assert len(set_entry['calibration_sha256']) == 64
     assert set_entry['floor_homography'] == Court(calibration).to_court
-    assert rally['floor_homography'] != set_entry['floor_homography']
-    assert (rally['landing_suggestion'] is not None) is has_landing
-    if has_landing:
+    if case in ('missing_camera', 'stale_camera'):
+        assert 'floor_homography' not in rally
+        assert any('no current rally camera record' in line for line in logs)
+    else:
+        assert rally['floor_homography'] != set_entry['floor_homography']
+    if case == 'stale_trajectory':
+        assert any('contacts.json changed' in line for line in logs)
+    assert (rally['landing_suggestion'] is not None) is expected_suggestion
+    if expected_suggestion:
         assert rally['landing_suggestion']['t'] == 18.0
-        assert rally['landing_suggestion']['court_xy_m'] == [4.0, 15.0]
+        assert rally['landing_suggestion']['court_xy_m'] == floor
+        assert (rally['landing_suggestion']['image_px'] is not None) is expected_pixel
+    if expected_pixel:
         drifted = {
             **calibration,
             'points': [

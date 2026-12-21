@@ -328,12 +328,12 @@ Phase 2 is checked on the rallies already used to tune Phase 1, so no new detect
    - `error_category`: `calibration`, `wrong_zone`, `wrong_region`, `missed_floor_contact`,
      `missed_net_crossing`, `fit_failed`, `ball_lost` or `upstream` (a Phase 1 error,
      counted separately and left out of the bars).
-4. `review-summary --review rally_review.csv [--json out.json]` scores the provisional bars:
-   at least 80% of clear landings in the zone the reviewer sees (near and far reported
-   separately), every wrong close call flagged `near_line`, and an end state consistent with
-   the log in at least 90% of the rallies with a visible landing. A visible landing the model
-   did not predict is reported as lost `coverage` (no bar yet), so the consistency rate cannot
-   rise by predicting fewer landings unnoticed.
+4. `review-summary --review rally_review.csv [--json out.json]` reports the historical M4
+   landing, end-state, and crossing metrics. The automatic landing and end-state targets from
+   [the M4 check](EVALUATION.md) are no longer release gates. Phase 2 still fits the paths and
+   net crossings; final floor impacts are reviewed by a person in the Match Logger. Use
+   `compare-landings` to measure landing suggestions on labeled development rallies before
+   considering another tuning round.
 
 ## How Phase 1 works
 
@@ -488,17 +488,22 @@ python -m video_ai compare-landings path/to/03_arcano.landings.json --suggestion
   drift-corrected homography and `landing_suggestion: {t, image_px, court_xy_m}`. A landing
   suggestion is emitted only for an unflagged final `floor_contact`; otherwise it is `null`.
   Rally homographies are rebuilt from the existing camera-drift sidecars, so export does not
-  need the video or OpenCV. Missing calibration metadata is omitted for backward compatibility.
+  need the video or OpenCV. The camera record is tied to the `@t:` start, not the pre-rolled
+  run window. Stale artifacts produce a warning and are not used; the contact suggestions and
+  set calibration remain available. Suggestions outside the visible frame keep their time and
+  court point but have `image_px: null`, so the logger cannot accept them as floor clicks.
+  Missing calibration metadata is omitted for backward compatibility.
 - **Human landing labels** are `teams/<team>/<tournament>/video/<match>.landings.json`
   (`kind: "va-landings"`, `schema_version: 1`). The logger stores the clicked `image_px` as the
   source of truth; `court_xy_m` may be null in a raw export. A `floor` label needs `t` and
   `image_px`; `net`, `not_visible` and `none` have no floor point. Rallies omitted from the file
   are unlabeled; an explicit non-floor kind never falls back to the model suggestion.
 - **`validate-landings`** checks the sidecar schema, source points and reprojection against the
-  matching suggestions export. **`compare-landings`** scores human floor labels against model
-  points with mean/median distance error and 0.5 m / 1.0 m tolerance counts. If calibration
-  changed, the raw click is reprojected through the current rally homography and the mismatch is
-  reported as a warning.
+  matching suggestions export. **`compare-landings`** scores independently marked floor
+  clicks with mean/median distance error and 0.5 m / 1.0 m tolerance rates. It counts unchanged
+  accepted suggestions separately so they cannot inflate model accuracy. If calibration
+  changed, the raw click is reprojected using the current homography; points with a mismatched
+  source resolution or on the wrong side of the horizon are not scored.
 - **`import-feedback`** validates `<match>.feedback.json` (`kind: "va-feedback"`), rejects any
   rally whose local raw `contacts_sha256` changed, writes valid sibling `*.corrections.json`
   files (including flagged `confirm` ops promoted to `source: "human"`, while rejecting

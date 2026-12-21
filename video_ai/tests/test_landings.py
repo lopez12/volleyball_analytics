@@ -2,6 +2,7 @@
 
 import pytest
 
+from video_ai.cli import main
 from video_ai.common import ERROR, WARN, write_json
 from video_ai.landings import (
     compare_landings,
@@ -125,7 +126,7 @@ def test_validator_rejects_duplicate_rally_and_invalid_floor_coordinates():
 
 
 def test_compare_landings_reports_point_error_and_tolerance_rates():
-    doc = _landings(court_xy_m=[4.0, 5.0])
+    doc = _landings(court_xy_m=[8.0, 9.0])
     model = _suggestions({'t': 12.0, 'image_px': [43, 54], 'court_xy_m': [4.3, 5.4]})
 
     summary = compare_landings(doc, model)
@@ -134,6 +135,59 @@ def test_compare_landings_reports_point_error_and_tolerance_rates():
     assert summary['compared'] == 1
     assert summary['mean_error_m'] == pytest.approx(0.5)
     assert summary['within_tolerance'] == {'0.5': 1, '1.0': 1}
+    assert summary['within_tolerance_rate'] == {'0.5': 1.0, '1.0': 1.0}
+
+
+@pytest.mark.parametrize('case', ['different_resolution', 'above_horizon'])
+def test_unusable_projection_does_not_keep_stored_coordinates(case):
+    doc = _landings(court_xy_m=[8.0, 9.0])
+    model = _suggestions({'t': 12.0, 'image_px': [43, 54], 'court_xy_m': [4.3, 5.4]})
+    model_set = model['sets'][0]
+    if case == 'different_resolution':
+        model_set['image_size'] = [200, 200]
+        warning = 'skipping reprojection'
+    else:
+        model_set['rallies'][0]['floor_homography'] = [[1, 0, 0], [0, 0, 1], [0, 1, -60]]
+        warning = 'visible floor'
+
+    assert any(warning in message for _, _, message in validate_landings(doc, model))
+    assert landing_for_rally(doc, model, 1, 1)['court_xy_m'] is None
+    assert compare_landings(doc, model)['compared'] == 0
+
+
+def test_accepted_suggestion_does_not_inflate_accuracy_and_non_floor_is_counted():
+    suggestion = {'t': 12.5, 'image_px': [40.0, 50.0], 'court_xy_m': [4.0, 5.0]}
+    doc = _landings(suggestion=suggestion, accepted=True)
+    doc['sets'][0]['landings'].append(
+        {'rally_index': 2, 'kind': 'net', 'image_px': None, 'court_xy_m': None}
+    )
+    model = _suggestions(suggestion)
+    model['sets'][0]['rallies'].append({'rally_index': 2, 'landing_suggestion': suggestion})
+
+    summary = compare_landings(doc, model)
+
+    assert summary['accepted_rate'] == 1
+    assert summary['compared'] == 0
+    assert summary['false_positive_non_floor'] == 1
+    doc['sets'][0]['landings'][0]['t'] = 12.6
+    assert any(where.endswith('.accepted') for _, where, _ in validate_landings(doc, model))
+
+
+def test_landing_commands_reject_unrelated_suggestions(tmp_path, capsys):
+    landing_path = tmp_path / '01_alpha.landings.json'
+    suggestions_path = tmp_path / '01_alpha.suggestions.json'
+    write_json(landing_path, _landings())
+    model = _suggestions({'t': 12.0, 'court_xy_m': [4.3, 5.4]})
+    write_json(suggestions_path, model)
+    args = [str(landing_path), '--suggestions', str(suggestions_path)]
+
+    assert main(['compare-landings', *args]) == 0
+    assert 'independently compared: 1' in capsys.readouterr().out
+
+    model['match_file'] = '02_beta'
+    write_json(suggestions_path, model)
+    assert main(['validate-landings', *args]) == 1
+    assert 'match_file does not match' in capsys.readouterr().out
 
 
 def test_validate_landings_file_warns_over_size_budget(tmp_path):
