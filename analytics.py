@@ -548,9 +548,7 @@ def validate_landings_sidecar(replay, landings_doc, expected_match_file=None):
 
         cal_sha = set_entry.get('calibration_sha256')
         if cal_sha is not None and (not isinstance(cal_sha, str) or not cal_sha.strip()):
-            warnings.append(
-                (f'set {set_index} has invalid calibration_sha256', f's{set_index}')
-            )
+            warnings.append((f'set {set_index} has invalid calibration_sha256', f's{set_index}'))
 
         landings = set_entry.get('landings')
         if not isinstance(landings, list):
@@ -629,18 +627,12 @@ def validate_landings_sidecar(replay, landings_doc, expected_match_file=None):
                             warnings.append(
                                 (f'rally {tag} image_px {image_px!r} has negative coordinate', tag)
                             )
-                        warnings.append(
-                            (f'rally {tag} image_size missing for floor landing', tag)
-                        )
+                        warnings.append((f'rally {tag} image_size missing for floor landing', tag))
                 if court_xy is not None and not _is_point2(court_xy):
-                    warnings.append(
-                        (f'rally {tag} court_xy_m must be [x, y] or null', tag)
-                    )
+                    warnings.append((f'rally {tag} court_xy_m must be [x, y] or null', tag))
             else:
                 if image_px is not None:
-                    warnings.append(
-                        (f'rally {tag} {kind!r} landing must have image_px: null', tag)
-                    )
+                    warnings.append((f'rally {tag} {kind!r} landing must have image_px: null', tag))
                     entry_ok = False
                 if court_xy is not None:
                     warnings.append(
@@ -676,9 +668,7 @@ def validate_landings_sidecar(replay, landings_doc, expected_match_file=None):
                 warnings.append((f'rally {tag} accepted must be a boolean', tag))
             elif accepted:
                 if suggestion is None:
-                    warnings.append(
-                        (f'rally {tag} accepted is true without a suggestion', tag)
-                    )
+                    warnings.append((f'rally {tag} accepted is true without a suggestion', tag))
                 if kind != 'floor':
                     warnings.append(
                         (f'rally {tag} accepted is true for non-floor kind {kind!r}', tag)

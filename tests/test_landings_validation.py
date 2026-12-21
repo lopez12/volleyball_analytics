@@ -251,8 +251,7 @@ class LandingsValidationTests(unittest.TestCase):
             )
             txt = matches / '01_rival.txt'
             txt.write_text(
-                '@set: 1-0\n@youtube: https://youtu.be/abcdefghijk\n'
-                '7A# @won @t:10-16\n',
+                '@set: 1-0\n@youtube: https://youtu.be/abcdefghijk\n7A# @won @t:10-16\n',
                 encoding='utf-8',
             )
             sidecar = video / '01_rival.landings.json'
