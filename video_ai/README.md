@@ -454,8 +454,8 @@ are a development and tuning tool, not a CI job.
    (`missed_contact`, `false_contact`, `timing`, `wrong_team`, `wrong_jersey_unflagged`,
    `wrong_jersey_flagged`, `ball_lost`) and `note`.
 4. Tune and repeat with new tune samples. Then freeze the settings and run
-   `--purpose check` (20 new rallies). Only that final check will be recorded, in
-   `EVALUATION.md` (planned; it is written with the first check run and does not exist yet).
+   `--purpose check` (20 new rallies). Only those check runs are recorded, in
+   [EVALUATION.md](EVALUATION.md).
 5. After the check passes: one whole set, then one whole match (`weak-labels`), then the gold
    clips (`eval-contacts`) and the held-out matches.
 
