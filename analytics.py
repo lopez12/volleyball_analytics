@@ -801,7 +801,13 @@ def _find_touch_review_forbidden_keys(obj, path='$', skip=()):
 
 
 def _check_touch_review_time(t_val, rally_source, max_ts, tag, label, warnings):
-    """Check one touch-review time against the set range and the rally ``@t:`` window."""
+    """Check one touch-review time against the set range and the rally ``@t:`` window.
+
+    Every ``t`` in a touch-review sidecar is on the log's ``@t:`` / YouTube time
+    base, so it is compared directly with ``@t:start-end``. The set's
+    ``t_offset_s`` only maps those times onto a local video file
+    (``t_local = t_youtube + t_offset_s``); it is never applied here.
+    """
     if not _is_finite_number(t_val) or t_val < 0:
         warnings.append((f'rally {tag} {label} time must be a finite number >= 0', tag))
         return False
@@ -833,7 +839,11 @@ def _check_touch_review_time(t_val, rally_source, max_ts, tag, label, warnings):
 
 
 def _check_touch_review_marks(marks, field, rally_source, max_ts, tag, warnings):
-    """Validate an ``own_extra`` / ``rival`` list of ``{"t": <num>}`` marks (sorted)."""
+    """Validate an ``own_extra`` / ``rival`` list of ``{"t": <num>}`` marks (sorted).
+
+    A ``skip`` key is meaningless on these marks: it only warns (the rally is kept
+    when its time is valid).
+    """
     if not isinstance(marks, list):
         warnings.append((f'rally {tag} {field} must be a list', tag))
         return False
@@ -845,14 +855,24 @@ def _check_touch_review_marks(marks, field, rally_source, max_ts, tag, warnings)
             warnings.append((f'rally {tag} {label} must be an object', tag))
             ok = False
             continue
+        if 'skip' in mark:
+            warnings.append(
+                (f'rally {tag} {label} has unexpected skip (only own marks can skip)', tag)
+            )
         t_val = mark.get('t')
         if not _check_touch_review_time(t_val, rally_source, max_ts, tag, label, warnings):
             ok = False
             continue
-        if previous is not None and t_val < previous:
-            warnings.append((f'rally {tag} {field} times must be sorted non-decreasing', tag))
+        if previous is not None and t_val < previous[1]:
+            warnings.append(
+                (
+                    f'rally {tag} {field} times must be sorted non-decreasing '
+                    f'({label}={t_val} < {field}[{previous[0]}]={previous[1]})',
+                    tag,
+                )
+            )
             ok = False
-        previous = t_val
+        previous = (idx, t_val)
     return ok
 
 
@@ -878,7 +898,12 @@ def _check_touch_review_own(entry, tokens, status, rally_source, max_ts, tag, wa
             warnings.append((f'rally {tag} {label} must be an object', tag))
             ok = False
             continue
-        t_val = mark.get('t')
+        if 't' not in mark:
+            # Pending and skip marks must still carry an explicit "t": null.
+            warnings.append((f'rally {tag} {label} is missing the t key', tag))
+            ok = False
+            continue
+        t_val = mark['t']
         skip = mark.get('skip')
         if t_val is None:
             if skip is None:
@@ -897,10 +922,16 @@ def _check_touch_review_own(entry, tokens, status, rally_source, max_ts, tag, wa
         if not _check_touch_review_time(t_val, rally_source, max_ts, tag, label, warnings):
             ok = False
             continue
-        if previous is not None and t_val < previous:
-            warnings.append((f'rally {tag} own times must be non-decreasing in token order', tag))
+        if previous is not None and t_val < previous[1]:
+            warnings.append(
+                (
+                    f'rally {tag} own times must be non-decreasing in token order '
+                    f'({label}={t_val} < own[{previous[0]}]={previous[1]})',
+                    tag,
+                )
+            )
             ok = False
-        previous = t_val
+        previous = (idx, t_val)
     return ok
 
 
@@ -910,7 +941,16 @@ def validate_touch_review_sidecar(replay, doc, expected_match_file=None):
     Rally indices are checked against ``replay_set['source']['rallies']``, so pass-1
     and replay-ineligible sets validate too. A rally with a time, own-length,
     ordering, stale-token or status/pending problem is excluded from ``valid``; a
-    forbidden key or a bad ``note`` only warns.
+    forbidden key or a bad ``note`` only warns. Structurally valid ``partial``
+    rallies stay in ``valid`` so a review can be resumed; scorers such as
+    ``eval-touch-review`` use only ``complete`` rallies.
+
+    Time base: every ``t`` (``own``, ``own_extra``, ``rival``) is on the log's
+    ``@t:`` / YouTube time base. A set's ``t_offset_s`` maps it onto a local
+    video file as ``t_local = t_youtube + t_offset_s`` (negative offsets allowed).
+
+    Forbidden-field paths use ``$`` for the document, ``$.sN`` for a set and
+    ``$.sN.rM`` for a rally.
 
     Args:
         replay (dict): ``parse_log(text)['replay']``.
@@ -1038,7 +1078,7 @@ def validate_touch_review_sidecar(replay, doc, expected_match_file=None):
                 continue
             rally_source = source_rallies[rally_index - 1]
 
-            forbidden = _find_touch_review_forbidden_keys(entry, f'${tag}')
+            forbidden = _find_touch_review_forbidden_keys(entry, f'$.s{set_index}.r{rally_index}')
             if forbidden:
                 warnings.append(
                     (f'rally {tag} contains forbidden field(s): {", ".join(forbidden)}', tag)
