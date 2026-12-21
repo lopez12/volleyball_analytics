@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import generate  # noqa: E402
-from analytics import parse_log  # noqa: E402
+from analytics import apply_touches_to_replay, parse_log  # noqa: E402
 from renderer import render_index_page, render_match_page, render_root_index_page, render_watch_page  # noqa: E402
 
 
@@ -66,10 +66,13 @@ def main():
         ]['sets'][0]
         unverified['id'] = 'unverified'
         unverified['number'] = 5
-        touches_set = parse_log(
+        touches_replay = parse_log(
             '@youtube: https://youtu.be/abcdefghijk\n7R+ 7A# @won @t:10-16\n@set: 1-0',
             {'7': 'OH'},
-            touches={
+        )['replay']
+        apply_touches_to_replay(
+            touches_replay,
+            {
                 'schema_version': 1,
                 'kind': 'va-touch-times',
                 'sets': [
@@ -86,7 +89,9 @@ def main():
                     }
                 ],
             },
-        )['replay']['sets'][0]
+            {'7': 'OH'},
+        )
+        touches_set = touches_replay['sets'][0]
         touches_set['id'] = 'touches'
         touches_set['number'] = 6
         mixed['sets'].extend([boundaries, inconsistent, unverified, touches_set])

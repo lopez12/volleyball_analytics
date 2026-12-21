@@ -31,6 +31,7 @@ TOUCH_REVEAL_DELAY_S = 1.0
 TOUCH_FALLBACK_TAIL_S = 2.0
 TOUCHES_SCHEMA_VERSION = 1
 TOUCHES_KIND = 'va-touch-times'
+TOUCHES_MAX_BYTES = 100 * 1024
 
 # Shared grade values and player-rating constants. Derived from the
 # 2026-11-11 analysis (#56) and frozen: never recomputed per dataset.
@@ -378,7 +379,8 @@ def load_touches_sidecar(path):
             ``document`` is ``None`` and ``warnings`` explains why.
     """
     try:
-        data = json.loads(Path(path).read_text(encoding='utf-8'))
+        raw_bytes = Path(path).read_bytes()
+        data = json.loads(raw_bytes.decode('utf-8'))
     except (OSError, ValueError) as exc:
         return None, [f'could not read touches sidecar: {exc}']
     if not isinstance(data, dict):
@@ -396,7 +398,13 @@ def load_touches_sidecar(path):
         ]
     if not isinstance(data.get('sets'), list):
         return None, ['touches sidecar must contain a sets list']
-    return data, []
+    warnings = []
+    if len(raw_bytes) > TOUCHES_MAX_BYTES:
+        warnings.append(
+            f'touches sidecar exceeds {TOUCHES_MAX_BYTES // 1024} KB size budget '
+            f'({len(raw_bytes)} bytes)'
+        )
+    return data, warnings
 
 
 def validate_and_align_touches(replay, touches_doc):
@@ -627,7 +635,7 @@ def apply_touches_to_replay(replay, touches_doc, positions=None, delay_s=TOUCH_R
                     _record(players[num], action, grade)
                 if k > 0:
                     _record_assists([rally['tokens'][k - 1], token], players, team)
-                reveal_t = round(min(max(touch_t + delay_s, prev_end), rally['end']), 3)
+                reveal_t = min(max(round(touch_t + delay_s, 3), prev_end), rally['end'])
                 if reveal_t >= rally['end']:
                     continue
                 team_counts = _replay_counts(team, calculate_rating(team))
@@ -649,7 +657,7 @@ def apply_touches_to_replay(replay, touches_doc, positions=None, delay_s=TOUCH_R
     return warnings
 
 
-def parse_log(log_string, positions=None, touches=None):
+def parse_log(log_string, positions=None):
     """Parse a raw match log string and return structured statistics for all players and the team.
 
     Each non-empty line in the log represents one rally. Tokens within a line are
@@ -872,9 +880,6 @@ def parse_log(log_string, positions=None, touches=None):
 
     close_block()
     points = calculate_earned_points(rally_outcomes)
-    replay = build_replay(replay_sets, positions or {})
-    if touches is not None:
-        apply_touches_to_replay(replay, touches, positions or {})
     return {
         'players': players,
         'team': team,
@@ -885,7 +890,7 @@ def parse_log(log_string, positions=None, touches=None):
         'youtube_urls': youtube_urls,
         'set_scores': set_scores,
         'match_date': match_date,
-        'replay': replay,
+        'replay': build_replay(replay_sets, positions or {}),
     }
 
 

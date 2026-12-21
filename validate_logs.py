@@ -444,6 +444,7 @@ def _iter_match_files(paths, orphan_sidecars=None):
     if paths:
         targets = []
         seen = set()
+        seen_orphans = set()
 
         def add_txt(txt):
             key = str(txt.resolve())
@@ -451,19 +452,27 @@ def _iter_match_files(paths, orphan_sidecars=None):
                 seen.add(key)
                 targets.append(txt)
 
+        def add_sidecar(sidecar):
+            paired = _paired_match_for_touches(sidecar)
+            if paired is not None and paired.is_file():
+                add_txt(paired)
+            elif orphan_sidecars is not None:
+                key = str(sidecar.resolve())
+                if key not in seen_orphans:
+                    seen_orphans.add(key)
+                    orphan_sidecars.append(sidecar)
+
         for p in paths:
             path = Path(p)
             if path.is_dir():
                 for txt in sorted(path.rglob('*.txt')):
                     add_txt(txt)
+                for sidecar in sorted(path.rglob('*.touches.json')):
+                    add_sidecar(sidecar)
             elif path.suffix == '.txt':
                 add_txt(path)
             elif path.name.endswith('.touches.json'):
-                paired = _paired_match_for_touches(path)
-                if paired is not None and paired.is_file():
-                    add_txt(paired)
-                elif orphan_sidecars is not None:
-                    orphan_sidecars.append(path)
+                add_sidecar(path)
         for txt in targets:
             yield txt, _find_team_json(txt)
         return
@@ -477,10 +486,15 @@ def _iter_match_files(paths, orphan_sidecars=None):
             if not team_json.exists():
                 continue
             matches_dir = ds_dir / 'matches'
-            if not matches_dir.is_dir():
-                continue
-            for txt in sorted(matches_dir.glob('*.txt')):
-                yield txt, team_json
+            if matches_dir.is_dir():
+                for txt in sorted(matches_dir.glob('*.txt')):
+                    yield txt, team_json
+            video_dir = ds_dir / 'video'
+            if orphan_sidecars is not None and video_dir.is_dir():
+                for sidecar in sorted(video_dir.glob('*.touches.json')):
+                    paired = _paired_match_for_touches(sidecar)
+                    if paired is None or not paired.is_file():
+                        orphan_sidecars.append(sidecar)
 
 
 def _find_team_json(txt_path):

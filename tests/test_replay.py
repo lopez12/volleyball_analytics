@@ -14,6 +14,7 @@ import generate
 import validate_logs
 from analytics import (
     TOUCH_REVEAL_DELAY_S,
+    TOUCHES_MAX_BYTES,
     _new_stats,
     _record,
     _record_assists,
@@ -21,6 +22,7 @@ from analytics import (
     calculate_efficiency,
     calculate_player_rating,
     calculate_rating,
+    load_touches_sidecar,
     parse_log,
     validate_and_align_touches,
     youtube_video_id,
@@ -614,7 +616,8 @@ class TouchLiveStatsTests(unittest.TestCase):
                 },
             ]
         )
-        parsed = parse_log(text, positions, touches=touches)
+        parsed = parse_log(text, positions)
+        apply_touches_to_replay(parsed['replay'], touches, positions)
         rset = parsed['replay']['sets'][0]
         self.assertIn('touch_events', rset)
         r1_events, r2_events = rset['touch_events']
@@ -716,6 +719,31 @@ class TouchLiveStatsTests(unittest.TestCase):
         self.assertEqual(aligned_bad, {})
         self.assertTrue(any('fallback window' in msg for msg, _ in bad_warnings))
 
+    def test_four_decimal_end_clamps_without_rounding_below_prev_end(self):
+        text = (
+            '@youtube: https://youtu.be/abcdefghijk\n'
+            '7A# @won @t:1-10.0004\n'
+            '7S+ 7A# @won @t:12-20.0004\n'
+            '@set: 2-0'
+        )
+        touches = self._touches_doc(
+            [
+                {
+                    'rally_index': 2,
+                    'run_window': [8.0, 22.0],
+                    'tokens': ['7S+', '7A#'],
+                    't': [8.9, 18.0],
+                }
+            ]
+        )
+        replay = parse_log(text, {'7': 'OH'})['replay']
+        warnings = apply_touches_to_replay(replay, touches, {'7': 'OH'})
+        self.assertTrue(any('overlaps adjacent rally window' in msg for msg, _ in warnings))
+        r2_events = replay['sets'][0]['touch_events'][1]
+        self.assertEqual(r2_events[0]['t'], 10.0004)
+        self.assertGreaterEqual(r2_events[0]['t'], 10.0004)
+        self.assertLess(r2_events[0]['t'], 20.0004)
+
     def test_validate_logs_r12_warn_only_and_generate_fallback(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -801,7 +829,7 @@ class TouchLiveStatsTests(unittest.TestCase):
                 generate._generate_dataset('test', 'synthetic', source, '21/10/2026')
             self.assertIn('"touch_events"', watch.read_text(encoding='utf-8'))
 
-            # Orphan sidecar without paired .txt warns with R12.
+            # Orphan sidecar without paired .txt warns with R12 (explicit and directory mode).
             orphan = video / '99_missing.touches.json'
             orphan.write_text('{}', encoding='utf-8')
             buf_orphan = StringIO()
@@ -810,6 +838,37 @@ class TouchLiveStatsTests(unittest.TestCase):
             self.assertEqual(rc_orphan, 0)
             self.assertIn('R12', buf_orphan.getvalue())
             self.assertIn('no matching', buf_orphan.getvalue())
+
+            buf_dir = StringIO()
+            with redirect_stdout(buf_dir):
+                rc_dir = validate_logs.main([str(source)])
+            self.assertEqual(rc_dir, 0)
+            self.assertIn('99_missing.touches.json', buf_dir.getvalue())
+            self.assertIn('[WARN] R12', buf_dir.getvalue())
+
+            # Size budget warns while still loading the valid sidecar.
+            big_doc = self._touches_doc(
+                [
+                    {
+                        'rally_index': 1,
+                        'run_window': [3.0, 17.0],
+                        'tokens': ['7A#'],
+                        't': [11.0],
+                    }
+                ]
+            )
+            big_doc['padding'] = 'x' * TOUCHES_MAX_BYTES
+            sidecar.write_text(json.dumps(big_doc), encoding='utf-8')
+            loaded, load_warnings = load_touches_sidecar(sidecar)
+            self.assertIsNotNone(loaded)
+            self.assertTrue(any('size budget' in msg for msg in load_warnings))
+            issues = validate_logs.validate_file(txt, {'7'})
+            self.assertTrue(
+                any(
+                    rule == 'R12' and sev == 'WARN' and 'size budget' in msg
+                    for _, sev, rule, msg, _ in issues
+                )
+            )
 
     def test_timed_45_rally_payload_within_4x_budget(self):
         lines = ['@youtube: https://youtu.be/abcdefghijk']
@@ -829,9 +888,9 @@ class TouchLiveStatsTests(unittest.TestCase):
         lines.append('@set: 45-0')
         text = '\n'.join(lines)
         base_set = parse_log(text, {'7': 'OH'})['replay']['sets'][0]
-        timed_set = parse_log(text, {'7': 'OH'}, touches=self._touches_doc(rallies))['replay'][
-            'sets'
-        ][0]
+        timed_replay = parse_log(text, {'7': 'OH'})['replay']
+        apply_touches_to_replay(timed_replay, self._touches_doc(rallies), {'7': 'OH'})
+        timed_set = timed_replay['sets'][0]
         base_bytes = len(json.dumps(base_set, ensure_ascii=False))
         timed_bytes = len(json.dumps(timed_set, ensure_ascii=False))
         self.assertLessEqual(timed_bytes, base_bytes * 4)

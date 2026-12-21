@@ -246,6 +246,7 @@ def _generate_dataset(team_slug, tournament_slug, ds_dir, today):
         parsed = parse_log(log_text, positions)
         sidecar = touches_sidecar_path(txt_path)
         if sidecar.is_file():
+            # Sidecar warnings are reported by validate_logs.py (R12); generation falls back.
             touches_doc, _ = load_touches_sidecar(sidecar)
             if touches_doc is not None:
                 apply_touches_to_replay(parsed['replay'], touches_doc, positions)

@@ -78,6 +78,31 @@
                 Math.abs(row.attack_efficiency) <= 1));
     }
 
+    function validTouchEvents(set) {
+        if (!Array.isArray(set.touch_events) ||
+                set.touch_events.length !== set.rallies.length) return false;
+        var knownPlayers = {};
+        set.snapshots[0].players.forEach(function (row) { knownPlayers[row.number] = true; });
+        return set.touch_events.every(function (events, index) {
+            if (!Array.isArray(events)) return false;
+            var minT = index > 0 ? set.rallies[index - 1].end - 1e-6 : 0;
+            var maxT = set.rallies[index].end;
+            var prevT = null;
+            return events.every(function (ev) {
+                if (!ev || typeof ev !== 'object' || !finite(ev.t) ||
+                        ev.t < minT || ev.t >= maxT ||
+                        (prevT !== null && ev.t <= prevT) ||
+                        !validCounts(ev.team) || !Array.isArray(ev.players)) return false;
+                prevT = ev.t;
+                return ev.players.every(function (row) {
+                    return row && typeof row.number === 'string' &&
+                        Object.prototype.hasOwnProperty.call(knownPlayers, row.number) &&
+                        validCounts(row);
+                });
+            });
+        });
+    }
+
     function validatePayload(payload) {
         if (!payload || !Array.isArray(payload.sets) || !payload.sets.length ||
                 !payload.names || typeof payload.names !== 'object') return false;
@@ -128,29 +153,11 @@
                     })));
             });
             if (!validSnapshots) return false;
-            if (set.touch_events === undefined) return true;
-            if (!Array.isArray(set.touch_events) ||
-                    set.touch_events.length !== set.rallies.length) return false;
-            var knownPlayers = {};
-            set.snapshots[0].players.forEach(function (row) { knownPlayers[row.number] = true; });
-            return set.touch_events.every(function (events, index) {
-                if (!Array.isArray(events)) return false;
-                var minT = index > 0 ? set.rallies[index - 1].end - 1e-6 : 0;
-                var maxT = set.rallies[index].end;
-                var prevT = null;
-                return events.every(function (ev) {
-                    if (!ev || typeof ev !== 'object' || !finite(ev.t) ||
-                            ev.t < minT || ev.t >= maxT ||
-                            (prevT !== null && ev.t <= prevT) ||
-                            !validCounts(ev.team) || !Array.isArray(ev.players)) return false;
-                    prevT = ev.t;
-                    return ev.players.every(function (row) {
-                        return row && typeof row.number === 'string' &&
-                            Object.prototype.hasOwnProperty.call(knownPlayers, row.number) &&
-                            validCounts(row);
-                    });
-                });
-            });
+            if (set.touch_events !== undefined && !validTouchEvents(set)) {
+                // Fall back to rally-end updates rather than failing the whole watch page.
+                delete set.touch_events;
+            }
+            return true;
         });
     }
 
@@ -282,7 +289,8 @@
     var exported = {
         snapshotIndex: snapshotIndex, nextRally: nextRally, repeatRally: repeatRally,
         touchEventIndex: touchEventIndex, effectiveSnapshot: effectiveSnapshot,
-        validatePayload: validatePayload, Controller: Controller
+        validTouchEvents: validTouchEvents, validatePayload: validatePayload,
+        Controller: Controller
     };
     if (typeof module !== 'undefined' && module.exports) module.exports = exported;
     if (typeof document === 'undefined') return;
