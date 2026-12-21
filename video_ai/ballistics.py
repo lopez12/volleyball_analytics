@@ -155,11 +155,8 @@ def _initial_params(camera, observations, t0, indices, anchors):
             rows.append(row)
             rhs.append((value - camera.center[axis]) / sigma)
     try:
-        if anchors:
-            matrix, vector = _normal_equations(rows, rhs, [1.0] * len(rhs))
-            params = _solve(matrix, vector)
-        else:
-            params = _solve(rows, rhs)
+        matrix, vector = _normal_equations(rows, rhs, [1.0] * len(rhs))
+        params = _solve(matrix, vector)
     except ValueError:
         return None
     return [params[i] + camera.center[i] for i in range(3)] + params[3:]
@@ -363,17 +360,17 @@ def _propagated_sigma(covariance, gradient):
     return math.sqrt(max(0.0, variance))
 
 
-def _sample_triples(count, trials, seed):
-    if math.comb(count, 3) <= trials:
-        yield from combinations(range(count), 3)
+def _sample_subsets(count, size, trials, seed):
+    if math.comb(count, size) <= trials:
+        yield from combinations(range(count), size)
         return
     rng = random.Random(seed)
     seen = set()
     while len(seen) < trials:
-        triple = tuple(sorted(rng.sample(range(count), 3)))
-        if triple not in seen:
-            seen.add(triple)
-            yield triple
+        subset = tuple(sorted(rng.sample(range(count), size)))
+        if subset not in seen:
+            seen.add(subset)
+            yield subset
 
 
 def fit_flight(
@@ -388,7 +385,8 @@ def fit_flight(
 ):
     """Fit a constant-gravity 3D flight to noisy image points and soft court anchors.
 
-    RANSAC draws observation triples; every candidate includes the supplied contact anchors.
+    RANSAC draws observation triples (four observations when unanchored); every candidate
+    includes the supplied contact anchors.
     The winning inliers are refined with a Huber-weighted Levenberg--Marquardt fit.
     Landing is the extrapolated gravity-only floor intersection, not a confirmed bounce.
     Apex and net crossing are bounded by the next contact or the predicted floor impact.
@@ -419,8 +417,11 @@ def fit_flight(
     t0 = start_anchor.t if start_anchor else observations[0].t
     anchors = [a for a in (start_anchor, end_anchor) if a is not None]
     end_t = end_anchor.t if end_anchor else observations[-1].t
+    # Three bearings leave a rank-5 system when an unanchored flight stays in a vertical
+    # plane through the camera; a fourth bearing restores the missing in-plane constraint.
+    sample_size = 3 if anchors else 4
     best = None
-    for selected in _sample_triples(len(observations), ransac_trials, seed):
+    for selected in _sample_subsets(len(observations), sample_size, ransac_trials, seed):
         initial = _initial_params(camera, observations, t0, selected, anchors)
         if initial is None or not _plausible(camera, initial, t0, (t0, end_t)):
             continue
@@ -451,7 +452,7 @@ def fit_flight(
         return None
     params, _, _ = refined
     inliers = _inlier_indices(camera, params, t0, observations)
-    if len(inliers) < MIN_INLIERS:
+    if len(inliers) < MIN_INLIERS or not _plausible(camera, params, t0, (t0, end_t)):
         return None
 
     errors = []

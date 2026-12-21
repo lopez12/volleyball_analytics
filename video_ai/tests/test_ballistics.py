@@ -251,6 +251,45 @@ def test_unanchored_flights_facing_negative_y(camera_height, p0, v0):
     assert fit.v0 == pytest.approx(v0, abs=1e-6)
 
 
+MIDDLE_FLIGHTS = [
+    ((4.5, 7.0, 2.5), (0.0, 1.8, 5.0)),
+    ((4.5, 1.0, 2.1), (0.0, 10.0, 5.5)),
+    ((4.5, 14.0, 2.2), (0.0, -4.0, 4.0)),
+]
+
+
+@pytest.mark.parametrize(('p0', 'v0'), MIDDLE_FLIGHTS)
+@pytest.mark.parametrize('quantized', [False, True])
+def test_unanchored_flight_in_camera_vertical_plane(p0, v0, quantized):
+    camera = _camera()
+    observations = _exact_flight(camera, p0, v0, 0.5)
+    if quantized:
+        observations = [Observation(o.t, round(o.u), round(o.v)) for o in observations]
+    fit = fit_flight(camera, observations)
+
+    assert fit is not None
+    if quantized:
+        # Unanchored depth is weakly observed; errors must stay inside the reported 3-sigma.
+        errors = [a - b for a, b in zip(fit.p0 + fit.v0, p0 + v0, strict=True)]
+        for i, error in enumerate(errors):
+            assert abs(error) <= 3 * math.sqrt(fit.covariance[i][i]), i
+    else:
+        assert fit.p0 == pytest.approx(p0, abs=1e-6)
+        assert fit.v0 == pytest.approx(v0, abs=1e-6)
+
+
+@pytest.mark.parametrize(('p0', 'v0'), MIDDLE_FLIGHTS[:2])
+def test_unanchored_middle_flight_with_noise_and_outliers(p0, v0):
+    camera = _camera()
+    expected = _position(p0, v0, _landing_dt(p0, v0))[:2]
+    for data_seed in range(20):
+        observations, _, _ = _flight(camera, p0, v0, seed=data_seed, outlier_fraction=0.43)
+        fit = fit_flight(camera, observations, seed=data_seed)
+
+        assert fit is not None, data_seed
+        assert fit.landing_xyz[:2] == pytest.approx(expected, abs=2.0), data_seed
+
+
 def test_floor_bound_flight_can_cross_beyond_last_observation():
     camera = _camera()
     p0, v0 = (4.5, 4.0, 2.2), (0.0, 8.0, 4.0)

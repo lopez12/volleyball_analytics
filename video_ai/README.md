@@ -194,7 +194,8 @@ lands on the real tape. The camera and the homography differ only along the line
 **Ballistic fit (M2, experimental).** `ballistics.py` fits one flight to ordered image-space
 ball-centre observations and optional soft court-position anchors for the contacts. It assumes
 constant gravity (`9.81 m/s²`) and uses seeded RANSAC with a linear camera-bearing initializer
-followed by a Huber-weighted Levenberg–Marquardt refinement. Pixel uncertainty is
+(3 observations per sample with a contact anchor, 4 without one, because 3 bearings cannot fix a
+flight in a vertical plane through the camera) followed by a Huber-weighted Levenberg–Marquardt refinement. Pixel uncertainty is
 `max(2 px, 0.25 × width_px)`. The result includes inliers, pixel RMSE, the extrapolated floor
 landing (not an observed bounce), apex and net-crossing height, plus covariance-propagated
 uncertainties. The apex and net crossing are bounded by the next contact or predicted floor
