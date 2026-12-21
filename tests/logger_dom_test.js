@@ -221,7 +221,7 @@
         assert(el('review-export-feedback').hidden, 'feedback btn visible before import');
         assert(el('review-export-touches').hidden, 'touches btn visible before import');
 
-        var pass1 = '@set: 2-1\n@youtube: https://youtu.be/abcdefghijk\n@won @t:10-18\n@lost @t:25-32\n@won @t:40-48';
+        var pass1 = '@set: 2-1\n@youtube: https://youtu.be/abcdefghijk\n@won @t:10-18\n@lost @t:25-32\n@won @t:40-48\n---\n@set: 1-1\n@youtube: https://youtu.be/abcdefghijk\n@won @t:10-16\n@lost @t:20-26';
         var transfer = new DataTransfer();
         transfer.items.add(new File([pass1], '01_rival.txt', {type: 'text/plain'}));
         el('lg-import-file').files = transfer.files;
@@ -257,6 +257,22 @@
         assert(chip2 && chip2.textContent.includes('#5') && chip2.textContent.includes('Revisar') &&
             chip2.textContent.includes('Número oculto'), 'Flagged chip missing pre-selection or reason');
 
+        // Unresolved suggestions block advancing via #replay-next and Enter on body.
+        el('replay-next').click();
+        assert(document.querySelector('.lg-replay__pos').textContent.includes('Rally 1 / 3'),
+            '#replay-next skipped unresolved suggestions');
+        assert(el('analysis-va-banner').textContent.includes('sin resolver'),
+            'Missing unresolved-suggestions error banner');
+        document.body.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true}));
+        assert(document.querySelector('.lg-replay__pos').textContent.includes('Rally 1 / 3'),
+            'Enter skipped unresolved suggestions');
+
+        // Enter on focused assisted button does NOT get intercepted by sendRally().
+        chip2.focus();
+        var chipEnter = new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true});
+        chip2.dispatchEvent(chipEnter);
+        assert(!chipEnter.defaultPrevented, 'Enter was intercepted on focused assisted chip');
+
         // Clicking chip seeks mocked player to t - 1.0s (12.0 - 1.0 = 11.0).
         seekCalls = [];
         chip2.click();
@@ -278,6 +294,13 @@
         assert(document.querySelector('[data-va-select="c:2"]').textContent.includes('Revisar'), 'Accept reliable touched flagged 2');
         assert(document.querySelector('[data-va-select="c:3"]').textContent.includes('Revisar'), 'Accept reliable touched flagged 3');
         assert(document.querySelector('[data-va-select="c:4"]').textContent.includes('Revisar'), 'Accept reliable touched flagged 4');
+
+        // Sub-tolerance +0.1s nudge on unflagged c:1 (10.5 -> 10.6) becomes an edit so
+        // touches.json and Python import-feedback agree on the timestamp.
+        document.querySelector('[data-va-select="c:1"]').click();
+        document.querySelector('[data-va-nudge="0.1"]').click();
+        assert(document.querySelector('[data-va-select="c:1"]').textContent.includes('Editado'),
+            'Sub-tolerance time edit on unflagged c:1 did not become edit');
 
         // Confirm flagged id 2 explicitly (time is now 12.1, within 0.15s of 12.0).
         document.querySelector('[data-va-select="c:2"]').click();
@@ -315,11 +338,22 @@
             document.querySelector('[data-action="' + t[1] + '"]').click();
             document.querySelector('[data-grade="' + t[2] + '"]').click();
         });
-        // Advance to rally 2 (saves rally 1) and ignore suggestions.
-        el('replay-next').click();
+        // Advance to rally 2 via Enter (allowed once all rally 1 items are resolved).
+        document.body.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true}));
         await waitFor(function () { return el('analysis-va-strip').textContent.includes('1 por revisar'); }, 'rally 2');
         document.querySelector('[data-va-action="ignore"]').click();
         assert(el('analysis-va-strip').textContent.includes('ignoradas'), 'Ignore not reflected');
+
+        // Switch to Set 2 and ignore the entire set via the toolbar action.
+        document.querySelector('[data-set="1"]').click();
+        await waitFor(function () { return !el('analysis-ignore-set-va').hidden; }, 'set 2 ignore btn');
+        el('analysis-ignore-set-va').click();
+        assert(el('analysis-ignore-set-va').textContent.includes('Restaurar'),
+            'Set-level ignore did not toggle button label');
+        checkVaTouchTargets();
+
+        // Switch back to Set 1 for the mobile/dark layout check.
+        document.querySelector('[data-set="0"]').click();
 
         if (query.get('layout') === '1' || window.parent !== window || query.get('theme') === 'dark') {
             checkVaTouchTargets();
@@ -335,7 +369,11 @@
                     return d.analysis && d.analysis.vaMeta &&
                         d.analysis.sets[0].rallies[0].tokens.join(' ') === '2S+ 5R! 12E# 7A#' &&
                         d.analysis.sets[0].rallies[1].va &&
-                        d.analysis.sets[0].rallies[1].va.status === 'ignored';
+                        d.analysis.sets[0].rallies[1].va.status === 'ignored' &&
+                        d.analysis.sets[1].rallies[0].va &&
+                        d.analysis.sets[1].rallies[0].va.status === 'ignored' &&
+                        d.analysis.sets[1].rallies[1].va &&
+                        d.analysis.sets[1].rallies[1].va.status === 'ignored';
                 });
             });
             return persisted;

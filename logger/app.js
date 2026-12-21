@@ -41,6 +41,7 @@
   var VA_FEEDBACK_KIND = 'va-feedback';
   var VA_TOUCHES_KIND = 'va-touch-times';
   var VA_TIMING_TOLERANCE_S = 0.15;
+  var VA_TIME_CHANGE_EPS = 0.001;
   var VA_HEX64 = /^[0-9a-f]{64}$/;
   var VA_FORBIDDEN_KEYS = ['grade', 'action', 'outcome', 'zone', 'coordinates', 'quality'];
   var VA_DELETE_REASONS = [
@@ -917,6 +918,7 @@
   function gotoRally(idx) {
     var set = currentSet();
     if (!set) return;
+    if (gradingActive() && idx > analysis.cursor && !vaCanAdvance()) return;
     saveCursor();
     if (idx >= set.rallies.length) {
       // Past the last segmented rally: leave grading, ready to append new ones.
@@ -930,7 +932,10 @@
     loadCursor(Math.max(0, idx));
   }
 
-  function nextRally() { if (analysis) gotoRally((gradingActive() ? analysis.cursor : -1) + 1); }
+  function nextRally() {
+    if (!analysis || !vaCanAdvance()) return;
+    gotoRally((gradingActive() ? analysis.cursor : -1) + 1);
+  }
   function prevRally() { if (gradingActive() && analysis.cursor > 0) gotoRally(analysis.cursor - 1); }
   function startReplay() { loadCursor(0); }
 
@@ -1007,6 +1012,7 @@
 
   function sendRally() {
     if (!analysis) return;
+    if (!vaCanAdvance()) return;
     if (gradingActive()) { nextRally(); return; }   // save-in-place + seek to next rally
     var e = analysis.entry;
     if (!e.tokens.length && !e.outcome && e.start == null) return;   // need plays, an outcome, or a marked segment
@@ -1175,6 +1181,47 @@
     return (analysis.entry && analysis.entry.va) ? analysis.entry.va : null;
   }
 
+  function vaPendingCount(va) {
+    if (!va || va.status === 'ignored') return 0;
+    var pending = 0;
+    (va.items || []).forEach(function (it) {
+      if (it.decision === null) pending += 1;
+    });
+    return pending;
+  }
+
+  function vaIsEditAgainstOriginal(item) {
+    if (!item || !item.original) return false;
+    var orig = item.original;
+    if (item.team !== orig.team) return true;
+    if (orig.jersey != null && item.jersey !== orig.jersey) return true;
+    var dt = Math.abs(item.t - orig.t);
+    return orig.needs_review ? (dt > VA_TIMING_TOLERANCE_S) : (dt > VA_TIME_CHANGE_EPS);
+  }
+
+  function vaClearPendingNotice() {
+    if (vaNotice && vaNotice.code === 'pending-va') vaNotice = null;
+  }
+
+  function vaCanAdvance() {
+    var va = vaActiveVa();
+    var pending = vaPendingCount(va);
+    if (pending <= 0) {
+      vaClearPendingNotice();
+      return true;
+    }
+    vaNotice = {
+      kind: 'error',
+      code: 'pending-va',
+      lines: [
+        'Quedan ' + pending + ' sugerencia(s) sin resolver en este rally. ' +
+        'Confírmalas, edítalas, elimínalas o ignora las sugerencias antes de avanzar.'
+      ]
+    };
+    renderVaBanner();
+    return false;
+  }
+
   function vaCopyOriginal(orig) {
     return {
       t: orig.t,
@@ -1251,6 +1298,23 @@
 
   function renderVaToolbar() {
     var status = byId('analysis-va-status');
+    var ignoreSetBtn = byId('analysis-ignore-set-va');
+    var set = currentSet();
+    var setVaRallies = set
+      ? set.rallies.filter(function (r) { return !!r.va; })
+      : [];
+    if (ignoreSetBtn) {
+      if (!setVaRallies.length) {
+        ignoreSetBtn.hidden = true;
+      } else {
+        var allIgnored = setVaRallies.every(function (r) { return r.va.status === 'ignored'; });
+        ignoreSetBtn.hidden = false;
+        ignoreSetBtn.setAttribute('data-va-action', allIgnored ? 'unignore-set' : 'ignore-set');
+        ignoreSetBtn.textContent = allIgnored
+          ? 'Restaurar sugerencias del set'
+          : 'Ignorar sugerencias del set';
+      }
+    }
     if (!status) return;
     var meta = analysis && analysis.vaMeta;
     if (!meta) {
@@ -1542,22 +1606,35 @@
       // Time-only nudge on a flagged touch never confirms identity.
       item.nudged_only = true;
     } else if (item.decision !== 'add' && item.original) {
-      var orig = item.original;
-      var changed = item.team !== orig.team ||
-        (orig.jersey != null && item.jersey !== orig.jersey) ||
-        Math.abs(item.t - orig.t) > VA_TIMING_TOLERANCE_S;
-      if (changed) item.decision = 'edit';
+      if (vaIsEditAgainstOriginal(item)) item.decision = 'edit';
       else if (item.decision === 'edit') item.decision = 'confirm';
     }
     return true;
   }
 
   function vaHandleAction(action, el) {
+    if (action === 'ignore-set' || action === 'unignore-set') {
+      var targetSet = currentSet();
+      if (!targetSet) return;
+      var nextStatus = action === 'ignore-set' ? 'ignored' : 'reviewed';
+      targetSet.rallies.forEach(function (r) {
+        if (r.va) r.va.status = nextStatus;
+      });
+      if (nextStatus === 'ignored') {
+        vaResetTransient();
+        vaClearPendingNotice();
+      }
+      saveDraftNow();
+      renderAnalysis();
+      vaRenderReview();
+      return;
+    }
     var va = vaActiveVa();
     if (!va) return;
     if (action === 'ignore') {
       va.status = 'ignored';
       vaResetTransient();
+      vaClearPendingNotice();
       saveDraftNow();
       renderAnalysis();
       return;
@@ -1576,6 +1653,7 @@
           it.nudged_only = false;
         }
       });
+      if (vaPendingCount(va) === 0) vaClearPendingNotice();
       saveDraftNow();
       renderAnalysis();
       return;
@@ -1678,18 +1756,16 @@
         renderVaStrip();
         return;
       }
-      var orig = item.original;
       item.nudged_only = false;
       vaEditorError = '';
       if (item.decision === 'add') {
         item.decision = 'add';
-      } else if (orig && (orig.team !== 'own' ||
-          (orig.jersey != null && item.jersey !== orig.jersey) ||
-          Math.abs(item.t - orig.t) > VA_TIMING_TOLERANCE_S)) {
+      } else if (vaIsEditAgainstOriginal(item)) {
         item.decision = 'edit';
       } else {
         item.decision = 'confirm';
       }
+      if (vaPendingCount(va) === 0) vaClearPendingNotice();
       saveDraftNow();
       renderAnalysis();
       return;
@@ -1708,6 +1784,7 @@
         item.nudged_only = false;
         vaEditorError = '';
       }
+      if (vaPendingCount(va) === 0) vaClearPendingNotice();
       saveDraftNow();
       renderAnalysis();
       return;
@@ -1749,13 +1826,12 @@
     vaEditorError = '';
     if (item.decision === 'add') {
       item.decision = 'add';
-    } else if (item.original && (item.original.team !== 'own' ||
-        (item.original.jersey != null && item.original.jersey !== jersey) ||
-        Math.abs(item.t - item.original.t) > VA_TIMING_TOLERANCE_S)) {
+    } else if (vaIsEditAgainstOriginal(item)) {
       item.decision = 'edit';
     } else {
       item.decision = 'confirm';
     }
+    if (vaPendingCount(va) === 0) vaClearPendingNotice();
     saveDraftNow();
     renderAnalysis();
   }
@@ -2054,10 +2130,7 @@
             return;
           }
           var orig = it.original;
-          var isEdit = it.decision === 'edit' ||
-            it.team !== orig.team ||
-            (orig.jersey != null && it.jersey !== orig.jersey) ||
-            Math.abs(it.t - orig.t) > VA_TIMING_TOLERANCE_S;
+          var isEdit = it.decision === 'edit' || vaIsEditAgainstOriginal(it);
           var obj = {
             op: isEdit ? 'edit' : 'confirm',
             contact_id: it.contact_id,
@@ -2132,6 +2205,7 @@
         }
         if (!aligned) return;
         outRallies.push({
+          rally_id: va.rally_id,
           rally_index: va.rally_index,
           window: va.window,
           run_window: va.run_window,
@@ -2361,7 +2435,15 @@
     if (k.length === 1 && k >= '0' && k <= '9') { playerDigit(k); e.preventDefault(); return; }
     if (k.length === 1 && 'SREADB'.indexOf(k.toUpperCase()) !== -1) { selectAction(k.toUpperCase()); e.preventDefault(); return; }
     if (k === '#' || k === '+' || k === '!' || k === '-') { selectGrade(k); e.preventDefault(); return; }
-    if (k === 'Enter') { sendRally(); e.preventDefault(); return; }
+    if (k === 'Enter') {
+      if (tag === 'button' || tag === 'a' ||
+          (e.target && e.target.closest && e.target.closest('button, a, [role="button"]'))) {
+        return;
+      }
+      sendRally();
+      e.preventDefault();
+      return;
+    }
     if (k === 'Backspace') { undoToken(); e.preventDefault(); return; }
   }
 

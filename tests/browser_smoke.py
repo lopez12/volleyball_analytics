@@ -505,22 +505,24 @@ window.addEventListener('load', function () {
         )
         (va_ds / 'matches' / '01_rival.txt').write_text(
             '@set: 2-1\n@youtube: https://youtu.be/abcdefghijk\n'
-            '@won @t:10-18\n@lost @t:25-32\n@won @t:40-48\n',
+            '@won @t:10-18\n@lost @t:25-32\n@won @t:40-48\n'
+            '---\n@set: 1-1\n@youtube: https://youtu.be/abcdefghijk\n'
+            '@won @t:10-16\n@lost @t:20-26\n',
             encoding='utf-8',
         )
         va_rallies = root / 'va_rallies'
         va_rallies.mkdir()
 
-        def _va_doc(ridx, rw, contacts):
+        def _va_doc(ridx, rw, contacts, set_index=1):
             return {
                 'schema_version': 1,
                 'dataset': 'test/test',
                 'match_file': '01_rival',
-                'set_index': 1,
-                'video': {'file': 'set1.mp4', 'fps': 30.0, 'width': 1280, 'height': 720},
+                'set_index': set_index,
+                'video': {'file': f'set{set_index}.mp4', 'fps': 30.0, 'width': 1280, 'height': 720},
                 'generator': {'name': 'video_ai.phase1', 'version': '0.4.0', 'config_sha': 'cfg1'},
                 'review_threshold': 0.6,
-                'rally': {'rally_id': f'01_rival:s1-r{ridx}', 'run_window': rw},
+                'rally': {'rally_id': f'01_rival:s{set_index}-r{ridx}', 'run_window': rw},
                 'contacts': contacts,
             }
 
@@ -663,6 +665,33 @@ window.addEventListener('load', function () {
             ),
             encoding='utf-8',
         )
+        for s2_ridx, s2_rw, s2_t in ((1, [8.0, 18.0], 12.0), (2, [18.0, 28.0], 22.0)):
+            (va_rallies / f's2-r{s2_ridx}.contacts.json').write_text(
+                json.dumps(
+                    _va_doc(
+                        s2_ridx,
+                        s2_rw,
+                        [
+                            {
+                                'id': 1,
+                                't': s2_t,
+                                'frame': round(s2_t * 30),
+                                'team': 'own',
+                                'jersey': '7',
+                                'confidence': 0.9,
+                                'contact_confidence': 0.9,
+                                'id_confidence': 0.9,
+                                'track_id': 1,
+                                'source': 'model',
+                                'needs_review': False,
+                                'review_reasons': [],
+                            }
+                        ],
+                        set_index=2,
+                    )
+                ),
+                encoding='utf-8',
+            )
         # Run video_ai in a subprocess so browser_smoke.py stays free of direct video_ai imports
         # (enforced by tests/test_video_ai_layering.py).
         va_export_code = (
@@ -1183,8 +1212,9 @@ next();
                         't_issues = validate_touches(t_doc)\n'
                         'assert not has_errors(t_issues), f"touches: {t_issues}"\n'
                         'r1 = t_doc["sets"][0]["rallies"][0]\n'
+                        'assert r1["rally_id"] == "01_rival:s1-r1", r1\n'
                         'assert r1["tokens"] == ["2S+", "5R!", "12E#", "7A#"], r1\n'
-                        'assert r1["t"] == [10.5, 12.1, 14.5, 16.0], r1\n'
+                        'assert r1["t"] == [10.6, 12.1, 14.5, 16.0], r1\n'
                         'fb_issues = validate_feedback(fb_doc, teams_dir=teams)\n'
                         'assert not has_errors(fb_issues), f"feedback: {fb_issues}"\n'
                         's = import_feedback(\n'
@@ -1194,7 +1224,7 @@ next();
                         'assert (\n'
                         '    s["rallies_reviewed"], s["rallies_ignored"], s["confirmed"],\n'
                         '    s["edited"], s["deleted"], s["added"],\n'
-                        ') == (1, 1, 2, 1, 1, 1), s\n'
+                        ') == (1, 3, 1, 2, 1, 1), s\n'
                         'merged, mi = load_contacts(\n'
                         '    rallies / "s1-r1.contacts.json",\n'
                         '    use_corrections=True, teams_dir=teams,\n'
@@ -1202,7 +1232,10 @@ next();
                         'assert merged is not None and not has_errors(mi), mi\n'
                         'seq = [(c["jersey"], c["t"]) for c in merged["contacts"] '
                         'if c["team"] == "own"]\n'
-                        'assert seq == [("2", 10.5), ("5", 12.1), ("12", 14.5), ("7", 16.0)], seq\n'
+                        'assert seq == [("2", 10.6), ("5", 12.1), ("12", 14.5), ("7", 16.0)], seq\n'
+                        'lbl = json.loads(labels.read_text(encoding="utf-8"))\n'
+                        'c1_lbl = [r for r in lbl["contacts"] if r["contact_id"] == 1][0]\n'
+                        'assert c1_lbl["final_t"] == 10.6, c1_lbl\n'
                     )
                     subprocess.run(
                         [
