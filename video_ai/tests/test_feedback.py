@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from video_ai.common import ERROR, has_errors, read_json, write_json
-from video_ai.contacts import load_contacts
+from video_ai.contacts import corrections_path, load_contacts
 from video_ai.feedback import (
     DEFAULT_LABELS_DIR,
     format_feedback_summary,
@@ -480,3 +480,130 @@ def test_import_feedback_raises_on_invalid_manifest(tmp_path, teams_dir, dataset
             teams_dir=teams_dir,
             manifests_dir=manifests_dir,
         )
+
+
+def test_deleting_only_added_touch_clears_corrections_and_labels(tmp_path, teams_dir, dataset):
+    rallies_dir = tmp_path / 'rallies'
+    labels = tmp_path / 'labels.json'
+    c_path = rallies_dir / 's1-r1.contacts.json'
+    corr_path = corrections_path(c_path)
+    write_json(c_path, _sample_contacts(dataset))
+    sha = raw_file_sha256(c_path)
+
+    round1 = _feedback(dataset, sha)
+    round1['sets'][0]['rallies'][0]['decisions'] = [
+        {
+            'op': 'add',
+            'contact_id': None,
+            'final': {'t': 14.0, 'team': 'own', 'jersey': '7'},
+        }
+    ]
+    import_feedback(
+        round1,
+        rallies_dir=rallies_dir,
+        labels_path=labels,
+        teams_dir=teams_dir,
+        manifests_dir=tmp_path / 'no_manifests',
+    )
+    merged1, issues1 = load_contacts(c_path, use_corrections=True, teams_dir=teams_dir)
+    assert not has_errors(issues1)
+    assert 5 in [c['id'] for c in merged1['contacts']]
+
+    round2 = _feedback(dataset, sha)
+    round2['sets'][0]['rallies'][0]['corrections_sha256'] = raw_file_sha256(corr_path)
+    round2['sets'][0]['rallies'][0]['decisions'] = [
+        {
+            'op': 'delete',
+            'contact_id': 5,
+            'delete_reason': 'duplicate',
+            'original': {'t': 14.0, 'team': 'own', 'jersey': '7', 'needs_review': False},
+        }
+    ]
+    summary = import_feedback(
+        round2,
+        rallies_dir=rallies_dir,
+        labels_path=labels,
+        teams_dir=teams_dir,
+        manifests_dir=tmp_path / 'no_manifests',
+        force=True,
+    )
+    assert summary['deleted'] == 1
+    assert len(summary['written_corrections']) == 1
+    assert read_json(corr_path)['corrections'] == []
+    merged2, issues2 = load_contacts(c_path, use_corrections=True, teams_dir=teams_dir)
+    assert not has_errors(issues2)
+    assert [c['id'] for c in merged2['contacts']] == [1, 2, 3, 4]
+    assert read_json(labels)['contacts'] == []
+
+
+def test_partial_rereview_preserves_earlier_unflagged_confirmations(tmp_path, teams_dir, dataset):
+    rallies_dir = tmp_path / 'rallies'
+    labels = tmp_path / 'labels.json'
+    c_path = rallies_dir / 's1-r1.contacts.json'
+    corr_path = corrections_path(c_path)
+    write_json(c_path, _sample_contacts(dataset))
+    sha = raw_file_sha256(c_path)
+
+    round1 = _feedback(dataset, sha)
+    round1['sets'][0]['rallies'][0]['decisions'] = [
+        {
+            'op': 'confirm',
+            'contact_id': 1,
+            'original': {'t': 8.5, 'team': 'own', 'jersey': '2', 'needs_review': False},
+            'final': {'t': 8.5, 'team': 'own', 'jersey': '2'},
+        }
+    ]
+    import_feedback(
+        round1,
+        rallies_dir=rallies_dir,
+        labels_path=labels,
+        teams_dir=teams_dir,
+        manifests_dir=tmp_path / 'no_manifests',
+    )
+    assert [(r['contact_id'], r['op']) for r in read_json(labels)['contacts']] == [(1, 'confirm')]
+
+    round2 = _feedback(dataset, sha)
+    round2['sets'][0]['rallies'][0]['corrections_sha256'] = None
+    round2['sets'][0]['rallies'][0]['decisions'] = [
+        {
+            'op': 'edit',
+            'contact_id': 3,
+            'original': {'t': 12.0, 'team': 'own', 'jersey': '8', 'needs_review': True},
+            'final': {'t': 12.0, 'team': 'own', 'jersey': '12'},
+        }
+    ]
+    import_feedback(
+        round2,
+        rallies_dir=rallies_dir,
+        labels_path=labels,
+        teams_dir=teams_dir,
+        manifests_dir=tmp_path / 'no_manifests',
+        force=True,
+    )
+    assert [(r['contact_id'], r['op']) for r in read_json(labels)['contacts']] == [
+        (1, 'confirm'),
+        (3, 'edit'),
+    ]
+
+    round3 = _feedback(dataset, sha)
+    round3['sets'][0]['rallies'][0]['corrections_sha256'] = raw_file_sha256(corr_path)
+    round3['sets'][0]['rallies'][0]['decisions'] = [
+        {
+            'op': 'edit',
+            'contact_id': 1,
+            'original': {'t': 8.5, 'team': 'own', 'jersey': '2', 'needs_review': False},
+            'final': {'t': 8.5, 'team': 'own', 'jersey': '7'},
+        }
+    ]
+    import_feedback(
+        round3,
+        rallies_dir=rallies_dir,
+        labels_path=labels,
+        teams_dir=teams_dir,
+        manifests_dir=tmp_path / 'no_manifests',
+        force=True,
+    )
+    assert [(r['contact_id'], r['op']) for r in read_json(labels)['contacts']] == [
+        (1, 'edit'),
+        (3, 'edit'),
+    ]

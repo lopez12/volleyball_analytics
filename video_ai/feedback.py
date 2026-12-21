@@ -10,9 +10,6 @@ or player names), and reports acceptance and error-rate metrics on model predict
 """
 
 import copy
-import json
-import os
-import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -25,6 +22,7 @@ from video_ai.common import (
     is_number,
     load_roster,
     read_json,
+    write_json,
 )
 from video_ai.contacts import (
     SCHEMA_VERSION as CONTACTS_SCHEMA_VERSION,
@@ -55,20 +53,6 @@ def default_labels_path(dataset, match_file, labels_dir=None):
     """Return ``<labels_dir>/<dataset>/<match_file>.labels.json``."""
     base = Path(labels_dir) if labels_dir else DEFAULT_LABELS_DIR
     return base.joinpath(*dataset.split('/'), f'{match_file}.labels.json')
-
-
-def _write_json_atomic(path, data):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix='.part')
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-            f.write('\n')
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
 
 
 def _check_window(window, where, issues, required=True):
@@ -706,6 +690,22 @@ def import_feedback(
         if manifest is None or has_errors(m_issues):
             raise ValueError('\n'.join(format_issues(str(manifest_path), m_issues)))
 
+    existing_labels = None
+    prior_confirmed_by_rally = {}
+    if out_labels_path.is_file():
+        existing_labels = read_json(out_labels_path)
+        ex_issues = validate_labels(existing_labels, teams_dir=teams_dir)
+        if has_errors(ex_issues):
+            raise ValueError('\n'.join(format_issues(str(out_labels_path), ex_issues)))
+        for row in existing_labels['contacts']:
+            if (
+                row.get('op') == 'confirm'
+                and not row.get('was_flagged')
+                and row.get('contact_id') is not None
+            ):
+                key = (row['rally_id'], row['contacts_sha256'])
+                prior_confirmed_by_rally.setdefault(key, set()).add(row['contact_id'])
+
     pending_writes = []
     reviewed_rally_ids = set()
     new_label_rows = []
@@ -761,7 +761,7 @@ def import_feedback(
                     rally['rally_id'], raw_doc, merged_before, existing_corr, decisions, offset_s
                 )
             )
-            if composed:
+            if composed or corr_path.is_file():
                 corr_doc = {'schema_version': CONTACTS_SCHEMA_VERSION, 'corrections': composed}
                 merged, m_issues = apply_corrections(
                     raw_doc, corr_doc, corr_path.name, teams_dir=teams_dir
@@ -806,6 +806,9 @@ def import_feedback(
                         jersey_ok += int(final['jersey'] == orig.get('jersey'))
                         time_ok += int(abs(final['t'] - orig['t']) <= TIMING_TOLERANCE_S)
 
+            effective_confirmed = confirmed_unflagged_raw | prior_confirmed_by_rally.get(
+                (rally['rally_id'], rally['contacts_sha256']), set()
+            )
             new_label_rows.extend(
                 _rally_label_rows(
                     rally,
@@ -813,22 +816,20 @@ def import_feedback(
                     raw_doc,
                     by_raw_id,
                     surviving_adds,
-                    confirmed_unflagged_raw,
+                    effective_confirmed,
                     offset_s,
                 )
             )
 
-    kept_label_rows = []
-    if out_labels_path.is_file():
-        existing_labels = read_json(out_labels_path)
-        ex_issues = validate_labels(existing_labels, teams_dir=teams_dir)
-        if has_errors(ex_issues):
-            raise ValueError('\n'.join(format_issues(str(out_labels_path), ex_issues)))
-        kept_label_rows = [
+    kept_label_rows = (
+        []
+        if existing_labels is None
+        else [
             row
             for row in existing_labels['contacts']
             if row.get('rally_id') not in reviewed_rally_ids
         ]
+    )
     combined_rows = sorted(
         kept_label_rows + new_label_rows,
         key=lambda r: (
@@ -856,7 +857,7 @@ def import_feedback(
                 if target.exists():
                     raise FileExistsError(f'{target} already exists; pass --force to overwrite it')
         for target, payload in all_writes:
-            _write_json_atomic(target, payload)
+            write_json(target, payload)
 
     deleted_total = sum(deleted_reasons.values())
     return {
