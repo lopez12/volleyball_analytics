@@ -674,6 +674,45 @@ def cmd_validate_labels(args):
     return 0
 
 
+def cmd_eval_touch_review(args):
+    from video_ai.touch_review import (
+        TouchReviewError,
+        format_touch_review_report,
+        run_touch_review,
+        touch_review_csv,
+    )
+
+    if _refuse_overwrite(args.json, args.force) or _refuse_overwrite(args.csv, args.force):
+        return 1
+    try:
+        report = run_touch_review(
+            args.dataset,
+            args.match,
+            review_path=args.review,
+            work_dir=args.work_dir,
+            use_corrections=args.with_corrections,
+            manifests_dir=args.manifests_dir,
+        )
+    except (TouchReviewError, ValueError) as exc:
+        partial = getattr(exc, 'report', None)
+        if partial is not None:
+            for msg, token in partial['warnings']:
+                print(f'  [WARN] R15 {msg}' + (f' ({token})' if token else ''))
+            print(format_touch_review_report(partial), end='')
+        print(f'eval-touch-review: {exc}', file=sys.stderr)
+        return 1
+    for msg, token in report['warnings']:
+        print(f'  [WARN] R15 {msg}' + (f' ({token})' if token else ''))
+    print(format_touch_review_report(report), end='')
+    if args.json:
+        write_json(args.json, report)
+        print(f'wrote {args.json}')
+    if args.csv:
+        _write_text(args.csv, touch_review_csv(report), args.force)
+        print(f'wrote {args.csv}')
+    return 0
+
+
 def build_parser():
     """Return the argparse parser for every command."""
     parser = argparse.ArgumentParser(
@@ -917,6 +956,25 @@ def build_parser():
         'path', nargs='?', default=None, help='file or folder (default: video_ai/labels)'
     )
     p.set_defaults(func=cmd_validate_labels)
+
+    p = sub.add_parser(
+        'eval-touch-review',
+        help='score Phase 1 contacts against human touch marks (.touch-review.json, #72)',
+    )
+    p.add_argument('--dataset', required=True, help='e.g. nova/atlas-chapalita-cup-2026')
+    p.add_argument('--match', required=True, help='log name without .txt, e.g. 03_arcano')
+    p.add_argument('--review', help='default: teams/<dataset>/video/<match>.touch-review.json')
+    p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.add_argument('--manifests-dir', default=str(MANIFESTS_DIR))
+    p.add_argument(
+        '--with-corrections',
+        action='store_true',
+        help='merge *.corrections.json (default: score the raw model output)',
+    )
+    p.add_argument('--json', help='also write the full report as JSON')
+    p.add_argument('--csv', help='also write one row per event (prediction set "all") as CSV')
+    p.add_argument('--force', action='store_true', help='overwrite existing --json/--csv files')
+    p.set_defaults(func=cmd_eval_touch_review)
     return parser
 
 
