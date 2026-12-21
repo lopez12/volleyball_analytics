@@ -1434,8 +1434,8 @@ next();
                     assert tr_doc['match_file'] == '01_rival', tr_doc
                     assert tr_doc['sets'][0]['fps'] is None, tr_doc
                     assert tr_doc['sets'][0]['t_offset_s'] == 0, tr_doc
-                    rr1, rr2, rr3 = tr_doc['sets'][0]['rallies']
-                    assert rr1['status'] == 'complete', rr1
+                    rr1, rr3, rr4 = tr_doc['sets'][0]['rallies']
+                    assert rr1['rally_index'] == 1 and rr1['status'] == 'complete', rr1
                     assert rr1['own'] == [
                         {'t': 11.5},
                         {'t': None, 'skip': 'log_mismatch'},
@@ -1443,11 +1443,18 @@ next();
                     ], rr1
                     assert rr1['rival'] == [{'t': 12.2}], rr1
                     assert rr1['own_extra'] == [{'t': 13.0}], rr1
-                    assert rr2['status'] == 'partial', rr2
-                    assert rr2['own'] == [{'t': 26.0}, {'t': None}, {'t': None}], rr2
-                    assert rr3['status'] == 'complete' and rr3['tokens'] == [], rr3
-                    assert rr3['rival'] == [{'t': 41.2}], rr3
-                    assert rr3['note'] == 'saque rival a la red', rr3
+                    assert rr3['rally_index'] == 3 and rr3['status'] == 'partial', rr3
+                    assert rr3['own'] == [{'t': 26.0}, {'t': None}, {'t': None}], rr3
+                    assert rr4['rally_index'] == 4 and rr4['status'] == 'complete', rr4
+                    assert rr4['tokens'] == [], rr4
+                    assert rr4['rival'] == [{'t': 41.2}], rr4
+                    assert rr4['note'] == 'saque rival a la red', rr4
+                    s2 = tr_doc['sets'][1]
+                    assert s2['set_index'] == 2 and s2['t_offset_s'] == 2, s2
+                    assert s2['fps'] == 30, s2
+                    assert s2['rallies'][0]['rally_index'] == 1, s2
+                    assert s2['rallies'][0]['status'] == 'complete', s2
+                    assert s2['rallies'][0]['own'] == [{'t': 11}], s2
                     tr_ds = root / 'tr_ds'
                     (tr_ds / 'matches').mkdir(parents=True)
                     (tr_ds / 'video').mkdir(parents=True)
@@ -1455,8 +1462,13 @@ next();
                     tr_txt.write_text(
                         '@set: 2-1\n@youtube: https://youtu.be/abcdefghijk\n'
                         '7S+ 12E# 5A# @won @t:10-18\n'
+                        '7S+ @won\n'
                         '7R+ 12E+ 8A- @lost @t:25-32\n'
-                        '@won:se @t:40-44\n',
+                        '@won:se @t:40-44\n'
+                        '---\n'
+                        '@set: 1-0\n@youtube: https://youtu.be/abcdefghijk\n'
+                        '7S+ @won @t:10-15\n'
+                        '12S+ @won @t:25\n',
                         encoding='utf-8',
                     )
                     (tr_ds / 'video' / '01_rival.touch-review.json').write_text(
