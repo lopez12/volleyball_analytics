@@ -57,6 +57,7 @@
         <input type="file" id="lg-import-file" accept=".txt,text/plain" hidden>
         <input type="file" id="lg-import-suggestions" accept=".json,application/json" hidden>
         <input type="file" id="lg-local-video-input" accept="video/*" hidden>
+        <input type="file" id="lg-import-touch-review" accept=".json,application/json" hidden>
       </div>
 
       <section class="lg-panel" aria-labelledby="drafts-title">
@@ -195,6 +196,7 @@
             <div id="analysis-replay" class="lg-replay" hidden></div>
             <div id="analysis-va-strip" class="lg-va-strip" hidden></div>
             <div id="analysis-landing-panel" class="lg-landing-panel" hidden></div>
+            <div id="analysis-touch-review-panel" class="lg-tr-panel" hidden></div>
             <ol id="analysis-rallies" class="lg-rally-list"></ol>
           </section>
         </div>
@@ -280,6 +282,7 @@
 
       <p id="review-va-summary" class="lg-va-summary" aria-live="polite" hidden></p>
       <p id="review-landings-summary" class="lg-va-summary" aria-live="polite" hidden></p>
+      <p id="review-tr-summary" class="lg-va-summary" aria-live="polite" hidden></p>
       <div id="review-va-banner" class="lg-notice lg-va-banner" role="alert" hidden></div>
 
       <div class="lg-review-actions">
@@ -289,6 +292,8 @@
         <button type="button" id="review-export-touches" class="btn-primary lg-action-btn" hidden>⬇ Exportar touches.json</button>
         <button type="button" id="review-export-feedback" class="btn-primary lg-action-btn" hidden>⬇ Exportar feedback.json</button>
         <button type="button" id="review-export-landings" class="btn-primary lg-action-btn" hidden>⬇ Exportar landings.json</button>
+        <button type="button" id="review-import-touch-review" class="lg-btn-ghost lg-action-btn">👆 Importar touch-review.json</button>
+        <button type="button" id="review-export-touch-review" class="btn-primary lg-action-btn" hidden>⬇ Exportar touch-review.json</button>
         <button type="button" class="btn-success lg-action-btn" disabled title="Disponible próximamente">📤 Enviar para revisión</button>
       </div>
     </section>

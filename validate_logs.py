@@ -38,6 +38,12 @@ Rules:
     R13 (WARN) ``.landings.json`` sidecar - optional ``video/<match>.landings.json``
                                            schema, required-by-kind, bounds,
                                            rally-index and 100 KB budget check.
+    R15 (WARN) ``.touch-review.json`` sidecar - optional
+                                           ``video/<match>.touch-review.json``
+                                           human contact-time review: schema,
+                                           token snapshot (stale), positional
+                                           own marks, time order and window,
+                                           forbidden fields and 200 KB budget.
 Grammar is imported from ``analytics.py`` (single source of truth); it is never
 re-hard-coded here.
 
@@ -68,11 +74,14 @@ from analytics import (
     _parse_timestamp_token,
     landings_sidecar_path,
     load_landings_sidecar,
+    load_touch_review_sidecar,
     load_touches_sidecar,
     parse_log,
+    touch_review_sidecar_path,
     touches_sidecar_path,
     validate_and_align_touches,
     validate_landings_sidecar,
+    validate_touch_review_sidecar,
 )
 
 TEAMS_ROOT = Path('teams')
@@ -438,12 +447,28 @@ def validate_file(txt_path, roster):
             for msg, token in l_warnings:
                 issues.append((0, WARN, 'R13', msg, token))
 
+    # R15 - optional sibling video/<stem>.touch-review.json (human contact times, WARN only).
+    tr_sidecar = touch_review_sidecar_path(txt_path)
+    if tr_sidecar.is_file():
+        review_doc, load_warnings = load_touch_review_sidecar(tr_sidecar)
+        for msg in load_warnings:
+            issues.append((0, WARN, 'R15', msg, tr_sidecar.name))
+        if review_doc is not None:
+            if replay is None:
+                replay = parse_log(text)['replay']
+            _, tr_warnings = validate_touch_review_sidecar(
+                replay, review_doc, expected_match_file=txt_path.stem
+            )
+            for msg, token in tr_warnings:
+                issues.append((0, WARN, 'R15', msg, token))
+
     return issues
 
 
 _SIDECAR_SPECS = (
     ('.touches.json', 'R12', 'touches'),
     ('.landings.json', 'R13', 'landings'),
+    ('.touch-review.json', 'R15', 'touch review'),
 )
 
 

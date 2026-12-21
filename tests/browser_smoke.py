@@ -819,6 +819,12 @@ window.addEventListener('load', function () {
             .replace('src="watch.html"', 'src="logger/index.html?landings=1"'),
             encoding='utf-8',
         )
+        (root / 'logger-touchreview-mobile.html').write_text(
+            (root / 'mobile.html')
+            .read_text(encoding='utf-8')
+            .replace('src="watch.html"', 'src="logger/index.html?touchreview=1"'),
+            encoding='utf-8',
+        )
         (root / 'layout-matrix.html').write_text(
             """<!DOCTYPE html><html><meta charset="utf-8"><title>Responsive matrix</title>
 <body><p id="browser-smoke-result">RUNNING</p><pre id="measurements"></pre>
@@ -1221,6 +1227,17 @@ next();
                     '<p id="browser-smoke-result">PASS</p>',
                 ),
                 ('logger-landings-mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                ('logger/index.html?touchreview=1', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                (
+                    'logger/index.html?touchreview=1&theme=dark',
+                    1440,
+                    '<p id="browser-smoke-result">PASS</p>',
+                ),
+                (
+                    'logger-touchreview-mobile.html',
+                    1440,
+                    '<p id="browser-smoke-result">PASS</p>',
+                ),
                 ('layout-matrix.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
             ):
                 url = f'http://127.0.0.1:{server.server_port}/{path}'
@@ -1400,6 +1417,67 @@ next();
                     r13_issues = [it for it in issues if it[2] == 'R13']
                     assert not r13_issues, f'Unexpected R13 warnings: {r13_issues}'
                     print('PASS: landings browser JS -> Python R13 validation round-trip.')
+                if path == 'logger/index.html?touchreview=1':
+                    import html as _html
+
+                    import validate_logs as _vl
+
+                    tr_match = re.search(
+                        r'<pre id="touch-review-export-json">(.*?)</pre>', result.stdout, re.S
+                    )
+                    if not tr_match:
+                        raise SystemExit('Touch-review logger test did not dump JSON export.')
+                    tr_text = _html.unescape(tr_match.group(1))
+                    tr_doc = json.loads(tr_text)
+                    assert tr_doc['kind'] == 'va-touch-review', tr_doc
+                    assert tr_doc['schema_version'] == 1, tr_doc
+                    assert tr_doc['match_file'] == '01_rival', tr_doc
+                    assert tr_doc['sets'][0]['fps'] is None, tr_doc
+                    assert tr_doc['sets'][0]['t_offset_s'] == 0, tr_doc
+                    rr1, rr3, rr4 = tr_doc['sets'][0]['rallies']
+                    assert rr1['rally_index'] == 1 and rr1['status'] == 'complete', rr1
+                    assert rr1['own'] == [
+                        {'t': 11.5},
+                        {'t': None, 'skip': 'log_mismatch'},
+                        {'t': 14.5},
+                    ], rr1
+                    assert rr1['rival'] == [{'t': 12.2}], rr1
+                    assert rr1['own_extra'] == [{'t': 13.0}], rr1
+                    assert rr3['rally_index'] == 3 and rr3['status'] == 'partial', rr3
+                    assert rr3['own'] == [{'t': 26.0}, {'t': None}, {'t': None}], rr3
+                    assert rr4['rally_index'] == 4 and rr4['status'] == 'complete', rr4
+                    assert rr4['tokens'] == [], rr4
+                    assert rr4['rival'] == [{'t': 41.2}], rr4
+                    assert rr4['note'] == 'saque rival a la red', rr4
+                    s2 = tr_doc['sets'][1]
+                    assert s2['set_index'] == 2 and s2['t_offset_s'] == 2, s2
+                    assert s2['fps'] == 30, s2
+                    assert s2['rallies'][0]['rally_index'] == 1, s2
+                    assert s2['rallies'][0]['status'] == 'complete', s2
+                    assert s2['rallies'][0]['own'] == [{'t': 11}], s2
+                    tr_ds = root / 'tr_ds'
+                    (tr_ds / 'matches').mkdir(parents=True)
+                    (tr_ds / 'video').mkdir(parents=True)
+                    tr_txt = tr_ds / 'matches' / '01_rival.txt'
+                    tr_txt.write_text(
+                        '@set: 2-1\n@youtube: https://youtu.be/abcdefghijk\n'
+                        '7S+ 12E# 5A# @won @t:10-18\n'
+                        '7S+ @won\n'
+                        '7R+ 12E+ 8A- @lost @t:25-32\n'
+                        '@won:se @t:40-44\n'
+                        '---\n'
+                        '@set: 1-0\n@youtube: https://youtu.be/abcdefghijk\n'
+                        '7S+ @won @t:10-15\n'
+                        '12S+ @won @t:25\n',
+                        encoding='utf-8',
+                    )
+                    (tr_ds / 'video' / '01_rival.touch-review.json').write_text(
+                        tr_text, encoding='utf-8'
+                    )
+                    tr_issues = _vl.validate_file(tr_txt, {'5', '7', '8', '12'})
+                    r15_issues = [it for it in tr_issues if it[2] == 'R15']
+                    assert not r15_issues, f'Unexpected R15 warnings: {r15_issues}'
+                    print('PASS: touch-review browser JS -> Python R15 validation round-trip.')
                 if path == 'layout-matrix.html':
                     print('PASS: responsive matrix, 170 view/viewport/theme combinations.')
                 actual = re.search(r'data-test-viewport="(\d+)"', result.stdout)
