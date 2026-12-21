@@ -499,7 +499,8 @@ python -m video_ai validate-labels video_ai/labels
 The Match Logger's touch-marking mode exports `teams/<dataset>/video/<match>.touch-review.json`
 (`kind: "va-touch-review"`, `schema_version: 1`, R15 in `validate_logs.py`): for each reviewed
 rally, the time of every logged own touch (`own[i]` is the contact of `tokens[i]`), own contacts
-missing from the log (`own_extra`) and rival contacts, all in the `@t:` time base.
+missing from the log (`own_extra`) and rival contacts, all in the `@t:` / YouTube time base
+(a local video time is `t_local = t_youtube + t_offset_s`).
 `eval-touch-review` scores the Phase 1 detector against those marks. It needs only the standard
 library.
 
@@ -510,15 +511,21 @@ python -m video_ai eval-touch-review --dataset nova/atlas-chapalita-cup-2026 --m
 ```
 
 - **Inputs.** The sidecar (default beside the log; `--review` overrides it) is loaded and
-  validated against the log; its R15 warnings are printed and only valid rallies are used. The
-  detector output is `<work>/<dataset>/<match>/rallies/<sN-rM>.contacts.json` (`--work-dir`),
+  validated against the log; its R15 warnings are printed and only valid rallies are used. A
+  sidecar whose `match_file` is not `--match`, or whose non-null `dataset` is not `--dataset`, is
+  refused (exit 1). The detector output is
+  `<work>/<dataset>/<match>/rallies/<sN-rM>.contacts.json` (`--work-dir`),
   **without** corrections by default (the goal is tuning the raw model); `--with-corrections`
-  merges `*.corrections.json`. A rally without a contacts file is listed as `no detector output`.
-  Contact times are converted to the log time base with the manifest's `t_offset_s`
-  (`t - offset`); a set whose sidecar `t_offset_s` differs from the manifest's is skipped with a
-  message.
+  merges `*.corrections.json`. A rally without a contacts file is listed as `no detector output`;
+  an unreadable one, or one whose `dataset`, `match_file`, `set_index` or `rally.rally_id` is not
+  that rally's, is listed under `contacts errors`. Contact times are converted to the log time
+  base with the `t_offset_s` of the match manifest under `--manifests-dir` (0 when there is no
+  manifest or set entry): `t_youtube = t_local - t_offset_s`. A set whose sidecar `t_offset_s`
+  differs from that value is skipped with a message.
 - **Buckets.** Only *clean* rallies are scored: `status: "complete"` and no skipped own token.
-  Complete rallies with skips are counted and listed, partial rallies are only listed.
+  Complete rallies with skips are counted and listed, partial rallies are only listed. A clean
+  rally with neither an `@t:` timestamp nor any mark has no scoring window and is listed as
+  `no_window`.
 - **Window and prediction sets.** Per rally, predictions are scored inside
   `[min(@t: start, first mark) - 0.30 s, max(@t: end, last mark) + 0.30 s]`. Two prediction
   sets are reported: `all` (every contact) and `court` (what the court view draws:
@@ -528,33 +535,36 @@ python -m video_ai eval-touch-review --dataset nova/atlas-chapalita-cup-2026 --m
   `correct` (matched, same team), `wrong_team` (matched, other team; `unknown` is broken out) or
   `missed`, and every unmatched prediction is a `false_detection`.
 - **Metrics** (`all` and `court`, over all scored rallies): detection precision / recall / F1
-  per tolerance; per-team recall (matched human contacts of the team / human contacts of the
-  team) and precision (predictions of the team matched to a human contact of the same team /
-  predictions of the team); team accuracy over matched pairs; own jersey committed accuracy,
+  per tolerance; per-team `recall` (human contacts of the team matched to a prediction of the
+  same team / human contacts of the team), `detection_recall` (team-agnostic: human contacts of
+  the team matched to any prediction / human contacts of the team) and `precision` (predictions
+  of the team matched to a human contact of the same team / predictions of the team); team accuracy over matched pairs; own jersey committed accuracy,
   top-1 accuracy and abstain rate (matched own contacts with a numbered token and an own
   prediction); timing median and p90 `|dt|`, mean signed `dt` (prediction - human, the bias)
   and the median in frames when the sidecar records `fps`; and, per rally,
-  `own_count_equal_share` (predicted own count equals marked own + extra) and
+  `own_count_equal_share` (predicted own count equals the marked `own` + `own_extra` count) and
   `order_alignment_correct_share` (counts equal **and** the i-th predicted own contact matched
   the i-th human own contact), i.e. how often count-only alignment would label correctly.
 - **Outputs.** A text report on stdout; `--json` writes the full report (including the per-event
   rows for both prediction sets); `--csv` writes one row per event of the `all` set with
   `rally_id,set,rally,event,team_human,team_pred,t_human,t_pred,dt,category,token,jersey_pred`
   (`event` is `own`, `own_extra`, `rival` or `prediction`). Existing `--json`/`--csv` files are
-  not overwritten without `--force`. The exit code is 1 when the sidecar is missing or unusable,
-  the manifest is invalid, or no rally could be scored.
+  not overwritten without `--force`, and `--json` and `--csv` must name different files. The
+  exit code is 1 when the sidecar is missing, unusable or for another match/dataset, the
+  manifest is invalid, an output file cannot be written, or no rally could be scored.
 
 Example (synthetic test data):
 
 ```text
 eval-touch-review demo/cup 01_alpha (raw model)
-rallies: 6 valid; clean 4 (scored 3, no detector output 1, contacts errors 0), complete with skips 1, partial 1
+review: teams/demo/cup/video/01_alpha.touch-review.json
+rallies: 6 valid; clean 4 (scored 3, no detector output 1, contacts errors 0, no window 0), complete with skips 1, partial 1
 [all] 3 rallies, 11 human contacts, 11 predictions
   tol 0.05s: P 0.818  R 0.818  F1 0.818  (tp 9, fp 2, fn 2)
   tol 0.15s: P 0.909  R 0.909  F1 0.909  (tp 10, fp 1, fn 1)
   tol 0.30s: P 0.909  R 0.909  F1 0.909  (tp 10, fp 1, fn 1)
   categories @0.15s: correct 6, wrong team 4 (unknown 1), false detection 1, missed 1
-  teams: own recall 1.000 precision 0.857; opponent recall 0.500 precision 0.000; team accuracy 0.600; unknown predictions 1
+  teams: own recall 0.667 (detected 1.000) precision 0.857; opponent recall 0.000 (detected 0.500) precision 0.000; team accuracy 0.600; unknown predictions 1
   own jersey (n=5): committed 1.000 top-1 1.000 abstain 0.000
   timing: median |dt| 0.010s (0.3 frames), p90 0.050s, bias 0.014s
   rallies: own count equal 0.667, order alignment correct 0.333

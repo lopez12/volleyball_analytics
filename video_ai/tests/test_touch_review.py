@@ -13,12 +13,15 @@ from video_ai import cli
 from video_ai.common import write_json
 from video_ai.compare import rally_contacts_path
 from video_ai.contacts import corrections_path
+from video_ai.manifest import default_manifest_path, init_manifest
 from video_ai.touch_review import (
     CSV_COLUMNS,
     TouchReviewError,
     court_contact,
     evaluate_touch_review,
+    format_touch_review_report,
     human_events,
+    manifest_offsets,
     run_touch_review,
     scoring_window,
     touch_review_csv,
@@ -273,8 +276,10 @@ def test_buckets_and_categories(setup):
     assert m['detection']['0.15']['tp'] == 10
     assert m['detection']['0.15']['precision'] == round(10 / 11, 4)
     assert m['teams']['team_accuracy'] == 0.6
-    # own: r1 1/1, r2 4/4, r3 4/4 matched; opponent: r2 1/1, r3 0/1.
-    assert m['teams']['recall'] == {'own': 1.0, 'opponent': 0.5}
+    # Team-agnostic: own r1 1/1, r2 4/4, r3 4/4 matched; opponent: r2 1/1, r3 0/1.
+    assert m['teams']['detection_recall'] == {'own': 1.0, 'opponent': 0.5}
+    # Team-correct: own matched as own 1 + 3 + 2 of 9; no rival touch predicted opponent.
+    assert m['teams']['recall'] == {'own': round(6 / 9, 4), 'opponent': 0.0}
     # own predictions: r1 1, r2 4, r3 2 -> matched same team 1 + 3 + 2.
     assert m['teams']['precision']['own'] == round(6 / 7, 4)
     assert m['teams']['precision']['opponent'] == 0.0
@@ -462,3 +467,265 @@ def test_review_doc_is_not_mutated(setup):
     snapshot = copy.deepcopy(review)
     _evaluate(review, {})
     assert review == snapshot
+
+
+def _evaluate_with(review, docs, log=None, offsets=None, match_file=MATCH, dataset=None):
+    replay = parse_log(log or setup_log())['replay']
+    return evaluate_touch_review(
+        review,
+        replay,
+        lambda s, r: (docs.get((s, r)), None),
+        offsets or {},
+        match_file,
+        dataset,
+    )
+
+
+def _r4_review(own, status='complete'):
+    review = _review()
+    review['sets'] = [review['sets'][0]]
+    review['sets'][0]['rallies'] = [
+        {
+            'rally_index': 4,
+            'tokens': ['13R+', '12E#', '7A!'],
+            'status': status,
+            'own': own,
+            'own_extra': [],
+            'rival': [],
+            'note': None,
+        }
+    ]
+    return review
+
+
+def test_jersey_abstained_committed_wrong_and_top1_fallback():
+    # r4 is 13R+ 12E# 7A!: no own_extra, so every own contact is matched to a numbered token.
+    review = _r4_review([{'t': 40.5}, {'t': 41.2}, {'t': 42.0}])
+    contacts = [
+        # abstained, top-1 candidate correct (13)
+        _contact(1, 40.5, 'own', None, id_conf=0.4, candidates=[{'jersey': '13', 'score': 0.4}]),
+        # committed but wrong (token is 12)
+        _contact(2, 41.2, 'own', '7'),
+        # abstained, no candidates -> top-1 wrong
+        _contact(3, 42.0, 'own', None, id_conf=0.3),
+    ]
+    docs = {(1, 4): _contacts_doc(f'{MATCH}:s1-r4', contacts)}
+    j = _evaluate_with(review, docs)['metrics']['all']['jersey']
+    assert j['matched_own_numbered'] == 3
+    assert j['committed'] == 1
+    assert j['committed_wrong'] == 1
+    assert j['committed_accuracy'] == 0.0
+    assert j['abstain_rate'] == round(2 / 3, 4)
+    assert j['top1_accuracy'] == round(1 / 3, 4)
+
+
+def test_dt_sign_is_pred_minus_human():
+    review = _r4_review([{'t': 40.5}, {'t': 41.2}, {'t': 42.0}])
+    contacts = [
+        _contact(1, 40.6, 'own', '13'),
+        _contact(2, 41.3, 'own', '12'),
+        _contact(3, 42.1, 'own', '7'),
+    ]
+    docs = {(1, 4): _contacts_doc(f'{MATCH}:s1-r4', contacts)}
+    report = _evaluate_with(review, docs)
+    assert [e['dt'] for e in report['events']['all']] == [0.1, 0.1, 0.1]
+    timing = report['metrics']['all']['timing']
+    assert timing['mean_dt'] == pytest.approx(0.1)
+    # fps 30 -> 0.1 s is 3 frames.
+    assert timing['median_abs_dt_frames'] == pytest.approx(3.0)
+
+
+@pytest.mark.parametrize('fps', [None, float('inf'), float('nan'), True, 0])
+def test_unusable_fps_gives_no_frame_timing(fps):
+    review = _r4_review([{'t': 40.5}, {'t': 41.2}, {'t': 42.0}])
+    review['sets'][0]['fps'] = fps
+    contacts = [_contact(1, 40.6, 'own', '13')]
+    docs = {(1, 4): _contacts_doc(f'{MATCH}:s1-r4', contacts)}
+    timing = _evaluate_with(review, docs)['metrics']['all']['timing']
+    assert timing['pairs'] == 1
+    assert timing['median_abs_dt_frames'] is None
+
+
+def test_duplicate_set_index_uses_first_entry():
+    review = _review()
+    review['sets'].append({'set_index': 1})
+    review['sets'].append({**copy.deepcopy(review['sets'][0]), 't_offset_s': 9.0, 'fps': 1.0})
+    report = _evaluate(review, {})
+    assert any('duplicate set_index 1' in msg for msg, _ in report['warnings'])
+    assert report['skipped_sets'] == []
+    assert report['buckets']['scored'] == 3
+    assert report['metrics']['all'] == _evaluate(_review(), {})['metrics']['all']
+
+
+def test_log_mismatch_skip_is_complete_with_skips():
+    review = _r4_review([{'t': 40.5}, {'t': None, 'skip': 'log_mismatch'}, {'t': 42.0}])
+    docs = {(1, 4): _contacts_doc(f'{MATCH}:s1-r4', [_contact(1, 40.5, 'own', '13')])}
+    report = _evaluate_with(review, docs)
+    assert report['buckets']['complete_with_skips'] == 1
+    assert report['lists']['complete_with_skips'] == [f'{MATCH}:s1-r4']
+    assert report['buckets']['scored'] == 0
+
+
+NO_TS_LOG = '@set: 1-0\n@youtube: https://youtu.be/AAAAAAAAAAA\n@won:se\n'
+
+
+def _touchless_review(rival):
+    return {
+        'kind': 'va-touch-review',
+        'schema_version': 1,
+        'dataset': 'demo/cup',
+        'match_file': MATCH,
+        'sets': [
+            {
+                'set_index': 1,
+                'fps': 30.0,
+                't_offset_s': 0.0,
+                'rallies': [
+                    {
+                        'rally_index': 1,
+                        'tokens': [],
+                        'status': 'complete',
+                        'own': [],
+                        'own_extra': [],
+                        'rival': rival,
+                        'note': None,
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def test_no_window_bucket_and_summary():
+    docs = {(1, 1): _contacts_doc(f'{MATCH}:s1-r1', [_contact(1, 5.0, 'opponent')])}
+    report = _evaluate_with(_touchless_review([]), docs, log=NO_TS_LOG)
+    assert report['buckets']['clean'] == 1
+    assert report['buckets']['no_window'] == 1
+    assert report['lists']['no_window'] == [f'{MATCH}:s1-r1']
+    assert report['buckets']['scored'] == 0
+    text = format_touch_review_report(report)
+    assert 'no window 1)' in text
+    assert 'no @t: window and no marks: 1' in text
+
+
+def test_touchless_rally_scores_rival_marks():
+    # Set 2 r1 of 01_alpha is a touchless @won:se rally (@t:5-6) with one rival serve mark.
+    review = _review()
+    review['sets'] = [review['sets'][1]]
+    review['sets'][0]['rallies'] = [{**review['sets'][0]['rallies'][0], 'status': 'complete'}]
+    docs = {
+        (2, 1): _contacts_doc(
+            f'{MATCH}:s2-r1', [_contact(1, 5.25, 'opponent'), _contact(2, 5.8, 'own', '2')], 2
+        )
+    }
+    report = _evaluate_with(review, docs)
+    assert report['buckets']['scored'] == 1
+    row = _row(report, f'{MATCH}:s2-r1')['all']
+    assert (row['correct'], row['false_detection'], row['human_own']) == (1, 1, 0)
+    assert row['own_count_equal'] is False
+    m = report['metrics']['all']
+    assert m['teams']['recall']['opponent'] == 1.0
+    assert m['teams']['recall']['own'] is None
+
+
+def test_sidecar_match_file_or_dataset_mismatch_refused():
+    review = _review()
+    review['match_file'] = '02_beta'
+    with pytest.raises(TouchReviewError, match="match_file '02_beta'"):
+        _evaluate_with(review, {})
+    review = _review()
+    del review['match_file']
+    with pytest.raises(TouchReviewError, match='match_file None'):
+        _evaluate_with(review, {})
+    review = _review()
+    with pytest.raises(TouchReviewError, match="dataset 'demo/cup'"):
+        _evaluate_with(review, {}, dataset='demo/other')
+    review = _review()
+    review['dataset'] = None
+    _evaluate_with(review, {}, dataset='demo/cup')  # null dataset is accepted
+
+
+def test_run_refuses_sidecar_for_other_match(setup):
+    review = _review()
+    review['match_file'] = '02_beta'
+    write_json(setup['review'], review)
+    with pytest.raises(TouchReviewError, match='not .01_alpha.'):
+        _run(setup)
+
+
+@pytest.mark.parametrize(
+    'field, value, fragment',
+    [
+        ('dataset', 'demo/other', 'is for dataset'),
+        ('match_file', '02_beta', 'is for match_file'),
+        ('rally', {'rally_id': f'{MATCH}:s1-r2', 'run_window': [0.0, 60.0]}, 'is for rally'),
+    ],
+)
+def test_load_rally_rejects_misplaced_contacts(setup, dataset, field, value, fragment):
+    rally_id = f'{MATCH}:s1-r1'
+    other = setup['teams'] / 'demo' / 'other'
+    other.mkdir()
+    team_json = (setup['teams'] / 'demo' / 'cup' / 'team.json').read_text(encoding='utf-8')
+    (other / 'team.json').write_text(team_json, encoding='utf-8')
+    doc = _contacts_doc(rally_id, CONTACTS[(1, 1)])
+    doc[field] = value
+    write_json(rally_contacts_path(dataset, rally_id, setup['work']), doc)
+    report = _run(setup)
+    assert report['buckets']['contacts_error'] == 1
+    assert fragment in report['lists']['contacts_error'][0]
+
+
+def test_offset_mismatch_reason_names_default_when_no_manifest_set():
+    review = _review()
+    review['sets'][1]['t_offset_s'] = 0.5
+    report = _evaluate(review, {1: 0.0})
+    assert [s['set'] for s in report['skipped_sets']] == [2]
+    assert 'default t_offset_s (no manifest set)' in report['skipped_sets'][0]['reason']
+
+
+def test_manifest_offsets_reads_a_real_manifest(tmp_path, teams_dir, dataset):
+    manifests = tmp_path / 'manifests'
+    assert manifest_offsets(dataset, MATCH, manifests, teams_dir) == {}
+    manifest = init_manifest(dataset, MATCH, teams_dir)
+    manifest['own_team']['jersey_color'] = '#1f3a93'
+    manifest['opponent']['jersey_color'] = '#c0392b'
+    for entry in manifest['sets']:
+        entry['own_side_at_start'] = 'near'
+    write_json(default_manifest_path(dataset, MATCH, manifests), manifest)
+    assert manifest_offsets(dataset, MATCH, manifests, teams_dir) == {1: 0.0, 2: 0.0}
+    manifest['sets'][0]['own_side_at_start'] = 'sideways'
+    write_json(default_manifest_path(dataset, MATCH, manifests), manifest)
+    with pytest.raises(TouchReviewError):
+        manifest_offsets(dataset, MATCH, manifests, teams_dir)
+
+
+def test_cli_rejects_same_json_and_csv_path(setup, tmp_path, monkeypatch):
+    monkeypatch.setattr('video_ai.common.TEAMS_DIR', setup['teams'])
+    out = tmp_path / 'r.out'
+    code, _, err = _cli(setup, '--json', str(out), '--csv', str(out))
+    assert code == 1 and 'must be different files' in err
+    assert not out.exists()
+    alias = tmp_path / 'sub' / '..' / 'r.out'
+    code, _, err = _cli(setup, '--json', str(out), '--csv', str(alias), '--force')
+    assert code == 1 and 'must be different files' in err
+    assert not out.exists()
+
+
+def test_cli_force_overwrites(setup, tmp_path, monkeypatch):
+    monkeypatch.setattr('video_ai.common.TEAMS_DIR', setup['teams'])
+    json_path, csv_path = tmp_path / 'r.json', tmp_path / 'r.csv'
+    json_path.write_text('old', encoding='utf-8')
+    csv_path.write_text('old', encoding='utf-8')
+    code, out, err = _cli(setup, '--json', str(json_path), '--csv', str(csv_path), '--force')
+    assert code == 0, err
+    assert f'wrote {json_path}' in out and f'wrote {csv_path}' in out
+    assert json.loads(json_path.read_text(encoding='utf-8'))['match_file'] == MATCH
+    assert csv_path.read_text(encoding='utf-8').startswith(','.join(CSV_COLUMNS))
+
+
+def test_cli_csv_write_failure_exits_1(setup, tmp_path, monkeypatch):
+    monkeypatch.setattr('video_ai.common.TEAMS_DIR', setup['teams'])
+    monkeypatch.setattr(cli, '_write_text', lambda *a, **k: False)
+    code, out, _ = _cli(setup, '--csv', str(tmp_path / 'r.csv'))
+    assert code == 1
+    assert 'wrote' not in out

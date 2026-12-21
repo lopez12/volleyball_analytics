@@ -3,6 +3,7 @@
 import argparse
 import csv
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -31,6 +32,11 @@ def _refuse_overwrite(path, force):
         print(f'{path} already exists; pass --force to overwrite it', file=sys.stderr)
         return True
     return False
+
+
+def _same_path(a, b):
+    """True when two output paths resolve to the same file (case-insensitive on Windows)."""
+    return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
 
 
 def _write_text(path, text, force):
@@ -682,6 +688,9 @@ def cmd_eval_touch_review(args):
         touch_review_csv,
     )
 
+    if args.json and args.csv and _same_path(args.json, args.csv):
+        print('eval-touch-review: --json and --csv must be different files', file=sys.stderr)
+        return 1
     if _refuse_overwrite(args.json, args.force) or _refuse_overwrite(args.csv, args.force):
         return 1
     try:
@@ -708,7 +717,8 @@ def cmd_eval_touch_review(args):
         write_json(args.json, report)
         print(f'wrote {args.json}')
     if args.csv:
-        _write_text(args.csv, touch_review_csv(report), args.force)
+        if not _write_text(args.csv, touch_review_csv(report), args.force):
+            return 1
         print(f'wrote {args.csv}')
     return 0
 

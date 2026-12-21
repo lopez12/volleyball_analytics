@@ -79,7 +79,11 @@ def _time(value, offset):
 
 
 def court_contact(contact, review_threshold):
-    """True when the court view would draw this contact (the ``export-court`` filter)."""
+    """True when the court view would draw this contact.
+
+    Human-sourced contacts always; model contacts at or above the file's
+    ``review_threshold`` (the filter the planned court-view export uses).
+    """
     return contact['source'] == 'human' or contact['contact_confidence'] >= review_threshold
 
 
@@ -297,8 +301,13 @@ def _aggregate(scored):
         'teams': {
             'human': human_team,
             'predicted': pred_team,
-            'recall': {t: _ratio(human_team_matched[t], human_team[t]) for t in HUMAN_TEAMS},
+            # Team-correct recall: matched human contacts predicted with the same team.
+            'recall': {t: _ratio(pred_team_ok[t], human_team[t]) for t in HUMAN_TEAMS},
             'precision': {t: _ratio(pred_team_ok[t], pred_team[t]) for t in HUMAN_TEAMS},
+            # Team-agnostic: matched human contacts of the team, whatever team was predicted.
+            'detection_recall': {
+                t: _ratio(human_team_matched[t], human_team[t]) for t in HUMAN_TEAMS
+            },
             'team_accuracy': _ratio(team_ok, matched),
         },
         'jersey': {
@@ -345,8 +354,11 @@ def _event_row(rally_id, set_index, rally_index, row):
     }
 
 
-def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=None):
+def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=None, dataset=None):
     """Score detector contacts against a validated touch review.
+
+    All review ``t`` values are on the log's ``@t:`` / YouTube time base; detector times are
+    local video times and are mapped back as ``t_youtube = t_local - t_offset_s``.
 
     Args:
         review_doc (dict): A loaded ``va-touch-review`` document.
@@ -355,20 +367,34 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
             ``(None, None)`` means there is no detector output for the rally.
         offsets (dict[int, float]): The manifest ``t_offset_s`` per set (missing sets: 0).
         match_file (str | None): Log stem the sidecar must name.
+        dataset (str | None): Dataset the sidecar must name when its ``dataset`` is not null.
 
     Returns:
         dict: The report (see ``video_ai/README.md``).
+
+    Raises:
+        TouchReviewError: The sidecar names another match, or another (non-null) dataset.
     """
+    review_match = review_doc.get('match_file')
+    if match_file is not None and review_match != match_file:
+        raise TouchReviewError(
+            f'touch review sidecar is for match_file {review_match!r}, not {match_file!r}'
+        )
+    review_dataset = review_doc.get('dataset')
+    if dataset is not None and review_dataset is not None and review_dataset != dataset:
+        raise TouchReviewError(
+            f'touch review sidecar is for dataset {review_dataset!r}, not {dataset!r}'
+        )
     valid, warnings = validate_touch_review_sidecar(
         replay, review_doc, expected_match_file=match_file
     )
     match = match_file or review_doc.get('match_file')
     replay_sets = {s['number']: s for s in replay.get('sets', ())}
-    set_meta = {
-        s.get('set_index'): s
-        for s in review_doc.get('sets', ())
-        if isinstance(s, dict) and type(s.get('set_index')) is int
-    }
+    # First entry per set_index wins, as in analytics.validate_touch_review_sidecar.
+    set_meta = {}
+    for s in review_doc.get('sets', ()):
+        if isinstance(s, dict) and type(s.get('set_index')) is int:
+            set_meta.setdefault(s['set_index'], s)
     report = {
         'match_file': match,
         'dataset': review_doc.get('dataset'),
@@ -403,12 +429,17 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
         review_offset = float(meta['t_offset_s'])
         manifest_offset = float(offsets.get(set_index, 0.0))
         if abs(review_offset - manifest_offset) > OFFSET_EPS_S:
+            origin = (
+                'the manifest t_offset_s'
+                if set_index in offsets
+                else 'the default t_offset_s (no manifest set)'
+            )
             report['skipped_sets'].append(
                 {
                     'set': set_index,
                     'reason': (
-                        f'set {set_index}: review t_offset_s {review_offset} differs from the '
-                        f'manifest t_offset_s {manifest_offset}; set skipped'
+                        f'set {set_index}: review t_offset_s {review_offset} differs from '
+                        f'{origin} {manifest_offset}; set skipped'
                     ),
                     'rallies': len(valid[set_index]),
                 }
@@ -416,7 +447,7 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
             continue
         fps = meta.get('fps')
         fps = float(fps) if isinstance(fps, (int, float)) and not isinstance(fps, bool) else None
-        fps = fps if fps and fps > 0 else None
+        fps = fps if fps is not None and math.isfinite(fps) and fps > 0 else None
         source_rallies = replay_sets[set_index]['source']['rallies']
         for rally_index in sorted(valid[set_index]):
             entry = valid[set_index][rally_index]
@@ -545,12 +576,22 @@ def run_touch_review(
         if doc is None or has_errors(issues):
             errors = [msg for sev, _, msg in issues if sev == 'ERROR']
             return None, f'unusable contacts {path.name}: {"; ".join(errors[:3])}'
+        rally_id = f'{match_file}:s{set_index}-r{rally_index}'
+        if doc.get('dataset') != dataset:
+            return None, f'{path.name} is for dataset {doc.get("dataset")!r}, not {dataset!r}'
+        if doc.get('match_file') != match_file:
+            return None, (
+                f'{path.name} is for match_file {doc.get("match_file")!r}, not {match_file!r}'
+            )
         if doc.get('set_index') != set_index:
             return None, f'{path.name} is for set {doc.get("set_index")}, not set {set_index}'
+        doc_rally_id = (doc.get('rally') or {}).get('rally_id')
+        if doc_rally_id != rally_id:
+            return None, f'{path.name} is for rally {doc_rally_id!r}, not {rally_id!r}'
         return doc, None
 
     report = evaluate_touch_review(
-        review_doc, parse_log(log_text)['replay'], load_rally, offsets, match_file
+        review_doc, parse_log(log_text)['replay'], load_rally, offsets, match_file, dataset
     )
     report['dataset'] = dataset
     report['review'] = str(review_path)
@@ -590,9 +631,11 @@ def _format_metrics(name, m):
         f'{c["false_detection"]}, missed {c["missed"]}'
     )
     lines.append(
-        f'  teams: own recall {_fmt(t["recall"]["own"])} precision '
-        f'{_fmt(t["precision"]["own"])}; opponent recall {_fmt(t["recall"]["opponent"])} '
-        f'precision {_fmt(t["precision"]["opponent"])}; team accuracy '
+        f'  teams: own recall {_fmt(t["recall"]["own"])} (detected '
+        f'{_fmt(t["detection_recall"]["own"])}) precision {_fmt(t["precision"]["own"])}; '
+        f'opponent recall {_fmt(t["recall"]["opponent"])} (detected '
+        f'{_fmt(t["detection_recall"]["opponent"])}) precision '
+        f'{_fmt(t["precision"]["opponent"])}; team accuracy '
         f'{_fmt(t["team_accuracy"])}; unknown predictions {t["predicted"]["unknown"]}'
     )
     lines.append(
@@ -619,8 +662,9 @@ def format_touch_review_report(report):
         f'eval-touch-review {report.get("dataset") or ""} {report["match_file"]} ({source})',
         f'review: {report.get("review", "-")}',
         f'rallies: {b["valid"]} valid; clean {b["clean"]} (scored {b["scored"]}, no detector '
-        f'output {b["no_detector_output"]}, contacts errors {b["contacts_error"]}), complete '
-        f'with skips {b["complete_with_skips"]}, partial {b["partial"]}',
+        f'output {b["no_detector_output"]}, contacts errors {b["contacts_error"]}, no window '
+        f'{b["no_window"]}), complete with skips {b["complete_with_skips"]}, '
+        f'partial {b["partial"]}',
     ]
     if report['warnings']:
         lines.append(f'R15 warnings: {len(report["warnings"])} (see above)')
