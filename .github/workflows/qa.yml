@@ -67,7 +67,7 @@ jobs:
               | grep -E '^teams/[^/]+/[^/]+/team\.json$' \
               | sed 's#/team\.json$##' || true)
             LOGS=$(echo "$DIFF" | grep -E '^teams/.*\.txt$' || true)
-            SIDECARS=$(echo "$DIFF" | grep -E '^teams/[^/]+/[^/]+/video/.*\.touches\.json$' || true)
+            SIDECARS=$(echo "$DIFF" | grep -E '^teams/[^/]+/[^/]+/video/.*\.(touches|landings)\.json$' || true)
             # Drop logs and sidecars already covered by a dataset folder above.
             for d in $ROSTER_DIRS; do
               LOGS=$(echo "$LOGS" | grep -v -F "$d/" || true)

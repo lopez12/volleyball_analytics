@@ -77,6 +77,7 @@ _CSP = (
     "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://www.youtube.com https://s.ytimg.com; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: https://i.ytimg.com; "
+    "media-src 'self' blob:; "
     'frame-src https://www.youtube.com https://www.youtube-nocookie.com; '
     "connect-src 'self' https://www.youtube.com; "
     "font-src 'self'; "

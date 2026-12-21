@@ -625,6 +625,7 @@
 }
 
 .lg-video {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -636,6 +637,203 @@
   background: linear-gradient(160deg, #1e293b 0%, #0f172a 100%);
   color: #cbd5e1;
   margin-bottom: 18px;
+}
+
+.lg-video__media {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  background: #000;
+  border-radius: 14px;
+}
+
+.lg-video__overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  border-radius: 14px;
+}
+
+.lg-video__overlay.is-picking {
+  pointer-events: auto;
+  cursor: crosshair;
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.lg-video__pins {
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.lg-pin--suggestion {
+  fill: none;
+  stroke: var(--warning);
+}
+
+.lg-pin--human {
+  fill: var(--success);
+  fill-opacity: 0.72;
+  stroke: var(--card-bg);
+}
+
+.lg-video-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: -10px 0 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--surface-2);
+  font-size: 0.82rem;
+  min-width: 0;
+}
+
+.lg-video-bar[hidden],
+.lg-landing-panel[hidden] {
+  display: none;
+}
+
+.lg-video-bar__file {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.lg-video-bar__name {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 16ch;
+}
+
+.lg-video-bar__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lg-video-bar__btn.is-active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--card-bg);
+}
+
+.lg-video-bar__time {
+  margin-left: auto;
+  font-family: monospace;
+  font-size: 0.8rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-main);
+  white-space: nowrap;
+}
+
+.lg-video-bar__group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.lg-landing-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.lg-landing-panel__head,
+.lg-landing-panel__controls,
+.lg-landing-panel__suggestion,
+.lg-landing-panel__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.lg-landing-panel__head {
+  justify-content: space-between;
+}
+
+.lg-landing-panel__suggestion {
+  padding: 8px 10px;
+  border: 1px solid var(--regular-border);
+  border-radius: 10px;
+  background: var(--regular-bg);
+  color: var(--regular-text);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.lg-landing-panel__hint {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--info-text);
+}
+
+.lg-landing-panel__warn {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--regular-text);
+}
+
+.lg-landing-panel__readout {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-main);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.lg-landing-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lg-landing-btn.is-active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--card-bg);
+}
+
+.lg-rally__landing {
+  flex-shrink: 0;
+  font-size: 0.8rem;
+  line-height: 1;
 }
 
 .lg-video__icon {
@@ -1552,6 +1750,7 @@ select:focus-visible {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     grid-template-areas:
       "video   video"
+      "vbar    vbar"
       "capture capture"
       "roster  action"
       "chain   chain"
@@ -1568,6 +1767,7 @@ select:focus-visible {
   }
 
   .lg-a-video   { grid-area: video; }
+  #analysis-video-bar { grid-area: vbar; margin: 0; }
   #analysis-capture { grid-area: capture; }
   .lg-a-roster  { grid-area: roster; }
   .lg-a-action  { grid-area: action; }
