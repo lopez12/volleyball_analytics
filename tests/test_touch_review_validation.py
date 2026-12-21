@@ -297,6 +297,100 @@ class TouchReviewValidationTests(unittest.TestCase):
                 self.assertWarn(warnings, fragment, 's1-r1')
                 self.assertNotIn(1, valid[1])
 
+    def test_own_mark_missing_t_key_excluded(self):
+        for status, mark in (
+            ('partial', {}),
+            ('partial', {'time': 41.0}),
+            ('complete', {'skip': 'not_visible'}),
+        ):
+            with self.subTest(status=status, mark=mark):
+                doc = _valid_doc()
+                entry = _rally(doc, 3)
+                entry['status'] = status
+                entry['own'] = [{'t': 41.0}, mark, {'t': None, 'skip': 'log_mismatch'}]
+                valid, warnings = _validate(doc)
+                self.assertWarn(warnings, 'own[1] is missing the t key', 's1-r3')
+                self.assertNotIn(3, valid[1])
+
+    def test_logger_mark_shapes_stay_valid(self):
+        # Backward compatibility with Match Logger exports: {"t": s} and
+        # {"t": null, "skip": ...} marks, and pending {"t": null} when partial.
+        valid, warnings = _validate(_valid_doc())
+        self.assertEqual(warnings, [])
+        self.assertIn(3, valid[1])
+        self.assertEqual(_rally(_valid_doc(), 3)['status'], 'partial')
+
+    def test_window_lower_bound_pre_slack(self):
+        # Rally 3 is @t:40-47, so the window starts at 40 - 10 = 30.0.
+        doc = _valid_doc()
+        _rally(doc, 3)['own'][0] = {'t': 29.9}
+        valid, warnings = _validate(doc)
+        self.assertWarn(warnings, 'own[0] time 29.9 is outside rally @t:40.0-47.0', 's1-r3')
+        self.assertNotIn(3, valid[1])
+        doc = _valid_doc()
+        _rally(doc, 3)['own'][0] = {'t': 30.0}
+        valid, warnings = _validate(doc)
+        self.assertEqual(warnings, [])
+        self.assertIn(3, valid[1])
+
+    def test_decreasing_own_across_skipped_slot(self):
+        doc = _valid_doc()
+        entry = _rally(doc, 3)
+        entry['status'] = 'complete'
+        entry['own'] = [{'t': 43.0}, {'t': None, 'skip': 'not_visible'}, {'t': 42.0}]
+        valid, warnings = _validate(doc)
+        self.assertWarn(warnings, 'own[2]=42.0 < own[0]=43.0', 's1-r3')
+        self.assertNotIn(3, valid[1])
+
+    def test_ordering_warning_reports_index_and_times(self):
+        doc = _valid_doc()
+        _rally(doc, 1)['rival'] = [{'t': 14.0}, {'t': 11.0}]
+        _, warnings = _validate(doc)
+        self.assertWarn(warnings, 'rival[1]=11.0 < rival[0]=14.0', 's1-r1')
+
+    def test_time_zero_valid_and_inf_invalid(self):
+        # Rally 1 is @t:10-16, so 0.0 is inside [0.0, 31.0].
+        doc = _valid_doc()
+        _rally(doc, 1)['own_extra'] = [{'t': 0.0}]
+        valid, warnings = _validate(doc)
+        self.assertEqual(warnings, [])
+        self.assertIn(1, valid[1])
+        for field in ('own_extra', 'rival'):
+            doc = _valid_doc()
+            _rally(doc, 1)[field] = [{'t': float('inf')}]
+            valid, warnings = _validate(doc)
+            self.assertWarn(warnings, f'{field}[0] time must be a finite number >= 0', 's1-r1')
+            self.assertNotIn(1, valid[1])
+        doc = _valid_doc()
+        _rally(doc, 1)['own'][2] = {'t': float('inf')}
+        valid, warnings = _validate(doc)
+        self.assertWarn(warnings, 'own[2] time must be a finite number >= 0', 's1-r1')
+        self.assertNotIn(1, valid[1])
+
+    def test_negative_t_offset_valid_and_not_applied(self):
+        # t values stay on the @t: base; a negative offset neither shifts nor rejects them.
+        doc = _valid_doc()
+        doc['sets'][0]['t_offset_s'] = -12.5
+        valid, warnings = _validate(doc)
+        self.assertEqual(warnings, [])
+        self.assertEqual(sorted(valid[1]), [1, 2, 3])
+
+    def test_fps_bool_rejected(self):
+        doc = _valid_doc()
+        doc['sets'][0]['fps'] = True
+        valid, warnings = _validate(doc)
+        self.assertWarn(warnings, 'fps must be a number > 0 or null', 's1')
+        self.assertIn(1, valid)
+
+    def test_skip_on_extra_or_rival_mark_warns_but_keeps(self):
+        for field in ('own_extra', 'rival'):
+            with self.subTest(field=field):
+                doc = _valid_doc()
+                _rally(doc, 1)[field][0]['skip'] = 'not_visible'
+                valid, warnings = _validate(doc)
+                self.assertWarn(warnings, f'{field}[0] has unexpected skip', 's1-r1')
+                self.assertIn(1, valid[1])
+
     def test_set_tail_slack_without_complete_window(self):
         log = '@set: 1-0\n@youtube: https://youtu.be/abcdefghijk\n7A# @won @t:10\n'
         doc = _valid_doc()
@@ -321,15 +415,15 @@ class TouchReviewValidationTests(unittest.TestCase):
                 doc = _valid_doc()
                 _rally(doc, 1)[key] = 'x'
                 valid, warnings = _validate(doc)
-                self.assertWarn(warnings, f'$s1-r1.{key}', 's1-r1')
+                self.assertWarn(warnings, f'$.s1.r1.{key}', 's1-r1')
                 self.assertIn(1, valid[1])
             with self.subTest(level='mark', key=key):
                 doc = _valid_doc()
                 _rally(doc, 1)['own'][0][key] = 'x'
                 _rally(doc, 1)['rival'][0][key] = 'x'
                 valid, warnings = _validate(doc)
-                self.assertWarn(warnings, f'$s1-r1.own[0].{key}', 's1-r1')
-                self.assertWarn(warnings, f'$s1-r1.rival[0].{key}', 's1-r1')
+                self.assertWarn(warnings, f'$.s1.r1.own[0].{key}', 's1-r1')
+                self.assertWarn(warnings, f'$.s1.r1.rival[0].{key}', 's1-r1')
                 self.assertIn(1, valid[1])
         doc = _valid_doc()
         doc['sets'][0]['source'] = 'model'
