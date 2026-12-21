@@ -8,7 +8,10 @@ downscaled grey frames whose top part (crowd, walls) is down-weighted by a court
 mapping image pixels to court meters for that rally.
 """
 
+import hashlib
+import json
 import math
+from pathlib import Path
 
 from video_ai.calibrate import background_frame
 from video_ai.court import Court
@@ -17,6 +20,13 @@ SCALE = 0.5
 ITERATIONS = 80
 EPSILON = 1e-5
 MOVED_PX = 6.0
+DRIFT_SCHEMA_VERSION = 3
+IDENTITY_WARP = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
+
+
+def identity_warp():
+    """A fresh (mutable) copy of the identity 2x3 warp."""
+    return [list(row) for row in IDENTITY_WARP]
 
 
 def _deps():
@@ -69,7 +79,7 @@ def estimate_drift(reference, current, court=None):
             ref, cur, warp, cv2.MOTION_EUCLIDEAN, criteria, mask, 5
         )
     except cv2.error:
-        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], 0.0
+        return identity_warp(), 0.0
     warp = warp.astype(float)
     warp[:, 2] /= SCALE
     return warp.tolist(), float(correlation)
@@ -104,6 +114,27 @@ def drifted_calibration(calibration, warp):
     }
 
 
+def trusted_calibration(calibration, warp, correlation, min_correlation=0.0):
+    """The rally's calibration: ``warp`` applied only when the registration is trusted.
+
+    A correlation of 0 (the estimate failed) or below ``min_correlation`` keeps the set
+    calibration. ``DriftTracker.court_at`` and ``drifted_calibration_from_record`` both decide
+    here, on the rounded values the sidecar stores, so a rally rebuilt from its record gets
+    exactly the court the live run used.
+    """
+    if correlation <= 0.0 or correlation < min_correlation:
+        return calibration
+    return drifted_calibration(calibration, warp)
+
+
+def calibration_time(calibration):
+    """The calibration frame's time ``t`` (s), or None when it has no finite one."""
+    t = calibration.get('t')
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t):
+        return None
+    return float(t)
+
+
 class DriftTracker:
     """Per-set drift correction with a cached reference background.
 
@@ -122,8 +153,8 @@ class DriftTracker:
     def __init__(
         self, video_path, calibration, reference_frames=5, span_s=4.0, min_correlation=0.0
     ):
-        t = calibration.get('t')
-        if isinstance(t, bool) or not isinstance(t, (int, float)):
+        t = calibration_time(calibration)
+        if t is None:
             raise ValueError('court_calibration has no time "t"; re-run calibrate')
         self.video_path = video_path
         self.calibration = calibration
@@ -140,7 +171,13 @@ class DriftTracker:
         return self._reference
 
     def court_at(self, t):
-        """Return ``(court, info)`` for time ``t``; info has ``shift_px`` and ``correlation``."""
+        """Return ``(court, info)`` for time ``t``; info has ``shift_px`` and ``correlation``.
+
+        Raises:
+            ValueError: ``t`` is not a finite number.
+        """
+        if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t):
+            raise ValueError(f'rally time must be a finite number, got {t!r}')
         start = max(0.0, float(t) - self.span / 2)
         current = background_frame(self.video_path, start, self.count, self.span)
         warp, correlation = estimate_drift(self.reference(), current, self.court)
@@ -150,6 +187,101 @@ class DriftTracker:
             'correlation': round(correlation, 3),
             'warp': [[round(v, 5) for v in row] for row in warp],
         }
-        if correlation <= 0.0 or correlation < self.min_correlation:
+        calibration = trusted_calibration(
+            self.calibration, info['warp'], info['correlation'], self.min_correlation
+        )
+        if calibration is self.calibration:
             return self.court, info
-        return Court(drifted_calibration(self.calibration, warp)), info
+        return Court(calibration), info
+
+
+def calibration_digest(calibration):
+    """Short digest of what a drift estimate depends on: the calibration frame and points.
+
+    A calibration without ``t`` hashes differently from one at ``t = 0``.
+    """
+    payload = json.dumps(
+        {
+            'image_size': list(calibration['image_size']),
+            't': calibration_time(calibration),
+            'points': [[list(p['court']), list(p['image'])] for p in calibration['points']],
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha1(payload.encode('utf-8')).hexdigest()[:16]
+
+
+def _video_name(video):
+    return None if video is None else Path(video).name
+
+
+def drift_record(rally_id, t, calibration, info, error=None, min_correlation=0.0, video=None):
+    """The per-rally drift sidecar (``detections/<sN-rM>.camera.json``).
+
+    It lets later, stdlib-only stages (Phase 2) rebuild the rally's drift-corrected
+    calibration without the video or OpenCV.
+
+    Args:
+        rally_id (str): ``'<match>:<sN-rM>'``.
+        t (float): Rally start (s) the drift was measured at.
+        calibration (dict): The set's ``court_calibration`` (before drift).
+        info (dict): ``DriftTracker.court_at`` info (``warp``, ``correlation``, ``shift_px``).
+        error (str | None): Why the estimate failed, if it did (identity warp, correlation 0).
+        min_correlation (float): The trust threshold the decoder used
+            (``camera_min_correlation``); below it the warp is kept but not applied.
+        video (str | Path | None): The set's video; only its file name is stored.
+    """
+    return {
+        'schema_version': DRIFT_SCHEMA_VERSION,
+        'rally_id': rally_id,
+        't': round(float(t), 3),
+        'video': _video_name(video),
+        'calibration_t': calibration_time(calibration),
+        'calibration': calibration_digest(calibration),
+        'warp': [list(row) for row in (info.get('warp') or IDENTITY_WARP)],
+        'correlation': float(info.get('correlation', 0.0)),
+        'shift_px': float(info.get('shift_px') or 0.0),
+        'min_correlation': float(min_correlation),
+        'error': error,
+    }
+
+
+def record_matches(record, t, calibration, video=None):
+    """Whether a stored drift record belongs to this rally start, set video and calibration.
+
+    Args:
+        video (str | Path | None): The set's video (compared by file name).
+    """
+    return (
+        isinstance(record, dict)
+        and record.get('schema_version') == DRIFT_SCHEMA_VERSION
+        and record.get('t') == round(float(t), 3)
+        and record.get('video') == _video_name(video)
+        and record.get('calibration') == calibration_digest(calibration)
+    )
+
+
+def court_from_record(calibration, record):
+    """Rebuild ``(Court, info)`` as ``DriftTracker.court_at`` returned it, from a record."""
+    info = {
+        'shift_px': record['shift_px'],
+        'correlation': record['correlation'],
+        'warp': record['warp'],
+    }
+    return Court(drifted_calibration_from_record(calibration, record)), info
+
+
+def drifted_calibration_from_record(calibration, record):
+    """The rally's calibration: drift applied only when the estimate succeeded and was trusted.
+
+    Mirrors ``DriftTracker.court_at`` (both use ``trusted_calibration``): a correlation of 0
+    (failed) or below the record's ``min_correlation`` keeps the set calibration.
+    """
+    if record is None:
+        return calibration
+    return trusted_calibration(
+        calibration,
+        record['warp'],
+        record['correlation'],
+        record.get('min_correlation', 0.0),
+    )

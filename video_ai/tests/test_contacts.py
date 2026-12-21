@@ -147,6 +147,14 @@ def _unnamed_own_contact_not_flagged(d):
     contact['confidence'] = contact['contact_confidence']
 
 
+def _list_id(d):
+    d['contacts'][3]['id'] = [4]
+
+
+def _list_candidate_jersey(d):
+    d['contacts'][2]['candidates'][0]['jersey'] = ['13']
+
+
 @pytest.mark.parametrize(
     ('mutate', 'where'),
     [
@@ -161,6 +169,8 @@ def _unnamed_own_contact_not_flagged(d):
         (_outside_rally_window, 'contacts[3].t'),
         (_jersey_without_id_confidence, 'contacts[0].id_confidence'),
         (_unnamed_own_contact_not_flagged, 'contacts[3].needs_review'),
+        (_list_id, 'contacts[3].id'),
+        (_list_candidate_jersey, 'contacts[2].candidates[0].jersey'),
     ],
 )
 def test_contract_violations(doc, teams_dir, mutate, where):

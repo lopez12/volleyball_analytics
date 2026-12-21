@@ -16,6 +16,11 @@ COURT_LENGTH_M = 18.0
 CENTER_Y_M = 9.0
 ATTACK_LINE_FROM_NET_M = 3.0
 MIN_POINTS = 4
+# Women's net height (FIVB). A manifest's ``net_height_m`` overrides it.
+NET_HEIGHT_M = 2.24
+# The antennae stand on the outer edges of the sidelines (x = 0 and x = 9) and rise 0.80 m
+# above the net tape; the ball must cross the net between them.
+ANTENNA_HEIGHT_ABOVE_NET_M = 0.80
 
 # Named floor landmarks that are usually visible from a camera behind an end line.
 LANDMARKS = {
@@ -169,14 +174,16 @@ class Court:
             )
         return errors
 
-    def horizon_y(self):
-        """Image row of the vanishing line at the image center (camera-facing direction).
+    def horizon_y(self, u=None):
+        """Image row of the floor's vanishing line at column ``u`` (default: the image center).
 
-        Points on the floor plane above this row are behind the horizon, so anything a
-        detector puts there cannot be standing on the court.
+        Points on the floor plane at or above this row are behind the horizon, so anything a
+        detector puts there cannot be standing on the court. A rolled camera tilts the line,
+        so a box is checked at its own column.
         """
         (a, b, c), (d, e, f), (g, h, i) = self.to_court
-        u = self.image_size[0] / 2.0
+        if u is None:
+            u = self.image_size[0] / 2.0
         # w(u, v) = g*u + h*v + i = 0 is the horizon line in the image.
         if abs(h) < 1e-12:
             return None
@@ -214,3 +221,87 @@ def zone_of(x, y, side):
     if depth >= CENTER_Y_M - ATTACK_LINE_FROM_NET_M:
         return (4, 3, 2)[column]
     return (5, 6, 1)[column]
+
+
+def boundary_margin(x, y):
+    """Signed distance (m) from a floor point to the court's outer boundary.
+
+    Positive inside the 9 x 18 m court (the lines belong to it, so a point on a line has
+    margin 0 and is in), negative outside: the Euclidean distance to the rectangle.
+    """
+    dx = max(-x, x - COURT_WIDTH_M)
+    dy = max(-y, y - COURT_LENGTH_M)
+    if dx <= 0 and dy <= 0:
+        return min(-dx, -dy)
+    return -math.hypot(max(dx, 0.0), max(dy, 0.0))
+
+
+def out_kind(x, y):
+    """How a floor point lies outside the court: 'long', 'side', 'long_side' or None (in).
+
+    'long' is beyond an end line, 'side' beyond a sideline, 'long_side' beyond both (a
+    corner region). Lines are in.
+    """
+    long_ = y < 0.0 or y > COURT_LENGTH_M
+    side = x < 0.0 or x > COURT_WIDTH_M
+    if long_ and side:
+        return 'long_side'
+    if long_:
+        return 'long'
+    if side:
+        return 'side'
+    return None
+
+
+def zone_margin(x, y, side):
+    """Distance (m) from a point inside a team's half to its nearest zone border.
+
+    Zone borders are the half's outer lines, the attack line and the two conventional
+    3 m column borders. Returns None outside that half.
+    """
+    across, depth = team_frame(x, y, side)
+    if not (0.0 <= across <= COURT_WIDTH_M and 0.0 <= depth <= CENTER_Y_M):
+        return None
+    attack = CENTER_Y_M - ATTACK_LINE_FROM_NET_M
+    return min(
+        across,
+        COURT_WIDTH_M - across,
+        depth,
+        CENTER_Y_M - depth,
+        abs(depth - attack),
+        abs(across - 3.0),
+        abs(across - 6.0),
+    )
+
+
+def floor_region(x, y):
+    """Classify a floor point: region, out kind, half and rotation zone.
+
+    Who defends that half (own team or opponent) is left to the caller, which knows the
+    set's sides.
+
+    Returns:
+        dict: ``{'region': 'court'|'out', 'out_kind': str|None, 'side': 'near'|'far',
+            'number': int|None, 'boundary_margin_m': float}``. ``side`` is the half the point
+            lies on (or beyond), ``number`` the zone seen from that half's team (None when
+            out). A point exactly on the center line counts as near.
+    """
+    kind = out_kind(x, y)
+    side = side_of(y)
+    return {
+        'region': 'out' if kind else 'court',
+        'out_kind': kind,
+        'side': side,
+        'number': None if kind else zone_of(x, y, side),
+        'boundary_margin_m': boundary_margin(x, y),
+    }
+
+
+def between_antennae(x, radius=0.0):
+    """Whether a ball centered at ``x`` crosses the net plane fully between the antennae.
+
+    Args:
+        x (float): Ball center across the court (m).
+        radius (float): Ball radius (m); 0 checks the center only.
+    """
+    return radius <= x <= COURT_WIDTH_M - radius

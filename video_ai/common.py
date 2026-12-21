@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import tempfile
 import unicodedata
 from pathlib import Path
 
@@ -52,12 +53,22 @@ def read_json(path):
 
 
 def write_json(path, data):
-    """Write deterministic, human-readable JSON (UTF-8, LF, trailing newline)."""
+    """Write deterministic, human-readable JSON (UTF-8, LF, trailing newline), atomically.
+
+    The text goes to a temporary file in the target folder first and replaces ``path`` only
+    when complete, so an interrupted run never leaves a truncated file behind.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(data, indent=2, ensure_ascii=False) + '\n'
-    with open(path, 'w', encoding='utf-8', newline='\n') as f:
-        f.write(text)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 def is_number(value):

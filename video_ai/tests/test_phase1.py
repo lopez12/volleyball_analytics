@@ -255,6 +255,24 @@ def test_ground_all_leaves_feet_above_the_horizon_without_a_court_position():
     assert not in_play_area((4.5, P['min_y_m'] - 0.1), 'near', P)
 
 
+def test_ground_all_checks_the_horizon_at_the_box_column():
+    # The same view with the camera rolled 3 degrees: the horizon is lower on the right.
+    roll = math.radians(3.0)
+    points = []
+    for point in CALIBRATION['points']:
+        u, v = point['image'][0] - 640.0, point['image'][1] - 360.0
+        image = [640.0 + u * math.cos(roll) - v * math.sin(roll)]
+        image.append(360.0 + u * math.sin(roll) + v * math.cos(roll))
+        points.append({'court': point['court'], 'image': image})
+    rolled = Court({**CALIBRATION, 'points': points})
+    assert rolled.horizon_y(1240.0) - rolled.horizon_y() > 20
+    # Feet below the horizon at the image center but above it at their own column.
+    bottom = (rolled.horizon_y() + rolled.horizon_y(1240.0)) / 2.0
+    frames = [{'f': 0, 'p': [[1220, bottom - 80, 1260, bottom, 0.9, 0.1]]}]
+    grounded = ground_all(track_players(frames), rolled, 720, 30.0, 1, P)
+    assert grounded[(0, 0)] == (None, False)
+
+
 def test_formation_players_never_count_a_clipped_near_box_for_the_far_team():
     clipped = [600, 560, 700, 720, 0.9, 0.1]
     frames = [{'f': 0, 'p': [_box(4.5, 14.0, 70), clipped]}]
