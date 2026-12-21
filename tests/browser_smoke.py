@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import generate  # noqa: E402
-from analytics import parse_log  # noqa: E402
+from analytics import apply_touches_to_replay, parse_log  # noqa: E402
 from renderer import render_index_page, render_match_page, render_root_index_page, render_watch_page  # noqa: E402
 
 
@@ -66,7 +66,35 @@ def main():
         ]['sets'][0]
         unverified['id'] = 'unverified'
         unverified['number'] = 5
-        mixed['sets'].extend([boundaries, inconsistent, unverified])
+        touches_replay = parse_log(
+            '@youtube: https://youtu.be/abcdefghijk\n7R+ 7A# @won @t:10-16\n@set: 1-0',
+            {'7': 'OH'},
+        )['replay']
+        apply_touches_to_replay(
+            touches_replay,
+            {
+                'schema_version': 1,
+                'kind': 'va-touch-times',
+                'sets': [
+                    {
+                        'set_index': 1,
+                        'rallies': [
+                            {
+                                'rally_index': 1,
+                                'run_window': [3.0, 18.0],
+                                'tokens': ['7R+', '7A#'],
+                                't': [10.5, 12.5],
+                            }
+                        ],
+                    }
+                ],
+            },
+            {'7': 'OH'},
+        )
+        touches_set = touches_replay['sets'][0]
+        touches_set['id'] = 'touches'
+        touches_set['number'] = 6
+        mixed['sets'].extend([boundaries, inconsistent, unverified, touches_set])
         page = render_watch_page('Synthetic test', mixed, {'7': '<img src=x>'}, 'report.html')
         page = page.replace(
             '<script src="viewer.js" defer></script>',
@@ -1132,6 +1160,7 @@ next();
                     1440,
                     '<p id="browser-smoke-result">PASS</p>',
                 ),
+                ('watch.html?scenario=touches', 1440, '<p id="browser-smoke-result">PASS</p>'),
                 ('chart-test.html', 412, 'id="chart-browser-result"'),
                 ('logger/index.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
                 ('logger-mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),

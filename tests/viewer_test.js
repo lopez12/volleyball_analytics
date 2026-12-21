@@ -201,4 +201,79 @@ navigationCase(3, 0, 'rally', 30, false);
     guarded.seek('next');
     assert.deepStrictEqual(calls, []);
 });
-console.log('Viewer tests passed: boundaries, rewind, zero-duration, navigation, first-play seeks, unavailable clocks, readiness, buffering, set resets, validation and failure.');
+// Touch-level live stats (#78 M1). Build from the shared fixture so browser_test.html
+// (which stubs execFileSync with one fixture) runs the exact same assertions as Node.
+var timedPayload = JSON.parse(JSON.stringify(payload));
+timedPayload.sets.pop();
+var timedSet = timedPayload.sets[0];
+var p0 = timedSet.snapshots[1].players[0];
+var midTeam = {touches: 1, aces: 0, kills: 0, blocks: 0, points: 0, errors: 0,
+    attack_efficiency: null, rating: 7.0};
+var midPlayer = {number: p0.number, touches: 1, aces: 0, kills: 0, blocks: 0, points: 0,
+    errors: 0, attack_efficiency: null, rating: 7.0};
+var killTeam = {touches: 2, aces: 0, kills: 1, blocks: 0, points: 1, errors: 0,
+    attack_efficiency: 1.0, rating: 8.5};
+var killPlayer = {number: p0.number, touches: 2, aces: 0, kills: 1, blocks: 0, points: 1,
+    errors: 0, attack_efficiency: 1.0, rating: 8.5};
+timedSet.touch_events = [
+    [
+        {t: 11.5, team: midTeam, players: [midPlayer]},
+        {t: 13.5, team: killTeam, players: [killPlayer]}
+    ],
+    []
+];
+assert(viewer.validatePayload(timedPayload));
+assert.strictEqual(viewer.touchEventIndex(timedSet.touch_events[0], 11.499), -1);
+assert.strictEqual(viewer.touchEventIndex(timedSet.touch_events[0], 11.5), 0);
+assert.strictEqual(viewer.touchEventIndex(timedSet.touch_events[0], 13.499), 0);
+assert.strictEqual(viewer.touchEventIndex(timedSet.touch_events[0], 13.5), 1);
+assert.strictEqual(viewer.touchEventIndex([], 12), -1);
+var beforeTouch = viewer.effectiveSnapshot(timedSet, 0, 11.4, true);
+assert.strictEqual(beforeTouch.touchIndex, -1);
+assert.strictEqual(beforeTouch.snapshot.team.touches, 0);
+var firstTouch = viewer.effectiveSnapshot(timedSet, 0, 11.5, true);
+assert.strictEqual(firstTouch.touchIndex, 0);
+assert.strictEqual(firstTouch.snapshot.team.touches, 1);
+assert.strictEqual(firstTouch.snapshot.score[0], 0);
+assert.strictEqual(firstTouch.snapshot.longest, null);
+var secondTouch = viewer.effectiveSnapshot(timedSet, 0, 13.5, true);
+assert.strictEqual(secondTouch.touchIndex, 1);
+assert.strictEqual(secondTouch.snapshot.team.kills, 1);
+assert.strictEqual(secondTouch.snapshot.score[0], 0);
+// Unavailable player never applies touch overrides.
+assert.strictEqual(viewer.effectiveSnapshot(timedSet, 0, 13.5, false).touchIndex, -1);
+// Untimed rally 2 stays on base snapshot until end.
+assert.strictEqual(viewer.effectiveSnapshot(timedSet, 1, 34, true).touchIndex, -1);
+assert.strictEqual(viewer.effectiveSnapshot(timedSet, 1, 34, true).snapshot.team.touches, 1);
+// Four-decimal rally end boundary: clamped 10.0004 passes, rounded-below 10.0 fails.
+var fourDec = JSON.parse(JSON.stringify(timedPayload));
+fourDec.sets[0].rallies[0].end = 10.0004;
+fourDec.sets[0].snapshots.forEach(function (snap) {
+    if (snap.longest && snap.longest.id === fourDec.sets[0].rallies[0].id) {
+        snap.longest.duration = fourDec.sets[0].rallies[0].end - fourDec.sets[0].rallies[0].start;
+    }
+});
+fourDec.sets[0].touch_events = [[], [{t: 10.0004, team: midTeam, players: [midPlayer]}]];
+assert.strictEqual(viewer.validTouchEvents(fourDec.sets[0]), true);
+assert.strictEqual(viewer.validatePayload(fourDec), true);
+fourDec.sets[0].touch_events[1][0].t = 10.0;
+assert.strictEqual(viewer.validTouchEvents(fourDec.sets[0]), false);
+assert.strictEqual(viewer.validatePayload(fourDec), true);
+assert.strictEqual(fourDec.sets[0].touch_events, undefined);
+// Invalid touch_events are rejected by validTouchEvents, dropped by validatePayload,
+// and fall back cleanly to rally-end snapshots without failing the whole watch page.
+function assertDroppedTouchEvents(mutate) {
+    var bad = JSON.parse(JSON.stringify(timedPayload));
+    mutate(bad);
+    assert.strictEqual(viewer.validTouchEvents(bad.sets[0]), false);
+    assert.strictEqual(viewer.validatePayload(bad), true);
+    assert.strictEqual(bad.sets[0].touch_events, undefined);
+    assert.strictEqual(viewer.effectiveSnapshot(bad.sets[0], 0, 13.5, true).touchIndex, -1);
+}
+assertDroppedTouchEvents(function (bad) { bad.sets[0].touch_events[0][1].t = 11.0; });
+assertDroppedTouchEvents(function (bad) { bad.sets[0].touch_events[0][1].t = 15.0; });
+assertDroppedTouchEvents(function (bad) {
+    bad.sets[0].touch_events[0][0].players[0].number = '99';
+});
+assertDroppedTouchEvents(function (bad) { bad.sets[0].touch_events[0][0].team.rating = 11; });
+console.log('Viewer tests passed: boundaries, rewind, zero-duration, navigation, first-play seeks, unavailable clocks, readiness, buffering, set resets, validation, touch events and failure.');

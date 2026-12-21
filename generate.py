@@ -27,7 +27,14 @@ from datetime import date
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
-from analytics import calculate_efficiency, load_team_config, parse_log
+from analytics import (
+    apply_touches_to_replay,
+    calculate_efficiency,
+    load_team_config,
+    load_touches_sidecar,
+    parse_log,
+    touches_sidecar_path,
+)
 from db import (
     get_all_matches_meta,
     get_all_player_nums,
@@ -237,6 +244,12 @@ def _generate_dataset(team_slug, tournament_slug, ds_dir, today):
     for txt_path in txt_files:
         log_text = txt_path.read_text(encoding='utf-8')
         parsed = parse_log(log_text, positions)
+        sidecar = touches_sidecar_path(txt_path)
+        if sidecar.is_file():
+            # Sidecar warnings are reported by validate_logs.py (R12); generation falls back.
+            touches_doc, _ = load_touches_sidecar(sidecar)
+            if touches_doc is not None:
+                apply_touches_to_replay(parsed['replay'], touches_doc, positions)
         stem = txt_path.stem
         replays[stem] = parsed['replay']
         eligible = any(item['eligible'] for item in parsed['replay']['sets'])

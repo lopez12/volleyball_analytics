@@ -115,11 +115,50 @@
                     if (scenario) {
                         var scenarioSet = document.getElementById('replay-set');
                         scenarioSet.value = scenario === 'boundaries' ? '2' :
-                            (scenario === 'notes' ? '0' : '3');
+                            (scenario === 'notes' ? '0' :
+                                (scenario === 'touches' ? '5' : '3'));
                         scenarioSet.dispatchEvent(new Event('change'));
                         update();
                         chips().forEach(function (button, index) { neutral(button, index + 1); });
-                        if (scenario === 'notes') {
+                        if (scenario === 'touches') {
+                            var sSelect = document.getElementById('replay-spotlight-select');
+                            sSelect.value = '7';
+                            sSelect.dispatchEvent(new Event('change'));
+                            clock = 11.499;
+                            update();
+                            assert(score() === '0 – 0' &&
+                                !document.querySelector('#replay-players tr'),
+                                'Touch revealed before t + 1.0s');
+                            clock = 11.5;
+                            update();
+                            assert(score() === '0 – 0', 'Mid-rally touch changed the score');
+                            assert(values('#replay-players tr td').slice(0, 4).join('|')
+                                .endsWith('|1|0|0'),
+                                'First touch did not update table row');
+                            assert(document.querySelector('#replay-players tr')
+                                .classList.contains('replay-value-pulse'),
+                                'First touch row did not pulse');
+                            assert(document.querySelector('#replay-spotlight .rating-pill')
+                                .classList.contains('replay-value-pulse'),
+                                'First touch spotlight did not pulse');
+                            neutral(chips()[0], 1);
+                            clock = 13.5;
+                            update();
+                            assert(score() === '0 – 0', 'Kill touch changed score before rally end');
+                            assert(document.querySelector('#replay-cards .stat-card:nth-child(2) .stat-value')
+                                .textContent === '1',
+                                'Kill touch did not update Kills card');
+                            neutral(chips()[0], 1);
+                            clock = 11.5;
+                            update();
+                            assert(document.querySelector('#replay-cards .stat-card:nth-child(2) .stat-value')
+                                .textContent === '0',
+                                'Rewinding between touches did not restore Kills card');
+                            clock = 16;
+                            update();
+                            assert(score() === '1 – 0' && chips()[0].textContent === '1 +',
+                                'Rally end did not reveal score and outcome chip');
+                        } else if (scenario === 'notes') {
                             assert(document.getElementById('replay-scope').hidden &&
                                 document.getElementById('replay-reconciliation').hidden,
                                 'Verified normal set shows routine notes');

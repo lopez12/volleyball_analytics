@@ -30,6 +30,79 @@
         return active || (index ? set.rallies[index - 1] : null);
     }
 
+    function touchEventIndex(events, time) {
+        if (!Array.isArray(events) || !events.length || time < events[0].t) return -1;
+        var low = 0;
+        var high = events.length;
+        while (low < high) {
+            var middle = Math.floor((low + high) / 2);
+            if (events[middle].t <= time) low = middle + 1;
+            else high = middle;
+        }
+        return low - 1;
+    }
+
+    function effectiveSnapshot(set, index, time, available) {
+        var base = set.snapshots[index];
+        if (!available || !Array.isArray(set.touch_events) || index >= set.rallies.length) {
+            return {snapshot: base, touchIndex: -1};
+        }
+        var events = set.touch_events[index];
+        var touchIndex = touchEventIndex(events, time);
+        if (touchIndex < 0) return {snapshot: base, touchIndex: -1};
+        var event = events[touchIndex];
+        var overrides = {};
+        event.players.forEach(function (row) { overrides[row.number] = row; });
+        var players = base.players.map(function (row) {
+            return Object.prototype.hasOwnProperty.call(overrides, row.number) ?
+                overrides[row.number] : row;
+        });
+        return {
+            snapshot: {
+                score: base.score,
+                longest: base.longest,
+                team: event.team,
+                players: players
+            },
+            touchIndex: touchIndex
+        };
+    }
+
+    function validCounts(row) {
+        return row && typeof row === 'object' &&
+            ['touches', 'points', 'aces', 'kills', 'blocks', 'errors'].every(function (key) {
+                return Number.isInteger(row[key]) && row[key] >= 0;
+            }) && (row.rating === null || (finite(row.rating) &&
+                row.rating >= 1 && row.rating <= 10)) &&
+            (row.attack_efficiency === null || (finite(row.attack_efficiency) &&
+                Math.abs(row.attack_efficiency) <= 1));
+    }
+
+    function validTouchEvents(set) {
+        if (!Array.isArray(set.touch_events) ||
+                set.touch_events.length !== set.rallies.length) return false;
+        var knownPlayers = {};
+        set.snapshots[0].players.forEach(function (row) { knownPlayers[row.number] = true; });
+        return set.touch_events.every(function (events, index) {
+            if (!Array.isArray(events)) return false;
+            var minT = index > 0 ? set.rallies[index - 1].end - 1e-6 : 0;
+            var maxT = set.rallies[index].end;
+            var prevT = null;
+            return events.every(function (ev) {
+                if (!ev || typeof ev !== 'object' || !finite(ev.t) ||
+                        ev.t < minT || ev.t >= maxT ||
+                        (prevT !== null && ev.t <= prevT) ||
+                        !validCounts(ev.team) || !Array.isArray(ev.players)) return false;
+                prevT = ev.t;
+                return ev.players.every(function (row) {
+                    return row && typeof row.number === 'string' &&
+                        Object.prototype.hasOwnProperty.call(knownPlayers, row.number) &&
+                        validCounts(row);
+                });
+            });
+        });
+    }
+
     function validatePayload(payload) {
         if (!payload || !Array.isArray(payload.sets) || !payload.sets.length ||
                 !payload.names || typeof payload.names !== 'object') return false;
@@ -55,7 +128,7 @@
                 ids[rally.id] = true;
                 return true;
             });
-            return valid && set.snapshots.every(function (snapshot, index) {
+            var validSnapshots = valid && set.snapshots.every(function (snapshot, index) {
                 if (!snapshot || !Array.isArray(snapshot.score) || snapshot.score.length !== 2 ||
                         !snapshot.score.every(function (value) {
                             return Number.isInteger(value) && value >= 0;
@@ -66,19 +139,11 @@
                                 (index === 0 && value !== set.start_score[side]);
                         }) ||
                         !snapshot.team || !Array.isArray(snapshot.players)) return false;
-                function counts(row) {
-                    return ['touches', 'points', 'aces', 'kills', 'blocks', 'errors'].every(function (key) {
-                        return Number.isInteger(row[key]) && row[key] >= 0;
-                    }) && (row.rating === null || (finite(row.rating) &&
-                        row.rating >= 1 && row.rating <= 10)) &&
-                        (row.attack_efficiency === null || (finite(row.attack_efficiency) &&
-                        Math.abs(row.attack_efficiency) <= 1));
-                }
                 return (index !== 0 || (snapshot.team.touches === 0 &&
                     snapshot.longest === null && snapshot.players.every(function (row) {
                         return row && row.touches === 0 && row.rating === null;
-                    }))) && counts(snapshot.team) && snapshot.players.every(function (row) {
-                    return row && /^\d+$/.test(row.number) && counts(row);
+                    }))) && validCounts(snapshot.team) && snapshot.players.every(function (row) {
+                    return row && /^\d+$/.test(row.number) && validCounts(row);
                 }) && (snapshot.longest === null || (
                     typeof snapshot.longest === 'object' &&
                     set.rallies.slice(0, index).some(function (rally) {
@@ -87,6 +152,12 @@
                             rally.end - rally.start === snapshot.longest.duration;
                     })));
             });
+            if (!validSnapshots) return false;
+            if (set.touch_events !== undefined && !validTouchEvents(set)) {
+                // Fall back to rally-end updates rather than failing the whole watch page.
+                delete set.touch_events;
+            }
+            return true;
         });
     }
 
@@ -217,7 +288,9 @@
 
     var exported = {
         snapshotIndex: snapshotIndex, nextRally: nextRally, repeatRally: repeatRally,
-        validatePayload: validatePayload, Controller: Controller
+        touchEventIndex: touchEventIndex, effectiveSnapshot: effectiveSnapshot,
+        validTouchEvents: validTouchEvents, validatePayload: validatePayload,
+        Controller: Controller
     };
     if (typeof module !== 'undefined' && module.exports) module.exports = exported;
     if (typeof document === 'undefined') return;
@@ -252,6 +325,8 @@
         return;
     }
     var renderedKey = '';
+    var previousTableSetId = null;
+    var previousTableValues = null;
     var rallySetId = null;
     var timer = null;
     var loadTimeout = null;
@@ -386,8 +461,10 @@
         }
         if (available) clearTimeout(loadTimeout);
         text('status', message);
-        var snapshot = set.snapshots[index];
-        text('score', snapshot.score.join(' \u2013 '));
+        var baseSnapshot = set.snapshots[index];
+        var effective = effectiveSnapshot(set, index, time, available);
+        var snapshot = effective.snapshot;
+        text('score', baseSnapshot.score.join(' \u2013 '));
         var offset = set.start_score.some(function (value) { return value !== 0; });
         var scope = el('scope');
         scope.textContent = offset ? 'Estad\u00edsticas registradas en la grabaci\u00f3n' : '';
@@ -405,7 +482,11 @@
         var active = repeatRally(set, time);
         text('current', active ? 'Set ' + set.number + ' \u00b7 Jugada ' + active.number +
             (time < active.end ? ' en curso' : ' completada') : 'Antes de la primera jugada');
-        var key = set.id + ':' + index;
+        var key = set.id + ':' + index + ':' + effective.touchIndex;
+        if (!available) {
+            previousTableSetId = null;
+            previousTableValues = null;
+        }
         if (renderedKey !== key) {
             renderedKey = key;
             var cards = el('cards');
@@ -417,7 +498,7 @@
                 ['Toques con error', snapshot.team.errors],
                 ['Eficiencia de ataque', snapshot.team.attack_efficiency === null ? '—' :
                     (snapshot.team.attack_efficiency * 100).toFixed(1) + '%'],
-                ['Rally m\u00e1s largo', snapshot.longest ? Math.round(snapshot.longest.duration * 10) / 10 + ' s' : '—']
+                ['Rally m\u00e1s largo', baseSnapshot.longest ? Math.round(baseSnapshot.longest.duration * 10) / 10 + ' s' : '—']
             ].forEach(function (pair) {
                 var card = element('div');
                 card.className = 'stat-card';
@@ -436,6 +517,9 @@
                 if (right.number === selectedPlayer) return 1;
                 return Number(left.number) - Number(right.number);
             });
+            var canPulseRows = available && previousTableSetId === set.id &&
+                previousTableValues !== null;
+            var nextTableValues = {};
             tablePlayers.forEach(function (player) {
                 var row = element('tr');
                 var name = Object.prototype.hasOwnProperty.call(payload.names, player.number) ?
@@ -449,12 +533,21 @@
                 }
                 nameCell.append(element('span', String(name) + ' (#' + player.number + ')'));
                 row.append(nameCell);
-                [player.touches, player.points, player.errors,
-                    player.rating === null ? '—' : player.rating
+                var ratingText = player.rating === null ? '—' : player.rating;
+                [player.touches, player.points, player.errors, ratingText
                 ].forEach(function (value) { row.append(element('td', String(value))); });
+                var sig = [player.touches, player.points, player.errors, ratingText].join('|');
+                nextTableValues[player.number] = sig;
+                if (canPulseRows && previousTableValues[player.number] !== sig) {
+                    row.classList.add('replay-value-pulse');
+                }
                 row.dataset.player = player.number;
                 rows.append(row);
             });
+            if (available) {
+                previousTableSetId = set.id;
+                previousTableValues = nextTableValues;
+            }
         }
         if (rallySetId !== set.id) {
             rallySetId = set.id;

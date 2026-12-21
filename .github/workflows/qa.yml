@@ -67,11 +67,13 @@ jobs:
               | grep -E '^teams/[^/]+/[^/]+/team\.json$' \
               | sed 's#/team\.json$##' || true)
             LOGS=$(echo "$DIFF" | grep -E '^teams/.*\.txt$' || true)
-            # Drop logs already covered by a dataset folder above.
+            SIDECARS=$(echo "$DIFF" | grep -E '^teams/[^/]+/[^/]+/video/.*\.touches\.json$' || true)
+            # Drop logs and sidecars already covered by a dataset folder above.
             for d in $ROSTER_DIRS; do
               LOGS=$(echo "$LOGS" | grep -v -F "$d/" || true)
+              SIDECARS=$(echo "$SIDECARS" | grep -v -F "$d/" || true)
             done
-            TARGETS=$(printf '%s\n' "$ROSTER_DIRS" "$LOGS" | sed '/^$/d' | sort -u)
+            TARGETS=$(printf '%s\n' "$ROSTER_DIRS" "$LOGS" "$SIDECARS" | sed '/^$/d' | sort -u)
             if [ -z "$TARGETS" ]; then
               echo "No match logs or rosters changed in this PR - nothing to validate."
               exit 0

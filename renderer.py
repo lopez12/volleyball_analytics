@@ -1074,8 +1074,11 @@ def render_watch_page(
     Returns:
         str: A static HTML document; synchronized playback requires HTTP(S).
     """
-    sets = [
-        {
+    sets = []
+    for item in replay['sets']:
+        if not item['eligible']:
+            continue
+        entry = {
             key: item[key]
             for key in (
                 'id',
@@ -1087,9 +1090,9 @@ def render_watch_page(
                 'snapshots',
             )
         }
-        for item in replay['sets']
-        if item['eligible']
-    ]
+        if item.get('touch_events'):
+            entry['touch_events'] = item['touch_events']
+        sets.append(entry)
     payload = json.dumps({'sets': sets, 'names': names}, ensure_ascii=False, allow_nan=False)
     # HTML parsers recognize script end tags even in application/json. Escape
     # markup delimiters, not JSON quotes, so JSON.parse recovers the exact data.

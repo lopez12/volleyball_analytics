@@ -420,6 +420,8 @@ It reports two severities:
 
 **R11 (`@role:`):** malformed syntax or an unknown position code is an **ERROR**, and a player number missing from the roster is an R2 **ERROR**. Assigning the same player twice in one block, an override for a player with no touches in that block, or a `@role:` line after the block's first rally are **WARN**. Only a bare `---` line separates sets, so in a file without one `@role:` applies to the whole match.
 
+**R12 (`video/<match>.touches.json`):** optional per-touch timing sidecar (always **WARN**, never fails a log edit unless `--strict` is given). Checks schema, file size budget (`100 KB`, `TOUCHES_MAX_BYTES`; `.court.json` adds its own budget in M2), `set_index` / `rally_index`, exact `tokens` match against the log, finite non-decreasing times within `run_window` (or `[prev_end, rally.end + 2.0]` when omitted), warns on touches overlapping an adjacent rally window, and reports orphan `video/*.touches.json` files without a paired `matches/*.txt` log (including in directory and whole-repo scans). Missing or mismatched rallies fall back to rally-end updates. On PRs, `qa.yml` also triggers validation when only `teams/*/*/video/*.touches.json` changes.
+
 The _outcome-completeness_ check is intentionally advisory: legacy logs without outcome tokens still work via the heuristic fallback, so they are exempt. Use `--strict` if you want warnings to fail too.
 
 On every pull request to `main`, or to an epic integration branch (`fix_*`, e.g. `fix_71`, which collects a multi-phase epic's PRs before it merges into `main`), `.github/workflows/qa.yml` runs two jobs in parallel:
@@ -592,6 +594,8 @@ context; an unverified final score keeps the warning that there is no independen
 reconciliation. Verified-set status and ordinary 0–0 scope are not repeated.
 
 Playback starts at 0–0 unless `@start: V-R` records a late recording start: a rally's score and touches appear only when playback reaches its recorded end. Rewinding restores the corresponding earlier snapshot. The full-report backlink contains final results. This is spoiler-safe presentation, not secrecy: the embedded public JSON contains all snapshots.
+
+When an optional `teams/<team>/<tournament>/video/<match>.touches.json` sidecar is present, matched rallies also update player and team statistics **per touch** at `t + 1.0 s` (`TOUCH_REVEAL_DELAY_S`, clamped to `[prev_rally.end, rally.end]`), using the same Python rating formulas. Score, rally outcome chips, and longest rally still change only at the rally's recorded end. Matches without a sidecar (or rallies whose tokens do not match the log) behave identically to rally-end playback.
 
 Eligibility is strict and **per set**, not a new log-validation requirement:
 
