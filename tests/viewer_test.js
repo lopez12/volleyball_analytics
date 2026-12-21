@@ -201,4 +201,61 @@ navigationCase(3, 0, 'rally', 30, false);
     guarded.seek('next');
     assert.deepStrictEqual(calls, []);
 });
-console.log('Viewer tests passed: boundaries, rewind, zero-duration, navigation, first-play seeks, unavailable clocks, readiness, buffering, set resets, validation and failure.');
+// Touch-level live stats (#78 M1). Build from the shared fixture so browser_test.html
+// (which stubs execFileSync with one fixture) runs the exact same assertions as Node.
+var timedPayload = JSON.parse(JSON.stringify(payload));
+timedPayload.sets.pop();
+var timedSet = timedPayload.sets[0];
+var p0 = timedSet.snapshots[1].players[0];
+var midTeam = {touches: 1, aces: 0, kills: 0, blocks: 0, points: 0, errors: 0,
+    attack_efficiency: null, rating: 7.0};
+var midPlayer = {number: p0.number, touches: 1, aces: 0, kills: 0, blocks: 0, points: 0,
+    errors: 0, attack_efficiency: null, rating: 7.0};
+var killTeam = {touches: 2, aces: 0, kills: 1, blocks: 0, points: 1, errors: 0,
+    attack_efficiency: 1.0, rating: 8.5};
+var killPlayer = {number: p0.number, touches: 2, aces: 0, kills: 1, blocks: 0, points: 1,
+    errors: 0, attack_efficiency: 1.0, rating: 8.5};
+timedSet.touch_events = [
+    [
+        {t: 11.5, team: midTeam, players: [midPlayer]},
+        {t: 13.5, team: killTeam, players: [killPlayer]}
+    ],
+    []
+];
+assert(viewer.validatePayload(timedPayload));
+assert.strictEqual(viewer.touchEventIndex(timedSet.touch_events[0], 11.499), -1);
+assert.strictEqual(viewer.touchEventIndex(timedSet.touch_events[0], 11.5), 0);
+assert.strictEqual(viewer.touchEventIndex(timedSet.touch_events[0], 13.499), 0);
+assert.strictEqual(viewer.touchEventIndex(timedSet.touch_events[0], 13.5), 1);
+assert.strictEqual(viewer.touchEventIndex([], 12), -1);
+var beforeTouch = viewer.effectiveSnapshot(timedSet, 0, 11.4, true);
+assert.strictEqual(beforeTouch.touchIndex, -1);
+assert.strictEqual(beforeTouch.snapshot.team.touches, 0);
+var firstTouch = viewer.effectiveSnapshot(timedSet, 0, 11.5, true);
+assert.strictEqual(firstTouch.touchIndex, 0);
+assert.strictEqual(firstTouch.snapshot.team.touches, 1);
+assert.strictEqual(firstTouch.snapshot.score[0], 0);
+assert.strictEqual(firstTouch.snapshot.longest, null);
+var secondTouch = viewer.effectiveSnapshot(timedSet, 0, 13.5, true);
+assert.strictEqual(secondTouch.touchIndex, 1);
+assert.strictEqual(secondTouch.snapshot.team.kills, 1);
+assert.strictEqual(secondTouch.snapshot.score[0], 0);
+// Unavailable player never applies touch overrides.
+assert.strictEqual(viewer.effectiveSnapshot(timedSet, 0, 13.5, false).touchIndex, -1);
+// Untimed rally 2 stays on base snapshot until end.
+assert.strictEqual(viewer.effectiveSnapshot(timedSet, 1, 34, true).touchIndex, -1);
+assert.strictEqual(viewer.effectiveSnapshot(timedSet, 1, 34, true).snapshot.team.touches, 1);
+// Invalid touch_events rejected by validatePayload.
+var badTouches = JSON.parse(JSON.stringify(timedPayload));
+badTouches.sets[0].touch_events[0][1].t = 11.0; // non-ascending
+assert.strictEqual(viewer.validatePayload(badTouches), false);
+badTouches = JSON.parse(JSON.stringify(timedPayload));
+badTouches.sets[0].touch_events[0][1].t = 15.0; // equals rally end
+assert.strictEqual(viewer.validatePayload(badTouches), false);
+badTouches = JSON.parse(JSON.stringify(timedPayload));
+badTouches.sets[0].touch_events[0][0].players[0].number = '99'; // unknown player
+assert.strictEqual(viewer.validatePayload(badTouches), false);
+badTouches = JSON.parse(JSON.stringify(timedPayload));
+badTouches.sets[0].touch_events[0][0].team.rating = 11; // invalid rating
+assert.strictEqual(viewer.validatePayload(badTouches), false);
+console.log('Viewer tests passed: boundaries, rewind, zero-duration, navigation, first-play seeks, unavailable clocks, readiness, buffering, set resets, validation, touch events and failure.');

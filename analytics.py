@@ -8,6 +8,7 @@ import json
 import math
 import re
 from datetime import date as _date
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 # ---------------------------------------------------------------------------
@@ -25,6 +26,11 @@ FULL_NAMES = {
 }
 ACTIONS = list(FULL_NAMES.keys())
 GRADES = ['#', '+', '!', '-']
+
+TOUCH_REVEAL_DELAY_S = 1.0
+TOUCH_FALLBACK_TAIL_S = 2.0
+TOUCHES_SCHEMA_VERSION = 1
+TOUCHES_KIND = 'va-touch-times'
 
 # Shared grade values and player-rating constants. Derived from the
 # 2026-11-11 analysis (#56) and frozen: never recomputed per dataset.
@@ -354,7 +360,292 @@ def _record_assists(tokens, players, team):
 # ---------------------------------------------------------------------------
 
 
-def parse_log(log_string, positions=None):
+def _is_finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def touches_sidecar_path(txt_path):
+    """Return the optional ``video/<stem>.touches.json`` path for a match log."""
+    path = Path(txt_path)
+    return path.parent.parent / 'video' / f'{path.stem}.touches.json'
+
+
+def load_touches_sidecar(path):
+    """Load and minimally validate a ``.touches.json`` sidecar file.
+
+    Returns:
+        tuple[dict | None, list[str]]: ``(document, warnings)``. On failure,
+            ``document`` is ``None`` and ``warnings`` explains why.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        return None, [f'could not read touches sidecar: {exc}']
+    if not isinstance(data, dict):
+        return None, ['touches sidecar must be a JSON object']
+    if type(data.get('schema_version')) is not int or data['schema_version'] != (
+        TOUCHES_SCHEMA_VERSION
+    ):
+        return None, [
+            f'unsupported touches sidecar schema_version {data.get("schema_version")!r} '
+            f'(expected {TOUCHES_SCHEMA_VERSION})'
+        ]
+    if data.get('kind') != TOUCHES_KIND:
+        return None, [
+            f'unexpected touches sidecar kind {data.get("kind")!r} (expected {TOUCHES_KIND!r})'
+        ]
+    if not isinstance(data.get('sets'), list):
+        return None, ['touches sidecar must contain a sets list']
+    return data, []
+
+
+def validate_and_align_touches(replay, touches_doc):
+    """Validate a ``.touches.json`` document against ``replay`` and align valid rallies.
+
+    Overlap touches (``t < prev_rally.end`` or ``t > rally.end``) inside the
+    sidecar's ``run_window`` are kept with a warning and clamped at reveal time.
+    Invalid or token-mismatched rallies emit a warning and fall back to rally end.
+
+    Returns:
+        tuple[dict[int, dict[int, list[float]]], list[tuple[str, str]]]:
+            ``(aligned_by_set_and_rally, warnings)`` where each warning is
+            ``(message, token)``.
+    """
+    warnings = []
+    aligned = {}
+    if not isinstance(touches_doc, dict):
+        return aligned, [('touches sidecar must be a JSON object', '')]
+    if type(touches_doc.get('schema_version')) is not int or (
+        touches_doc['schema_version'] != TOUCHES_SCHEMA_VERSION
+    ):
+        return aligned, [
+            (
+                f'unsupported touches sidecar schema_version {touches_doc.get("schema_version")!r} '
+                f'(expected {TOUCHES_SCHEMA_VERSION})',
+                '',
+            )
+        ]
+    if touches_doc.get('kind') != TOUCHES_KIND:
+        return aligned, [
+            (
+                f'unexpected touches sidecar kind {touches_doc.get("kind")!r} '
+                f'(expected {TOUCHES_KIND!r})',
+                '',
+            )
+        ]
+    sets = touches_doc.get('sets')
+    if not isinstance(sets, list):
+        return aligned, [('touches sidecar must contain a sets list', '')]
+
+    replay_by_num = {s['number']: s for s in replay.get('sets', ())}
+    seen_sets = set()
+    for set_entry in sets:
+        if not isinstance(set_entry, dict):
+            warnings.append(('touches set entry must be an object', ''))
+            continue
+        set_index = set_entry.get('set_index')
+        if type(set_index) is not int or set_index < 1:
+            warnings.append((f'invalid set_index {set_index!r} in touches sidecar', ''))
+            continue
+        if set_index in seen_sets:
+            warnings.append((f'duplicate set_index {set_index} in touches sidecar', f's{set_index}'))
+            continue
+        seen_sets.add(set_index)
+        rallies = set_entry.get('rallies')
+        if not isinstance(rallies, list):
+            warnings.append((f'set {set_index} rallies must be a list', f's{set_index}'))
+            continue
+        replay_set = replay_by_num.get(set_index)
+        if replay_set is None:
+            warnings.append((f'set {set_index} not found in match log', f's{set_index}'))
+            continue
+        if not replay_set['eligible']:
+            if rallies:
+                warnings.append(
+                    (f'set {set_index} is not replay-eligible; touches ignored', f's{set_index}')
+                )
+            continue
+
+        set_rallies = replay_set['rallies']
+        rally_map = {r['number']: (i, r) for i, r in enumerate(set_rallies)}
+        seen_rallies = set()
+        aligned_set = {}
+        for entry in rallies:
+            if not isinstance(entry, dict):
+                warnings.append(('touches rally entry must be an object', f's{set_index}'))
+                continue
+            rally_index = entry.get('rally_index')
+            if type(rally_index) is not int or rally_index < 1:
+                warnings.append(
+                    (f'invalid rally_index {rally_index!r} in set {set_index}', f's{set_index}')
+                )
+                continue
+            tag = f's{set_index}-r{rally_index}'
+            if rally_index in seen_rallies:
+                warnings.append((f'duplicate rally_index {rally_index} in set {set_index}', tag))
+                continue
+            seen_rallies.add(rally_index)
+            match = rally_map.get(rally_index)
+            if match is None:
+                warnings.append((f'rally {tag} not found in match log', tag))
+                continue
+            idx, rally = match
+            tokens = entry.get('tokens')
+            if not isinstance(tokens, list) or not all(isinstance(tok, str) for tok in tokens):
+                warnings.append((f'rally {tag} tokens must be a list of strings', tag))
+                continue
+            if not tokens:
+                warnings.append((f'rally {tag} has empty tokens list; falling back to rally end', tag))
+                continue
+            if tokens != rally['tokens']:
+                warnings.append(
+                    (f'rally {tag} tokens do not match log; falling back to rally end', tag)
+                )
+                continue
+            raw_times = entry.get('t')
+            if not isinstance(raw_times, list) or len(raw_times) != len(tokens):
+                warnings.append((f'rally {tag} times must match tokens length', tag))
+                continue
+            if not all(_is_finite_number(tv) and tv >= 0 for tv in raw_times):
+                warnings.append((f'rally {tag} contains invalid or negative touch times', tag))
+                continue
+            times = [float(tv) for tv in raw_times]
+            if any(times[k] < times[k - 1] for k in range(1, len(times))):
+                warnings.append((f'rally {tag} touch times are not non-decreasing', tag))
+                continue
+
+            prev_end = set_rallies[idx - 1]['end'] if idx > 0 else 0.0
+            run_window = entry.get('run_window')
+            if run_window is not None:
+                if (
+                    not isinstance(run_window, list)
+                    or len(run_window) != 2
+                    or not all(_is_finite_number(v) for v in run_window)
+                    or run_window[0] > run_window[1]
+                ):
+                    warnings.append((f'rally {tag} has malformed run_window', tag))
+                    continue
+                lo, hi = float(run_window[0]), float(run_window[1])
+                if any(tv < lo - 1e-6 or tv > hi + 1e-6 for tv in times):
+                    warnings.append(
+                        (
+                            f'rally {tag} touch time outside run_window [{lo}, {hi}]; '
+                            'falling back to rally end',
+                            tag,
+                        )
+                    )
+                    continue
+            else:
+                lo, hi = prev_end, rally['end'] + TOUCH_FALLBACK_TAIL_S
+                if any(tv < lo - 1e-6 or tv > hi + 1e-6 for tv in times):
+                    warnings.append(
+                        (
+                            f'rally {tag} touch time outside fallback window [{lo}, {hi}]; '
+                            'falling back to rally end',
+                            tag,
+                        )
+                    )
+                    continue
+
+            if any(tv < prev_end - 1e-6 or tv > rally['end'] + 1e-6 for tv in times):
+                warnings.append(
+                    (
+                        f'rally {tag} touch time overlaps adjacent rally window; '
+                        'clamped at display time',
+                        tag,
+                    )
+                )
+            aligned_set[rally_index] = times
+        if aligned_set:
+            aligned[set_index] = aligned_set
+    return aligned, warnings
+
+
+def apply_touches_to_replay(replay, touches_doc, positions=None, delay_s=TOUCH_REVEAL_DELAY_S):
+    """Attach optional per-rally ``touch_events`` to eligible sets in ``replay``.
+
+    Keeps rally-end ``snapshots`` untouched (score, outcome chips and longest
+    rally remain rally-end only). Sets with no matched touch events are left
+    without a ``touch_events`` key so no-sidecar payloads stay unchanged.
+
+    Returns:
+        list[tuple[str, str]]: Alignment warnings ``(message, token)``.
+    """
+    positions = positions or {}
+    aligned, warnings = validate_and_align_touches(replay, touches_doc)
+    for replay_set in replay.get('sets', ()):
+        if not replay_set['eligible']:
+            continue
+        aligned_set = aligned.get(replay_set['number'])
+        if not aligned_set:
+            continue
+        rallies = replay_set['rallies']
+        roles = (replay_set.get('source') or {}).get('roles') or {}
+        team = _new_stats()
+        players = {
+            _RE_ANY.match(token).group(1): _new_stats()
+            for rally in rallies
+            for token in rally['tokens']
+            if _RE_ANY.match(token).group(1)
+        }
+
+        def player_rating(num, stats, roles=roles):
+            block = {
+                'touches': stats['total'],
+                'sets': stats['actions']['E']['tot'],
+                'role': roles.get(num),
+            }
+            return calculate_player_rating(
+                {**stats, 'role_blocks': [block]}, positions.get(num, 'U')
+            )
+
+        per_rally_events = []
+        has_any_event = False
+        for idx, rally in enumerate(rallies):
+            prev_end = rallies[idx - 1]['end'] if idx > 0 else 0.0
+            base_players = {row['number']: row for row in replay_set['snapshots'][idx]['players']}
+            times = aligned_set.get(rally['number'])
+            if times is None:
+                for token in rally['tokens']:
+                    num, action, grade = _RE_ANY.match(token).groups()
+                    _record(team, action, grade)
+                    if num:
+                        _record(players[num], action, grade)
+                _record_assists(rally['tokens'], players, team)
+                per_rally_events.append([])
+                continue
+
+            events = []
+            for k, (token, touch_t) in enumerate(zip(rally['tokens'], times)):
+                num, action, grade = _RE_ANY.match(token).groups()
+                _record(team, action, grade)
+                if num:
+                    _record(players[num], action, grade)
+                if k > 0:
+                    _record_assists([rally['tokens'][k - 1], token], players, team)
+                reveal_t = round(min(max(touch_t + delay_s, prev_end), rally['end']), 3)
+                if reveal_t >= rally['end']:
+                    continue
+                team_counts = _replay_counts(team, calculate_rating(team))
+                changed_players = []
+                for pnum, stats in sorted(players.items(), key=lambda item: int(item[0])):
+                    row = {'number': pnum, **_replay_counts(stats, player_rating(pnum, stats))}
+                    if row != base_players[pnum]:
+                        changed_players.append(row)
+                event = {'t': reveal_t, 'team': team_counts, 'players': changed_players}
+                if events and events[-1]['t'] == reveal_t:
+                    events[-1] = event
+                else:
+                    events.append(event)
+            if events:
+                has_any_event = True
+            per_rally_events.append(events)
+        if has_any_event:
+            replay_set['touch_events'] = per_rally_events
+    return warnings
+
+
+def parse_log(log_string, positions=None, touches=None):
     """Parse a raw match log string and return structured statistics for all players and the team.
 
     Each non-empty line in the log represents one rally. Tokens within a line are
@@ -577,6 +868,9 @@ def parse_log(log_string, positions=None):
 
     close_block()
     points = calculate_earned_points(rally_outcomes)
+    replay = build_replay(replay_sets, positions or {})
+    if touches is not None:
+        apply_touches_to_replay(replay, touches, positions or {})
     return {
         'players': players,
         'team': team,
@@ -587,7 +881,7 @@ def parse_log(log_string, positions=None):
         'youtube_urls': youtube_urls,
         'set_scores': set_scores,
         'match_date': match_date,
-        'replay': build_replay(replay_sets, positions or {}),
+        'replay': replay,
     }
 
 

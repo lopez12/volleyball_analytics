@@ -66,7 +66,30 @@ def main():
         ]['sets'][0]
         unverified['id'] = 'unverified'
         unverified['number'] = 5
-        mixed['sets'].extend([boundaries, inconsistent, unverified])
+        touches_set = parse_log(
+            '@youtube: https://youtu.be/abcdefghijk\n7R+ 7A# @won @t:10-16\n@set: 1-0',
+            {'7': 'OH'},
+            touches={
+                'schema_version': 1,
+                'kind': 'va-touch-times',
+                'sets': [
+                    {
+                        'set_index': 1,
+                        'rallies': [
+                            {
+                                'rally_index': 1,
+                                'run_window': [3.0, 18.0],
+                                'tokens': ['7R+', '7A#'],
+                                't': [10.5, 12.5],
+                            }
+                        ],
+                    }
+                ],
+            },
+        )['replay']['sets'][0]
+        touches_set['id'] = 'touches'
+        touches_set['number'] = 6
+        mixed['sets'].extend([boundaries, inconsistent, unverified, touches_set])
         page = render_watch_page('Synthetic test', mixed, {'7': '<img src=x>'}, 'report.html')
         page = page.replace(
             '<script src="viewer.js" defer></script>',
@@ -1132,6 +1155,7 @@ next();
                     1440,
                     '<p id="browser-smoke-result">PASS</p>',
                 ),
+                ('watch.html?scenario=touches', 1440, '<p id="browser-smoke-result">PASS</p>'),
                 ('chart-test.html', 412, 'id="chart-browser-result"'),
                 ('logger/index.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
                 ('logger-mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
