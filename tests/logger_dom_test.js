@@ -653,10 +653,264 @@
         sessionStorage.setItem('logger-landings-phase', 'reload');
         location.reload();
     }
+    async function runTouchReviewTests(query) {
+        var origAppend = document.head.appendChild.bind(document.head);
+        document.head.appendChild = function (node) {
+            if (node && node.src === 'https://www.youtube.com/iframe_api') {
+                setTimeout(function () { if (window.onYouTubeIframeAPIReady) window.onYouTubeIframeAPIReady(); }, 0);
+                return node;
+            }
+            return origAppend(node);
+        };
+        window.YT = {
+            Player: function (id, opts) {
+                var api = {
+                    seekTo: function () {},
+                    playVideo: function () {},
+                    pauseVideo: function () {},
+                    getCurrentTime: function () { return 12.0; },
+                    getDuration: function () { return 120; },
+                    getPlayerState: function () { return 2; },
+                    setPlaybackRate: function () {},
+                    destroy: function () {}
+                };
+                setTimeout(function () { opts.events.onReady(); }, 0);
+                return api;
+            }
+        };
+        function checkTrLayout() {
+            assert(document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1,
+                'Touch-review mode overflows viewport (' + document.documentElement.scrollWidth +
+                ' > ' + document.documentElement.clientWidth + ')');
+            document.querySelectorAll('#analysis-video-bar button, #analysis-touch-review-panel button').forEach(function (btn) {
+                if (btn.hidden || btn.offsetParent === null) return;
+                var box = btn.getBoundingClientRect();
+                assert(box.width >= 44 && box.height >= 44,
+                    'Touch-review button below 44x44: ' + btn.textContent + ' ' + box.width + 'x' + box.height);
+            });
+        }
+        function pressKey(k) {
+            document.body.dispatchEvent(new KeyboardEvent('keydown', {key: k, bubbles: true, cancelable: true}));
+        }
+        function stubLocal(name, width, height, duration) {
+            var transfer = new DataTransfer();
+            transfer.items.add(new File([''], name || 'set1.mp4', {type: 'video/mp4'}));
+            var node = el('lg-local-video-input');
+            node.files = transfer.files;
+            node.dispatchEvent(new Event('change'));
+            var vid = el('lg-local-video');
+            var simTime = 0.0;
+            var simPaused = true;
+            Object.defineProperty(vid, 'videoWidth', { configurable: true, get: function () { return width; } });
+            Object.defineProperty(vid, 'videoHeight', { configurable: true, get: function () { return height; } });
+            Object.defineProperty(vid, 'duration', { configurable: true, get: function () { return duration; } });
+            Object.defineProperty(vid, 'paused', { configurable: true, get: function () { return simPaused; } });
+            Object.defineProperty(vid, 'currentTime', {
+                configurable: true,
+                get: function () { return simTime; },
+                set: function (v) { simTime = v; }
+            });
+            vid.play = function () { simPaused = false; vid.dispatchEvent(new Event('play')); return Promise.resolve(); };
+            vid.pause = function () { simPaused = true; vid.dispatchEvent(new Event('pause')); };
+            vid.dispatchEvent(new Event('loadedmetadata'));
+            return {
+                el: vid,
+                getTime: function () { return simTime; },
+                setTime: function (v) { simTime = v; vid.dispatchEvent(new Event('timeupdate')); },
+                isPaused: function () { return simPaused; }
+            };
+        }
+
+        if (sessionStorage.getItem('logger-tr-phase') === 'reload') {
+            sessionStorage.removeItem('logger-tr-phase');
+            await waitFor(function () {
+                location.hash = '#review';
+                window.dispatchEvent(new Event('hashchange'));
+                return !el('review-export-touch-review').hidden;
+            }, 'touch-review reload restore');
+            var captured = {};
+            var origCreate = URL.createObjectURL;
+            var origClick = HTMLAnchorElement.prototype.click;
+            var lastName = '';
+            URL.createObjectURL = function (blob) {
+                var r = new FileReader();
+                r.onload = function () { captured[lastName] = String(r.result || ''); };
+                r.readAsText(blob);
+                return 'blob:test';
+            };
+            HTMLAnchorElement.prototype.click = function () { lastName = this.download || ''; };
+            el('review-export-touch-review').click();
+            await waitFor(function () { return !!captured['01_rival.touch-review.json']; }, 'tr export blob');
+            URL.createObjectURL = origCreate;
+            HTMLAnchorElement.prototype.click = origClick;
+
+            // Verify import attaches only matching tokens and reports mismatches in Spanish.
+            var impObj = JSON.parse(captured['01_rival.touch-review.json']);
+            impObj.sets[0].rallies.push({
+                rally_index: 3, tokens: ['99S#'], status: 'complete',
+                own: [{t: 41.0}], own_extra: [], rival: [], note: null
+            });
+            var trIn = el('lg-import-touch-review');
+            var dt = new DataTransfer();
+            dt.items.add(new File([JSON.stringify(impObj)], '01_rival.touch-review.json', {type: 'application/json'}));
+            trIn.files = dt.files;
+            trIn.dispatchEvent(new Event('change'));
+            await waitFor(function () {
+                return !el('analysis-va-banner').hidden &&
+                    el('analysis-va-banner').textContent.includes('tokens no coinciden');
+            }, 'tr import mismatch warning');
+
+            // Verify .txt matches baseline byte-for-byte.
+            var beforeTxt = sessionStorage.getItem('logger-tr-txt');
+            sessionStorage.removeItem('logger-tr-txt');
+            location.hash = '#review';
+            window.dispatchEvent(new Event('hashchange'));
+            assert(el('review-log').textContent === beforeTxt, '.txt changed after touch-review mode');
+
+            var pre = document.createElement('pre');
+            pre.id = 'touch-review-export-json';
+            pre.textContent = captured['01_rival.touch-review.json'];
+            document.body.append(pre);
+            finish('PASS');
+            return;
+        }
+
+        el('home-new').click();
+        location.hash = '#setup';
+        input('#setup-dataset', 'test/test');
+        input('#setup-opponent', 'Rival');
+        input('#setup-order', '01');
+        input('.lg-set__score-v', '2');
+        input('.lg-set__score-r', '1');
+        el('setup-start').click();
+        analysisScreen();
+
+        var logTxt = '@set: 2-1\n@youtube: https://youtu.be/abcdefghijk\n7S+ 12E# 5A# @won @t:10-18\n7R+ 12E+ 8A- @lost @t:25-32\n@won:se @t:40-44';
+        var transfer = new DataTransfer();
+        transfer.items.add(new File([logTxt], '01_rival.txt', {type: 'text/plain'}));
+        el('lg-import-file').files = transfer.files;
+        el('lg-import-file').dispatchEvent(new Event('change'));
+        await waitFor(function () { return document.querySelectorAll('#analysis-rallies .lg-rally').length === 3; }, 'tr log import');
+
+        // Record baseline .txt before entering touch-review mode.
+        location.hash = '#review';
+        window.dispatchEvent(new Event('hashchange'));
+        var baselineTxt = el('review-log').textContent;
+        sessionStorage.setItem('logger-tr-txt', baselineTxt);
+        analysisScreen();
+
+        // YouTube-only: toggle disabled and hint shown.
+        await waitFor(function () { return !!el('video-touch-mode-toggle'); }, 'tr toggle present');
+        assert(el('video-touch-mode-toggle').disabled, 'Marcar toques must be disabled without local video');
+        assert(el('analysis-video-bar').textContent.includes('video local'), 'Missing YouTube disabled hint');
+
+        // Load local video and enter touch-marking mode.
+        var vid = stubLocal('set1.mp4', 1920, 1080, 120);
+        assert(!el('video-touch-mode-toggle').disabled, 'Marcar toques should be enabled with local video');
+        el('video-touch-mode-toggle').click();
+        await waitFor(function () { return !el('analysis-touch-review-panel').hidden; }, 'tr panel open');
+        assert(Math.abs(vid.el.playbackRate - 0.25) < 0.001, 'Touch mode must set 0.25x');
+        assert(Math.abs(vid.getTime() - 6.0) < 0.01 && vid.isPaused(), 'Entry must seek to start-4.0 paused');
+        checkTrLayout();
+
+        // Grading keys are inert in touch mode.
+        var chainBefore = el('analysis-chain').textContent;
+        pressKey('7');
+        pressKey('A');
+        pressKey('#');
+        assert(el('analysis-chain').textContent === chainBefore, 'Grading keys mutated chain in touch mode');
+
+        // Space plays, auto-pause fires at end + 2.0 (20.0).
+        pressKey(' ');
+        assert(!vid.isPaused(), 'Space did not play');
+        vid.setTime(20.1);
+        assert(vid.isPaused(), 'Auto-pause did not trigger at end + 2.0');
+
+        // Rally 1 (7S+ 12E# 5A#): J mark, earlier refusal, K rival, H extra, N skip, undo, log_mismatch, retime.
+        vid.setTime(11.0);
+        pressKey('j');
+        assert(el('analysis-touch-review-panel').textContent.includes('Propios: 1/3'), 'J did not mark own[0]');
+        // Refuse earlier own mark.
+        vid.setTime(10.5);
+        pressKey('j');
+        assert(el('analysis-touch-review-panel').textContent.includes('No se puede marcar antes'), 'Earlier own mark not refused');
+        // Mark rival (K), extra (H), skip N, undo Backspace, then log_mismatch button.
+        vid.setTime(12.2);
+        pressKey('k');
+        vid.setTime(13.0);
+        pressKey('h');
+        pressKey('n');
+        assert(el('analysis-touch-review-panel').textContent.includes('no visible'), 'N did not skip as not_visible');
+        pressKey('Backspace');
+        assert(el('analysis-touch-review-panel').textContent.includes('Omitidos: 0'), 'Backspace did not undo skip');
+        document.querySelector('[data-tr-action="skip-log-mismatch"]').click();
+        assert(el('analysis-touch-review-panel').textContent.includes('no coincide'), 'log_mismatch button failed');
+        // Select own[0], retime with video time, Escape deselect.
+        document.querySelector('[data-tr-select="own:0"]').click();
+        vid.setTime(11.5);
+        document.querySelector('[data-tr-action="retime-selected"]').click();
+        assert(el('analysis-touch-review-panel').textContent.includes('0:11.50'), 'Retime failed');
+        pressKey('Escape');
+        assert(!document.querySelector('.lg-tr-panel__editor'), 'Escape did not deselect');
+        // Mark own[2] and complete with Enter -> advances to Rally 2 (25 - 4 = 21.0 paused).
+        vid.setTime(14.5);
+        pressKey('j');
+        pressKey('Enter');
+        await waitFor(function () { return document.querySelector('.lg-replay__pos').textContent.includes('Rally 2 / 3'); }, 'tr rally 2');
+        assert(Math.abs(vid.getTime() - 21.0) < 0.01 && vid.isPaused(), 'Rally 2 did not pre-roll paused');
+
+        // Rally 2: mark only first token (leave partial) and jump to Rally 3 (touchless).
+        vid.setTime(26.0);
+        pressKey('j');
+        el('replay-next').click();
+        await waitFor(function () { return document.querySelector('.lg-replay__pos').textContent.includes('Rally 3 / 3'); }, 'tr rally 3');
+
+        // Rally 3 (@won:se, tokens: []): mark rival K and complete with Enter.
+        vid.setTime(41.2);
+        pressKey('k');
+        var trNote = el('tr-note');
+        trNote.value = 'saque rival a la red';
+        trNote.dispatchEvent(new Event('change', {bubbles: true}));
+        pressKey('Enter');
+
+        // Go back to Rally 1 to inspect layout on mobile/dark checks.
+        await waitFor(function () { return !document.querySelector('.lg-screen.is-touch-review'); }, 'exited after last rally');
+        el('replay-start').click();
+        await waitFor(function () { return !el('analysis-touch-review-panel').hidden; }, 'tr panel restored on rally 1');
+        checkTrLayout();
+
+        if (query.get('layout') === '1' || window.parent !== window || query.get('theme') === 'dark') {
+            finish('PASS');
+            return;
+        }
+
+        // Wait for IndexedDB write before reload.
+        var saved = false;
+        await waitFor(function () {
+            records().then(function (list) {
+                saved = list.some(function (d) {
+                    return d.analysis &&
+                        d.analysis.sets[0].rallies[0].touchReview &&
+                        d.analysis.sets[0].rallies[0].touchReview.status === 'complete' &&
+                        d.analysis.sets[0].rallies[1].touchReview &&
+                        d.analysis.sets[0].rallies[1].touchReview.status === 'partial' &&
+                        d.analysis.sets[0].rallies[2].touchReview &&
+                        d.analysis.sets[0].rallies[2].touchReview.status === 'complete';
+                });
+            });
+            return saved;
+        }, 'touch-review IndexedDB save');
+        sessionStorage.setItem('logger-tr-phase', 'reload');
+        location.reload();
+    }
     window.addEventListener('DOMContentLoaded', function () {
         var query = new URLSearchParams(location.search);
         if (query.has('theme')) document.documentElement.dataset.theme = query.get('theme');
         waitFor(function () { return document.querySelector('.lg-set__start-v'); }, 'initial render').then(async function () {
+            if (query.has('touchreview')) {
+                await runTouchReviewTests(query);
+                return;
+            }
             if (query.has('landings')) {
                 await runLandingsTests(query);
                 return;

@@ -41,6 +41,16 @@
   var VA_FEEDBACK_KIND = 'va-feedback';
   var VA_TOUCHES_KIND = 'va-touch-times';
   var VA_LANDINGS_KIND = 'va-landings';
+  var VA_TOUCH_REVIEW_KIND = 'va-touch-review';
+  var TR_PREROLL_S = 4.0;
+  var TR_POSTROLL_S = 2.0;
+  var TR_ENTRY_RATE = 0.25;
+  var TR_PRE_SLACK_S = 10.0;
+  var TR_POST_SLACK_S = 15.0;
+  var TR_SKIP_REASONS = ['not_visible', 'log_mismatch'];
+  var TR_FORBIDDEN_KEYS = [
+    'jersey', 'team', 'action', 'grade', 'outcome', 'zone', 'source', 'contact_id'
+  ];
   var DEFAULT_VIDEO_FPS = 30;
   var VIDEO_RATES = [0.25, 0.5, 1];
   var LANDING_KINDS = ['floor', 'net', 'not_visible', 'none'];
@@ -104,6 +114,11 @@
   var landingPickMode = false;   // transient: click-capture overlay armed
   var landingPanelOpen = false;  // transient: manual landing panel toggle outside grading
   var landingError = '';         // transient: inline error inside landing panel
+  var touchReviewMode = false;   // transient: exclusive touch-marking mode (#94 Step 2)
+  var trSelected = null;         // transient: { list: 'own'|'rival'|'own_extra', idx }
+  var trUndoStack = [];          // transient: snapshots of previous rally.touchReview
+  var trError = '';              // transient: inline error inside touch-review panel
+  var trAutoPaused = false;      // transient: auto-pause fired for current rally end+2s
 
   // Video controller state (local <video> file or YouTube IFrame API).
   // Playback/capture/landing logic goes exclusively through `videoController`.
@@ -185,7 +200,13 @@
     }
 
     if (active === 'analysis') { ensureAnalysis(); renderAnalysis(); }
-    else if (active === 'review') { ensureAnalysis(); renderReview(); }
+    else {
+      if (touchReviewMode) {
+        touchReviewMode = false;
+        trResetTransient();
+      }
+      if (active === 'review') { ensureAnalysis(); renderReview(); }
+    }
 
     window.scrollTo(0, 0);
   }
@@ -452,7 +473,9 @@
   // straight to the canonical .txt grammar, so the log stays valid at
   // all times (validate_logs.py roster/@set/@youtube/outcome rules).
   // ---------------------------------------------------------------
-  function emptyEntry() { return { tokens: [], outcome: null, start: null, end: null, startAuto: false, va: null, landing: null }; }
+  function emptyEntry() {
+    return { tokens: [], outcome: null, start: null, end: null, startAuto: false, va: null, landing: null, touchReview: null };
+  }
 
   function newAnalysis(s) {
     var sets = (s.sets || []).map(function (st) {
@@ -783,16 +806,25 @@
       if (gradingActive()) {
         var set = currentSet();
         var r = set && set.rallies[analysis.cursor];
-        if (r && r.start != null) videoController.seekTo(r.start);
+        if (r && r.start != null) {
+          if (touchReviewMode) {
+            videoController.seekTo(Math.max(0, r.start - TR_PREROLL_S));
+            videoController.pause();
+          } else {
+            videoController.seekTo(r.start);
+          }
+        }
       }
       renderVideoBar();
       renderVideoOverlay();
       renderLandingPanel();
+      renderTouchReviewPanel();
       renderCapture();
     });
     ['timeupdate', 'seeked', 'play', 'pause'].forEach(function (ev) {
       el.addEventListener(ev, function () {
         if (video.el !== el) return;
+        if (ev === 'timeupdate') checkTouchReviewAutoPause();
         updateVideoReadout();
       });
     });
@@ -943,7 +975,7 @@
   // start, the next stamps its end (both re-markable). A segmenter can mark
   // start/end + result with no plays, leaving the grading for a later pass.
   function markToggle() {
-    if (!analysis) return;
+    if (!analysis || touchReviewMode) return;
     var t = nowVideoTime();
     if (t == null) return;
     if (analysis.entry.start == null) {
@@ -1045,10 +1077,20 @@
       landingBadge = '<span class="lg-rally__landing" title="Caída: ' + esc(lLabel) + '">' +
         LANDING_KIND_ICONS[r.landing.kind] + '</span>';
     }
+    var trBadge = '';
+    if (r.touchReview) {
+      if (isTouchReviewStale(r)) {
+        trBadge = '<span class="lg-rally__tr" title="Revisión de toques obsoleta">⚠</span>';
+      } else if (r.touchReview.status === 'complete') {
+        trBadge = '<span class="lg-rally__tr" title="Toques revisados (completa)">👆✓</span>';
+      } else {
+        trBadge = '<span class="lg-rally__tr" title="Toques en progreso (parcial)">👆…</span>';
+      }
+    }
     var cur = (gradingActive() && i === analysis.cursor) ? ' is-current' : '';
     return '<li class="lg-rally' + cur + '" data-idx="' + i + '">' +
       '<span class="lg-rally__idx">' + (i + 1) + '</span>' +
-      '<code class="lg-rally__chain">' + esc(chain) + '</code>' + badge + time + landingBadge +
+      '<code class="lg-rally__chain">' + esc(chain) + '</code>' + badge + time + landingBadge + trBadge +
       '<div class="lg-rally__actions">' +
         '<button type="button" class="lg-rally__edit" data-edit="' + i + '" aria-label="Editar rally ' + (i + 1) + '">✎</button>' +
         '<button type="button" class="lg-rally__del" data-del="' + i + '" aria-label="Eliminar rally ' + (i + 1) + '">🗑</button>' +
@@ -1104,6 +1146,12 @@
     var titleEl = byId('analysis-title');
     if (titleEl) titleEl.textContent = (session && session.title) || 'Análisis del partido';
     if (!analysis) return;
+    var screenEl = byId('screen-analysis');
+    if (screenEl) screenEl.classList.toggle('is-touch-review', !!touchReviewMode);
+    var controlsEl = document.querySelector('#screen-analysis .lg-analysis__controls');
+    if (controlsEl) {
+      try { controlsEl.inert = !!touchReviewMode; } catch (e) {}
+    }
     renderSetTabs();
     renderVaToolbar();
     renderVaBanner();
@@ -1118,6 +1166,7 @@
     renderReplay();
     renderVaStrip();
     renderLandingPanel();
+    renderTouchReviewPanel();
     updateSendState();
   }
 
@@ -1147,6 +1196,10 @@
     if (e.va || prev.va) saved.va = e.va || prev.va;
     if (e.landing || prev.landing) saved.landing = e.landing !== undefined ? e.landing : prev.landing;
     if (!saved.landing) delete saved.landing;
+    if (e.touchReview || prev.touchReview) {
+      saved.touchReview = e.touchReview !== undefined ? e.touchReview : prev.touchReview;
+    }
+    if (!saved.touchReview) delete saved.touchReview;
     set.rallies[analysis.cursor] = saved;
   }
 
@@ -1156,26 +1209,42 @@
     if (!set || idx < 0 || idx >= set.rallies.length) return;
     analysis.cursor = idx;
     var r = set.rallies[idx];
+    if (touchReviewMode && r.start == null) {
+      touchReviewMode = false;
+    }
     analysis.entry = {
       tokens: r.tokens.slice(), outcome: r.outcome,
       start: (r.start != null ? r.start : null), end: (r.end != null ? r.end : null),
-      startAuto: false, va: r.va || null, landing: r.landing ? copyLanding(r.landing) : null
+      startAuto: false, va: r.va || null,
+      landing: r.landing ? copyLanding(r.landing) : null,
+      touchReview: r.touchReview ? copyTouchReview(r.touchReview) : null
     };
     vaResetTransient();
     resetLandingTransient();
+    trResetTransient();
     resetSelection();
     renderAnalysis();
-    if (r.start != null) { videoController.seekTo(r.start); videoController.play(); }
+    if (r.start != null) {
+      if (touchReviewMode) {
+        videoController.seekTo(Math.max(0, r.start - TR_PREROLL_S));
+        videoController.pause();
+      } else {
+        videoController.seekTo(r.start);
+        videoController.play();
+      }
+    }
     saveDraftNow();
   }
 
   function gotoRally(idx) {
     var set = currentSet();
     if (!set) return;
-    if (gradingActive() && idx > analysis.cursor && !vaCanAdvance()) return;
+    if (gradingActive() && idx > analysis.cursor && !touchReviewMode && !vaCanAdvance()) return;
     saveCursor();
     if (idx >= set.rallies.length) {
       // Past the last segmented rally: leave grading, ready to append new ones.
+      touchReviewMode = false;
+      trResetTransient();
       analysis.cursor = -1;
       analysis.entry = emptyEntry();
       resetSelection();
@@ -1216,6 +1285,7 @@
 
   // -- entry state machine: player -> action -> grade -> token --
   function selectPlayer(p) {
+    if (touchReviewMode) return;
     resetSelection();
     sel.player = p;
     numBuf = p;
@@ -1223,6 +1293,7 @@
   }
 
   function playerDigit(d) {
+    if (touchReviewMode) return;
     if (isRosterPrefix(numBuf + d)) { numBuf += d; }
     else if (isRosterPrefix(d)) { numBuf = d; }
     else { return; }
@@ -1232,12 +1303,14 @@
   }
 
   function selectAction(a) {
+    if (touchReviewMode) return;
     if (!isRosterNumber(sel.player)) return;   // need a valid player first
     sel.action = a;
     renderActions(); renderChain();
   }
 
   function selectGrade(g) {
+    if (touchReviewMode) return;
     if (!sel.action) return;
     if (!isRosterNumber(sel.player)) return;
     var token = sel.player + sel.action + g;
@@ -1249,7 +1322,7 @@
   }
 
   function undoToken() {
-    if (!analysis) return;
+    if (!analysis || touchReviewMode) return;
     if (sel.player || sel.action) { resetSelection(); }
     else if (analysis.entry.tokens.length) { analysis.entry.tokens.pop(); }
     renderRoster(); renderActions(); renderChain(); updateSendState();
@@ -1257,7 +1330,7 @@
   }
 
   function selectOutcome(code) {
-    if (!analysis) return;
+    if (!analysis || touchReviewMode) return;
     var cur = outcomeToCode(analysis.entry.outcome);
     analysis.entry.outcome = (cur === code) ? null : codeToOutcome(code);   // replace-on-reselect / toggle-off
     renderOutcomes(); updateSendState(); renderCapture();
@@ -1266,6 +1339,7 @@
 
   function sendRally() {
     if (!analysis) return;
+    if (touchReviewMode) { trCompleteAndNext(); return; }
     if (!vaCanAdvance()) return;
     if (gradingActive()) { nextRally(); return; }   // save-in-place + seek to next rally
     var e = analysis.entry;
@@ -1279,18 +1353,21 @@
     };
     if (e.va) pushed.va = e.va;
     if (e.landing) pushed.landing = copyLanding(e.landing);
+    if (e.touchReview) pushed.touchReview = copyTouchReview(e.touchReview);
     set.rallies.push(pushed);
     analysis.entry = emptyEntry();
     vaResetTransient();
     resetLandingTransient();
+    trResetTransient();
     resetSelection();
     renderRoster(); renderActions(); renderChain(); renderOutcomes();
-    renderRallies(); renderVaStrip(); renderLandingPanel(); renderVaToolbar(); updateSendState(); renderCapture();
-    renderVideoOverlay();
+    renderRallies(); renderVaStrip(); renderLandingPanel(); renderTouchReviewPanel();
+    renderVaToolbar(); updateSendState(); renderCapture(); renderVideoOverlay();
     saveDraftNow();
   }
 
   function deleteRally(idx) {
+    if (touchReviewMode) return;
     var set = currentSet();
     if (!set || idx < 0 || idx >= set.rallies.length) return;
     set.rallies.splice(idx, 1);
@@ -1299,6 +1376,7 @@
   }
 
   function editRally(idx) {
+    if (touchReviewMode) return;
     var set = currentSet();
     if (!set || idx < 0 || idx >= set.rallies.length) return;
     if (gradingActive()) { gotoRally(idx); return; }   // in replay, jump the cursor instead of reordering
@@ -1311,15 +1389,19 @@
       };
       if (analysis.entry.va) prev.va = analysis.entry.va;
       if (analysis.entry.landing) prev.landing = copyLanding(analysis.entry.landing);
+      if (analysis.entry.touchReview) prev.touchReview = copyTouchReview(analysis.entry.touchReview);
       set.rallies.push(prev);
     }
     analysis.entry = {
       tokens: r.tokens.slice(), outcome: r.outcome,
       start: (r.start != null ? r.start : null), end: (r.end != null ? r.end : null),
-      startAuto: false, va: r.va || null, landing: r.landing ? copyLanding(r.landing) : null
+      startAuto: false, va: r.va || null,
+      landing: r.landing ? copyLanding(r.landing) : null,
+      touchReview: r.touchReview ? copyTouchReview(r.touchReview) : null
     };
     vaResetTransient();
     resetLandingTransient();
+    trResetTransient();
     resetSelection();
     renderAnalysis();
     saveDraftNow();
@@ -1336,6 +1418,8 @@
   function switchSet(idx) {
     if (!analysis || idx < 0 || idx >= analysis.sets.length) return;
     saveCursor();
+    touchReviewMode = false;
+    trResetTransient();
     analysis.currentSet = idx;
     ralliesExpanded = false;   // each set view starts compact
     analysis.cursor = -1;
@@ -1605,9 +1689,18 @@
         return '<button type="button" class="lg-btn-ghost lg-video-bar__btn' + active +
           '" data-video-rate="' + r + '" aria-pressed="' + (active ? 'true' : 'false') + '">' + r + '×</button>';
       }).join('');
-      var landingToggle = !gradingActive()
+      var landingToggle = (!gradingActive() && !touchReviewMode)
         ? '<button type="button" class="lg-btn-ghost lg-video-bar__btn' + (landingPanelOpen ? ' is-active' : '') +
           '" data-landing-action="toggle-panel" aria-pressed="' + (landingPanelOpen ? 'true' : 'false') + '">📍 Caída</button>'
+        : '';
+      var canTr = canEnterTouchReview();
+      var trToggle =
+        '<button type="button" id="video-touch-mode-toggle" class="lg-btn-ghost lg-video-bar__btn' +
+          (touchReviewMode ? ' is-active' : '') + '" data-tr-action="toggle-mode" aria-pressed="' +
+          (touchReviewMode ? 'true' : 'false') + '"' + (canTr || touchReviewMode ? '' : ' disabled') +
+          '>' + (touchReviewMode ? '✕ Salir de toques' : '👆 Marcar toques') + '</button>';
+      var ytTrHint = (!local && videoEmbedActive() && !touchReviewMode)
+        ? '<span class="lg-video-bar__hint">Carga el video local para marcar toques con precisión de cuadro.</span>'
         : '';
       controlsHtml =
         '<span class="lg-video-bar__group">' +
@@ -1616,8 +1709,9 @@
           '<button type="button" class="lg-btn-ghost lg-video-bar__btn" data-video-step="1" title="Avanzar 1 cuadro (.)">1f ▶</button>' +
         '</span>' +
         '<span class="lg-video-bar__group" role="group" aria-label="Velocidad">' + rateBtns + '</span>' +
-        landingToggle +
-        '<span id="video-time-readout" class="lg-video-bar__time" aria-live="off">' + esc(fmtClockDec2(nowVideoTime())) + '</span>';
+        landingToggle + trToggle +
+        '<span id="video-time-readout" class="lg-video-bar__time" aria-live="off">' + esc(fmtClockDec2(nowVideoTime())) + '</span>' +
+        ytTrHint;
     }
     bar.innerHTML = fileHtml + controlsHtml;
   }
@@ -1710,7 +1804,7 @@
     }
 
     var imgInfo = getSetImageSizeInfo(set, analysis.currentSet);
-    var canPick = videoActive() && imgInfo.source !== 'fallback';
+    var canPick = !touchReviewMode && videoActive() && imgInfo.source !== 'fallback';
     var pickActive = landingPickMode ? ' is-active' : '';
     var isYt = videoController.getProvider() === 'youtube';
     var hintHtml = '';
@@ -1816,12 +1910,11 @@
     }
     if (action === 'clear-local') {
       if (!analysis) return;
+      touchReviewMode = false;
+      trResetTransient();
       revokeLocalVideo(analysis.currentSet);
       destroyPlayer();
-      renderVideo();
-      renderVideoBar();
-      renderCapture();
-      renderLandingPanel();
+      renderAnalysis();
       return;
     }
     if (action === 'toggle-play') {
@@ -1840,6 +1933,7 @@
       return;
     }
     if (action === 'toggle-pick') {
+      if (touchReviewMode) return;
       landingPickMode = !landingPickMode;
       if (landingPickMode) videoController.pause();
       renderVideoOverlay();
@@ -2054,6 +2148,742 @@
       if (count > 0) {
         summaryEl.hidden = false;
         summaryEl.textContent = 'Caídas marcadas: ' + count + ' rally(s) listo(s) para exportar en landings.json.';
+      } else {
+        summaryEl.hidden = true;
+        summaryEl.textContent = '';
+      }
+    }
+    renderTouchReviewSummary();
+  }
+
+  // ---------------------------------------------------------------
+  // Touch-marking mode (#94 Step 2) — exclusive local-video mode
+  // exporting <match_file>.touch-review.json (va-touch-review v1).
+  // Never mutates tokens or buildLog() .txt output.
+  // ---------------------------------------------------------------
+  function trResetTransient() {
+    trSelected = null;
+    trUndoStack = [];
+    trError = '';
+    trAutoPaused = false;
+  }
+
+  function trTokensEqual(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  function copyTouchReview(tr) {
+    if (!tr || typeof tr !== 'object') return null;
+    var own = Array.isArray(tr.own) ? tr.own.map(function (m) {
+      if (!m || typeof m !== 'object') return { t: null };
+      if (typeof m.skip === 'string' && TR_SKIP_REASONS.indexOf(m.skip) !== -1) {
+        return { t: null, skip: m.skip };
+      }
+      if (vaIsFiniteNum(m.t) && m.t >= 0) return { t: vaRound3(m.t) };
+      return { t: null };
+    }) : [];
+    var extra = Array.isArray(tr.own_extra) ? tr.own_extra.filter(function (m) {
+      return m && vaIsFiniteNum(m.t) && m.t >= 0;
+    }).map(function (m) { return { t: vaRound3(m.t) }; }) : [];
+    var rival = Array.isArray(tr.rival) ? tr.rival.filter(function (m) {
+      return m && vaIsFiniteNum(m.t) && m.t >= 0;
+    }).map(function (m) { return { t: vaRound3(m.t) }; }) : [];
+    return {
+      tokens: Array.isArray(tr.tokens) ? tr.tokens.slice() : [],
+      status: tr.status === 'complete' ? 'complete' : 'partial',
+      own: own,
+      own_extra: extra,
+      rival: rival,
+      note: typeof tr.note === 'string' ? tr.note : null
+    };
+  }
+
+  function isTouchReviewStale(r) {
+    if (!r || !r.touchReview) return false;
+    return !trTokensEqual(r.touchReview.tokens, r.tokens || []);
+  }
+
+  function canEnterTouchReview() {
+    if (!analysis || !localVideoForCurrentSet() ||
+        videoController.getProvider() !== 'local' || !videoController.isReady()) {
+      return false;
+    }
+    if (gradingActive()) {
+      var r = activeRallyObject();
+      return !!(r && r.start != null);
+    }
+    return setHasTimestamps();
+  }
+
+  function enterTouchReviewMode() {
+    if (!canEnterTouchReview()) return;
+    landingPickMode = false;
+    touchReviewMode = true;
+    trResetTransient();
+    videoController.setPlaybackRate(TR_ENTRY_RATE);
+    if (!gradingActive()) {
+      var set = currentSet();
+      var firstIdx = -1;
+      for (var i = 0; i < (set ? set.rallies.length : 0); i++) {
+        if (set.rallies[i].start != null) { firstIdx = i; break; }
+      }
+      if (firstIdx >= 0) {
+        loadCursor(firstIdx);
+        return;
+      }
+      touchReviewMode = false;
+      renderAnalysis();
+      return;
+    }
+    var r = activeRallyObject();
+    if (r && r.start != null) {
+      videoController.seekTo(Math.max(0, r.start - TR_PREROLL_S));
+      videoController.pause();
+    }
+    renderAnalysis();
+  }
+
+  function exitTouchReviewMode() {
+    if (!touchReviewMode) return;
+    touchReviewMode = false;
+    trResetTransient();
+    renderAnalysis();
+  }
+
+  function checkTouchReviewAutoPause() {
+    if (!touchReviewMode || !gradingActive() || videoController.isPaused()) return;
+    var r = activeRallyObject();
+    var cur = nowVideoTime();
+    if (!r || r.end == null || cur == null) return;
+    var stopAt = r.end + TR_POSTROLL_S;
+    if (cur < stopAt - 0.05) {
+      trAutoPaused = false;
+    } else if (!trAutoPaused && cur >= stopAt) {
+      trAutoPaused = true;
+      videoController.pause();
+      updateVideoReadout();
+    }
+  }
+
+  function setActiveTouchReview(val) {
+    if (!analysis) return;
+    var clean = val ? copyTouchReview(val) : null;
+    analysis.entry.touchReview = clean;
+    if (gradingActive()) {
+      var set = currentSet();
+      if (set && set.rallies[analysis.cursor]) {
+        if (clean) set.rallies[analysis.cursor].touchReview = copyTouchReview(clean);
+        else delete set.rallies[analysis.cursor].touchReview;
+      }
+    }
+  }
+
+  function trEnsureWorking(r) {
+    if (r.touchReview && !isTouchReviewStale(r)) return copyTouchReview(r.touchReview);
+    var tokens = Array.isArray(r.tokens) ? r.tokens.slice() : [];
+    return {
+      tokens: tokens,
+      status: 'partial',
+      own: tokens.map(function () { return { t: null }; }),
+      own_extra: [],
+      rival: [],
+      note: null
+    };
+  }
+
+  function trPushUndo(r) {
+    trUndoStack.push(r && r.touchReview ? copyTouchReview(r.touchReview) : null);
+    if (trUndoStack.length > 60) trUndoStack.shift();
+  }
+
+  function trNextPendingIndex(tr) {
+    if (!tr || !Array.isArray(tr.own)) return -1;
+    for (var i = 0; i < tr.own.length; i++) {
+      var m = tr.own[i];
+      if (!m || (m.t == null && !m.skip)) return i;
+    }
+    return -1;
+  }
+
+  function trCheckTime(t, r) {
+    if (!vaIsFiniteNum(t) || t < 0) return 'Tiempo de video no válido.';
+    if (r && r.start != null && r.end != null) {
+      var lo = Math.max(0, r.start - TR_PRE_SLACK_S);
+      var hi = r.end + TR_POST_SLACK_S;
+      if (t < lo - 1e-6 || t > hi + 1e-6) {
+        return 'El tiempo ' + fmtClockDec2(t) + ' está fuera de la ventana del rally (' +
+          fmtClockDec2(lo) + '–' + fmtClockDec2(hi) + ').';
+      }
+    }
+    return '';
+  }
+
+  function trCheckOwnOrder(own, idx, t) {
+    for (var i = idx - 1; i >= 0; i--) {
+      if (own[i] && own[i].t != null && t < own[i].t) {
+        return 'No se puede marcar antes del toque propio anterior (' + fmtClockDec2(own[i].t) + ').';
+      }
+    }
+    for (var j = idx + 1; j < own.length; j++) {
+      if (own[j] && own[j].t != null && t > own[j].t) {
+        return 'No se puede marcar después del toque propio siguiente (' + fmtClockDec2(own[j].t) + ').';
+      }
+    }
+    return '';
+  }
+
+  function trInsertSortedTime(list, t) {
+    var next = list.slice();
+    var pos = next.length;
+    for (var i = 0; i < next.length; i++) {
+      if (t < next[i].t) { pos = i; break; }
+    }
+    next.splice(pos, 0, { t: t });
+    return { list: next, idx: pos };
+  }
+
+  function trMarkOwn() {
+    var r = activeRallyObject();
+    if (!r || !gradingActive()) return;
+    if (isTouchReviewStale(r)) { trError = 'Revisión obsoleta: reinicia antes de marcar.'; renderTouchReviewPanel(); return; }
+    var rawT = nowVideoTime();
+    if (rawT == null) { trError = 'El video local no está listo.'; renderTouchReviewPanel(); return; }
+    var t = vaRound3(rawT);
+    var err = trCheckTime(t, r);
+    if (err) { trError = err; renderTouchReviewPanel(); return; }
+    var tr = trEnsureWorking(r);
+    var nextIdx = trNextPendingIndex(tr);
+    if (nextIdx < 0) {
+      trError = 'No quedan tokens propios pendientes; usa H para extra.';
+      renderTouchReviewPanel();
+      return;
+    }
+    var ordErr = trCheckOwnOrder(tr.own, nextIdx, t);
+    if (ordErr) { trError = ordErr; renderTouchReviewPanel(); return; }
+    trPushUndo(r);
+    tr.own[nextIdx] = { t: t };
+    tr.status = 'partial';
+    trSelected = null;
+    trError = '';
+    setActiveTouchReview(tr);
+    saveDraftNow();
+    renderTouchReviewPanel();
+    renderRallies();
+    renderTouchReviewSummary();
+  }
+
+  function trSkipOwn(reason) {
+    var r = activeRallyObject();
+    if (!r || !gradingActive() || TR_SKIP_REASONS.indexOf(reason) === -1) return;
+    if (isTouchReviewStale(r)) { trError = 'Revisión obsoleta: reinicia antes de marcar.'; renderTouchReviewPanel(); return; }
+    var tr = trEnsureWorking(r);
+    var nextIdx = trNextPendingIndex(tr);
+    if (nextIdx < 0) {
+      trError = 'No quedan tokens propios pendientes.';
+      renderTouchReviewPanel();
+      return;
+    }
+    trPushUndo(r);
+    tr.own[nextIdx] = { t: null, skip: reason };
+    tr.status = 'partial';
+    trSelected = null;
+    trError = '';
+    setActiveTouchReview(tr);
+    saveDraftNow();
+    renderTouchReviewPanel();
+    renderRallies();
+    renderTouchReviewSummary();
+  }
+
+  function trMarkList(listKey) {
+    var r = activeRallyObject();
+    if (!r || !gradingActive()) return;
+    if (isTouchReviewStale(r)) { trError = 'Revisión obsoleta: reinicia antes de marcar.'; renderTouchReviewPanel(); return; }
+    var rawT = nowVideoTime();
+    if (rawT == null) { trError = 'El video local no está listo.'; renderTouchReviewPanel(); return; }
+    var t = vaRound3(rawT);
+    var err = trCheckTime(t, r);
+    if (err) { trError = err; renderTouchReviewPanel(); return; }
+    var tr = trEnsureWorking(r);
+    trPushUndo(r);
+    var inserted = trInsertSortedTime(tr[listKey], t);
+    tr[listKey] = inserted.list;
+    tr.status = 'partial';
+    trSelected = null;
+    trError = '';
+    setActiveTouchReview(tr);
+    saveDraftNow();
+    renderTouchReviewPanel();
+    renderRallies();
+    renderTouchReviewSummary();
+  }
+
+  function trUndo() {
+    var r = activeRallyObject();
+    if (!r || !gradingActive() || !trUndoStack.length) return;
+    var prev = trUndoStack.pop();
+    trSelected = null;
+    trError = '';
+    setActiveTouchReview(prev);
+    saveDraftNow();
+    renderTouchReviewPanel();
+    renderRallies();
+    renderTouchReviewSummary();
+  }
+
+  function trSelectChip(spec) {
+    var parts = String(spec || '').split(':');
+    if (parts.length !== 2) return;
+    var listKey = parts[0];
+    var idx = parseInt(parts[1], 10);
+    var r = activeRallyObject();
+    if (!r || !r.touchReview || isNaN(idx)) return;
+    var arr = r.touchReview[listKey];
+    if (!Array.isArray(arr) || idx < 0 || idx >= arr.length) return;
+    trSelected = { list: listKey, idx: idx };
+    trError = '';
+    if (arr[idx] && arr[idx].t != null) {
+      videoController.pause();
+      videoController.seekTo(arr[idx].t);
+    }
+    renderTouchReviewPanel();
+  }
+
+  function trRetimeSelected() {
+    var r = activeRallyObject();
+    if (!r || !r.touchReview || !trSelected || isTouchReviewStale(r)) return;
+    var rawT = nowVideoTime();
+    if (rawT == null) { trError = 'El video local no está listo.'; renderTouchReviewPanel(); return; }
+    var t = vaRound3(rawT);
+    var err = trCheckTime(t, r);
+    if (err) { trError = err; renderTouchReviewPanel(); return; }
+    var tr = copyTouchReview(r.touchReview);
+    if (trSelected.list === 'own') {
+      var ordErr = trCheckOwnOrder(tr.own, trSelected.idx, t);
+      if (ordErr) { trError = ordErr; renderTouchReviewPanel(); return; }
+      trPushUndo(r);
+      tr.own[trSelected.idx] = { t: t };
+    } else {
+      var arr = tr[trSelected.list];
+      if (!Array.isArray(arr) || trSelected.idx >= arr.length) return;
+      trPushUndo(r);
+      arr.splice(trSelected.idx, 1);
+      var inserted = trInsertSortedTime(arr, t);
+      tr[trSelected.list] = inserted.list;
+      trSelected = { list: trSelected.list, idx: inserted.idx };
+    }
+    trError = '';
+    setActiveTouchReview(tr);
+    saveDraftNow();
+    renderTouchReviewPanel();
+    renderTouchReviewSummary();
+  }
+
+  function trDeleteSelected() {
+    var r = activeRallyObject();
+    if (!r || !r.touchReview || !trSelected || isTouchReviewStale(r)) return;
+    var tr = copyTouchReview(r.touchReview);
+    trPushUndo(r);
+    if (trSelected.list === 'own') {
+      tr.own[trSelected.idx] = { t: null };
+      tr.status = 'partial';
+    } else {
+      tr[trSelected.list].splice(trSelected.idx, 1);
+    }
+    trSelected = null;
+    trError = '';
+    setActiveTouchReview(tr);
+    saveDraftNow();
+    renderTouchReviewPanel();
+    renderRallies();
+    renderTouchReviewSummary();
+  }
+
+  function trResetStale() {
+    var r = activeRallyObject();
+    if (!r || !gradingActive()) return;
+    trPushUndo(r);
+    trSelected = null;
+    trError = '';
+    setActiveTouchReview({
+      tokens: (r.tokens || []).slice(),
+      status: 'partial',
+      own: (r.tokens || []).map(function () { return { t: null }; }),
+      own_extra: [],
+      rival: [],
+      note: null
+    });
+    saveDraftNow();
+    renderTouchReviewPanel();
+    renderRallies();
+    renderTouchReviewSummary();
+  }
+
+  function trCompleteAndNext() {
+    var r = activeRallyObject();
+    if (!r || !gradingActive()) return;
+    if (isTouchReviewStale(r)) {
+      trError = 'Revisión obsoleta: reiníciala antes de marcarla como completa.';
+      renderTouchReviewPanel();
+      return;
+    }
+    var tr = trEnsureWorking(r);
+    var pending = 0;
+    tr.own.forEach(function (m) {
+      if (!m || (m.t == null && !m.skip)) pending += 1;
+    });
+    if (pending > 0) {
+      trError = 'Quedan ' + pending + ' toque(s) propio(s) pendiente(s); márcalos (J) u omítelos (N / ≠) antes de completar.';
+      setActiveTouchReview(tr);
+      saveDraftNow();
+      renderTouchReviewPanel();
+      return;
+    }
+    tr.status = 'complete';
+    trSelected = null;
+    trError = '';
+    setActiveTouchReview(tr);
+    saveDraftNow();
+    gotoRally(analysis.cursor + 1);
+  }
+
+  function handleTouchReviewAction(action) {
+    if (action === 'toggle-mode') {
+      if (touchReviewMode) exitTouchReviewMode();
+      else enterTouchReviewMode();
+      return;
+    }
+    if (action === 'mark-own') { trMarkOwn(); return; }
+    if (action === 'mark-rival') { trMarkList('rival'); return; }
+    if (action === 'mark-extra') { trMarkList('own_extra'); return; }
+    if (action === 'skip-not-visible') { trSkipOwn('not_visible'); return; }
+    if (action === 'skip-log-mismatch') { trSkipOwn('log_mismatch'); return; }
+    if (action === 'undo') { trUndo(); return; }
+    if (action === 'toggle-play') { videoController.togglePlay(); return; }
+    if (action === 'complete-next') { trCompleteAndNext(); return; }
+    if (action === 'retime-selected') { trRetimeSelected(); return; }
+    if (action === 'delete-selected') { trDeleteSelected(); return; }
+    if (action === 'deselect') { trSelected = null; trError = ''; renderTouchReviewPanel(); return; }
+    if (action === 'reset-stale') { trResetStale(); return; }
+  }
+
+  function renderTouchReviewPanel() {
+    var host = byId('analysis-touch-review-panel');
+    if (!host || !analysis) return;
+    var r = activeRallyObject();
+    var show = gradingActive() && (touchReviewMode || !!(r && r.touchReview));
+    host.hidden = !show;
+    if (!show) { host.innerHTML = ''; return; }
+    var stale = isTouchReviewStale(r);
+    var tr = (!stale && r.touchReview) ? r.touchReview : {
+      tokens: (r.tokens || []).slice(),
+      status: 'partial',
+      own: (r.tokens || []).map(function () { return { t: null }; }),
+      own_extra: [],
+      rival: [],
+      note: null
+    };
+    var nextIdx = trNextPendingIndex(tr);
+    var marked = 0, skipped = 0;
+    tr.own.forEach(function (m) {
+      if (m && m.t != null) marked += 1;
+      else if (m && m.skip) skipped += 1;
+    });
+    var statusText = stale ? 'Obsoleta' : (tr.status === 'complete' ? 'Completa ✓' : 'Parcial');
+    var summary = 'Propios: ' + marked + '/' + tr.tokens.length +
+      ' · Omitidos: ' + skipped +
+      ' · Extra: ' + tr.own_extra.length +
+      ' · Rival: ' + tr.rival.length;
+
+    var staleHtml = stale
+      ? '<div class="lg-tr-stale"><span>Los tokens del rally cambiaron después de marcar. Esta revisión no se exportará.</span>' +
+        '<button type="button" class="lg-btn-ghost lg-tr-btn" data-tr-action="reset-stale">↻ Reiniciar revisión</button></div>'
+      : '';
+
+    var actionsHtml = (touchReviewMode && !stale)
+      ? '<div class="lg-tr-panel__actions">' +
+          '<button type="button" class="btn-primary lg-tr-btn" data-tr-action="mark-own">J · Propio</button>' +
+          '<button type="button" class="lg-btn-ghost lg-tr-btn" data-tr-action="mark-rival">K · Rival</button>' +
+          '<button type="button" class="lg-btn-ghost lg-tr-btn" data-tr-action="mark-extra">H · Propio extra</button>' +
+          '<button type="button" class="lg-btn-ghost lg-tr-btn" data-tr-action="skip-not-visible">N · No visible</button>' +
+          '<button type="button" class="lg-btn-ghost lg-tr-btn" data-tr-action="skip-log-mismatch">≠ No coincide</button>' +
+          '<button type="button" class="lg-btn-ghost lg-tr-btn" data-tr-action="undo"' + (trUndoStack.length ? '' : ' disabled') + '>⌫ Deshacer</button>' +
+          '<button type="button" class="lg-btn-ghost lg-tr-btn" data-tr-action="toggle-play">Space · Play/Pausa</button>' +
+          '<button type="button" class="btn-success lg-tr-btn" data-tr-action="complete-next">Enter · Revisado ▶</button>' +
+        '</div>'
+      : '';
+
+    var ownChips = tr.tokens.map(function (tok, i) {
+      var m = tr.own[i] || { t: null };
+      var cls = 'lg-tr-chip';
+      var state = 'pendiente';
+      if (m.t != null) { cls += ' lg-tr-chip--marked'; state = '✓ ' + fmtClockDec2(m.t); }
+      else if (m.skip === 'not_visible') { cls += ' lg-tr-chip--skipped'; state = '⊘ no visible'; }
+      else if (m.skip === 'log_mismatch') { cls += ' lg-tr-chip--skipped'; state = '≠ no coincide'; }
+      else if (i === nextIdx && !stale) { cls += ' lg-tr-chip--next'; state = '▶ siguiente'; }
+      var isSel = trSelected && trSelected.list === 'own' && trSelected.idx === i;
+      if (isSel) cls += ' is-selected';
+      return '<button type="button" class="' + cls + '" data-tr-select="own:' + i + '" aria-pressed="' + (isSel ? 'true' : 'false') + '">' +
+        '<span class="lg-tr-chip__main">' + esc(tok) + '</span>' +
+        '<span class="lg-tr-chip__state">' + esc(state) + '</span></button>';
+    }).join('');
+
+    var extraChips = tr.own_extra.map(function (m, i) {
+      var isSel = trSelected && trSelected.list === 'own_extra' && trSelected.idx === i;
+      return '<button type="button" class="lg-tr-chip lg-tr-chip--extra' + (isSel ? ' is-selected' : '') +
+        '" data-tr-select="own_extra:' + i + '" aria-pressed="' + (isSel ? 'true' : 'false') + '">' +
+        '<span class="lg-tr-chip__main">Extra</span>' +
+        '<span class="lg-tr-chip__state">' + esc(fmtClockDec2(m.t)) + '</span></button>';
+    }).join('');
+
+    var rivalChips = tr.rival.map(function (m, i) {
+      var isSel = trSelected && trSelected.list === 'rival' && trSelected.idx === i;
+      return '<button type="button" class="lg-tr-chip lg-tr-chip--rival' + (isSel ? ' is-selected' : '') +
+        '" data-tr-select="rival:' + i + '" aria-pressed="' + (isSel ? 'true' : 'false') + '">' +
+        '<span class="lg-tr-chip__main">Rival</span>' +
+        '<span class="lg-tr-chip__state">' + esc(fmtClockDec2(m.t)) + '</span></button>';
+    }).join('');
+
+    var editorHtml = '';
+    if (trSelected && !stale) {
+      editorHtml =
+        '<div class="lg-tr-panel__editor">' +
+          '<button type="button" class="lg-btn-ghost lg-tr-btn" data-tr-action="retime-selected"' +
+            (videoController.isReady() ? '' : ' disabled') + '>⏱ Usar tiempo actual</button>' +
+          '<button type="button" class="lg-btn-ghost lg-tr-btn lg-va-btn--danger" data-tr-action="delete-selected">✕ Borrar marca</button>' +
+          '<button type="button" class="lg-btn-ghost lg-tr-btn" data-tr-action="deselect">Listo</button>' +
+        '</div>';
+    }
+
+    var errHtml = trError
+      ? '<p class="lg-error" role="alert" style="display:block">' + esc(trError) + '</p>'
+      : '';
+
+    var noteHtml = !stale
+      ? '<input type="text" id="tr-note" class="lg-va-note-input" placeholder="Nota opcional sobre los toques…" aria-label="Nota de toques" value="' + esc(tr.note || '') + '">'
+      : '';
+
+    host.innerHTML =
+      '<div class="lg-tr-panel__head">' +
+        '<div class="lg-va-strip__meta">' +
+          '<span class="lg-va-strip__title">Toques del rally</span>' +
+          '<span class="lg-va-strip__summary">' + esc(statusText) + '</span>' +
+        '</div>' +
+        '<span class="lg-va-status">' + esc(summary) + '</span>' +
+      '</div>' +
+      staleHtml + actionsHtml +
+      '<div class="lg-tr-chips">' + (ownChips || '<span class="lg-chips__empty">Rally sin tokens propios (solo rival / extra).</span>') + '</div>' +
+      ((extraChips || rivalChips) ? '<div class="lg-tr-chips">' + extraChips + rivalChips + '</div>' : '') +
+      editorHtml + errHtml + noteHtml;
+  }
+
+  function trCollectStats() {
+    var out = { total: 0, complete: 0, partial: 0, stale: [] };
+    if (!analysis) return out;
+    analysis.sets.forEach(function (set, si) {
+      (set.rallies || []).forEach(function (r, ri) {
+        if (!r || !r.touchReview) return;
+        if (isTouchReviewStale(r)) {
+          out.stale.push('Set ' + (si + 1) + ' rally ' + (ri + 1));
+          return;
+        }
+        out.total += 1;
+        if (r.touchReview.status === 'complete') out.complete += 1;
+        else out.partial += 1;
+      });
+    });
+    return out;
+  }
+
+  function buildTouchReviewExport() {
+    if (!analysis || !session) return null;
+    var dataset = (analysis.vaMeta && analysis.vaMeta.dataset) || vaSessionDataset();
+    var matchFile = (analysis.vaMeta && analysis.vaMeta.match_file) || vaSessionMatchFile();
+    if (!matchFile) return null;
+    var outSets = [];
+    analysis.sets.forEach(function (set, si) {
+      var outRallies = [];
+      (set.rallies || []).forEach(function (r, ri) {
+        if (!r || !r.touchReview || isTouchReviewStale(r)) return;
+        var tr = copyTouchReview(r.touchReview);
+        outRallies.push({
+          rally_index: ri + 1,
+          tokens: tr.tokens,
+          status: tr.status,
+          own: tr.own,
+          own_extra: tr.own_extra,
+          rival: tr.rival,
+          note: tr.note
+        });
+      });
+      if (!outRallies.length) return;
+      outSets.push({
+        set_index: si + 1,
+        fps: (set.vaSet && isPosFinite(set.vaSet.fps)) ? set.vaSet.fps : null,
+        t_offset_s: getSetTimeOffset(set),
+        rallies: outRallies
+      });
+    });
+    if (!outSets.length) return null;
+    var doc = {
+      kind: VA_TOUCH_REVIEW_KIND,
+      schema_version: VA_SCHEMA_VERSION
+    };
+    if (dataset) doc.dataset = dataset;
+    doc.match_file = matchFile;
+    doc.sets = outSets;
+    return doc;
+  }
+
+  function formatTouchReviewJson(doc) {
+    // Keep compact { "t": ... } mark objects on single lines to stay well under 200 KB.
+    var raw = JSON.stringify(doc, null, 2);
+    return raw.replace(/\{\s*"t":\s*([^,\n}]+)(?:,\s*"skip":\s*"([^"]+)")?\s*\}/g, function (_, t, sk) {
+      return sk ? ('{"t": ' + t + ', "skip": "' + sk + '"}') : ('{"t": ' + t + '}');
+    }) + '\n';
+  }
+
+  function exportTouchReviewFile() {
+    var doc = buildTouchReviewExport();
+    if (!doc) {
+      showVaError('No hay revisiones de toques vigentes para exportar.');
+      return;
+    }
+    var blob = new Blob([formatTouchReviewJson(doc)], { type: 'application/json;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = doc.match_file + '.touch-review.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 0);
+  }
+
+  function trFindForbiddenKey(obj, path) {
+    if (!obj || typeof obj !== 'object') return null;
+    if (Array.isArray(obj)) {
+      for (var i = 0; i < obj.length; i++) {
+        var f = trFindForbiddenKey(obj[i], path + '[' + i + ']');
+        if (f) return f;
+      }
+      return null;
+    }
+    var keys = Object.keys(obj);
+    for (var j = 0; j < keys.length; j++) {
+      var k = keys[j];
+      if (TR_FORBIDDEN_KEYS.indexOf(k) !== -1) return path + '.' + k;
+      var nested = trFindForbiddenKey(obj[k], path + '.' + k);
+      if (nested) return nested;
+    }
+    return null;
+  }
+
+  function handleImportTouchReview(file) {
+    if (!file) return;
+    if (!session) {
+      window.alert('Primero configura el equipo y el partido en Configuración.');
+      window.location.hash = '#setup';
+      return;
+    }
+    var reader = new FileReader();
+    reader.onload = function () {
+      var data;
+      try { data = JSON.parse(String(reader.result || '')); }
+      catch (err) { showVaError('El archivo touch-review.json no es JSON válido.'); return; }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        showVaError('El archivo touch-review.json debe ser un objeto JSON.');
+        return;
+      }
+      if (data.kind !== VA_TOUCH_REVIEW_KIND || data.schema_version !== VA_SCHEMA_VERSION || !Array.isArray(data.sets)) {
+        showVaError('Formato no soportado: se espera va-touch-review v1.');
+        return;
+      }
+      var forbidden = trFindForbiddenKey(data, '$');
+      if (forbidden) {
+        showVaError('Archivo rechazado: contiene campo prohibido (' + forbidden + ').');
+        return;
+      }
+      var curMatch = vaSessionMatchFile();
+      if (data.match_file !== curMatch) {
+        showVaError('El partido no coincide (archivo: ' + (data.match_file || '—') +
+          ', sesión actual: ' + (curMatch || '—') + ').');
+        return;
+      }
+      var curDs = vaSessionDataset();
+      if (data.dataset && curDs && data.dataset !== curDs) {
+        showVaError('El dataset no coincide (archivo: ' + data.dataset + ', sesión actual: ' + curDs + ').');
+        return;
+      }
+      ensureAnalysis();
+      var attached = 0;
+      var warnings = [];
+      data.sets.forEach(function (sEntry) {
+        if (!sEntry || typeof sEntry.set_index !== 'number' || !Array.isArray(sEntry.rallies)) {
+          warnings.push('Entrada de set inválida.');
+          return;
+        }
+        var localSet = analysis.sets[sEntry.set_index - 1];
+        if (!localSet) {
+          warnings.push('Set ' + sEntry.set_index + ' no existe en el registro actual.');
+          return;
+        }
+        sEntry.rallies.forEach(function (rr) {
+          if (!rr || typeof rr.rally_index !== 'number' || rr.rally_index < 1 ||
+              (rr.status !== 'complete' && rr.status !== 'partial') ||
+              !Array.isArray(rr.tokens) || !Array.isArray(rr.own) || rr.own.length !== rr.tokens.length) {
+            warnings.push('Set ' + sEntry.set_index + ' rally ' + (rr && rr.rally_index) + ': formato inválido (omitido).');
+            return;
+          }
+          var localRally = localSet.rallies[rr.rally_index - 1];
+          if (!localRally) {
+            warnings.push('Set ' + sEntry.set_index + ' rally ' + rr.rally_index + ': no existe en el registro actual.');
+            return;
+          }
+          if (!trTokensEqual(rr.tokens, localRally.tokens || [])) {
+            warnings.push('Set ' + sEntry.set_index + ' rally ' + rr.rally_index + ': los tokens no coinciden (omitido).');
+            return;
+          }
+          localRally.touchReview = copyTouchReview(rr);
+          attached += 1;
+        });
+      });
+      if (!attached) {
+        showVaError('Ningún rally coincidió al importar touch-review.json.' + (warnings.length ? ' ' + warnings.join(' ') : ''));
+        return;
+      }
+      if (gradingActive()) {
+        var activeR = currentSet().rallies[analysis.cursor];
+        if (activeR) analysis.entry.touchReview = activeR.touchReview ? copyTouchReview(activeR.touchReview) : null;
+      }
+      vaNotice = warnings.length
+        ? { kind: 'warn', lines: ['Se importaron ' + attached + ' rally(s) de toques con avisos:'].concat(warnings) }
+        : { kind: 'info', lines: ['Se importaron ' + attached + ' rally(s) de toques.'] };
+      saveDraftNow();
+      renderAnalysis();
+      vaRenderReview();
+    };
+    reader.readAsText(file);
+  }
+
+  function renderTouchReviewSummary() {
+    var summaryEl = byId('review-tr-summary');
+    var btn = byId('review-export-touch-review');
+    var stats = trCollectStats();
+    if (btn) btn.hidden = stats.total <= 0;
+    if (summaryEl) {
+      if (stats.total > 0 || stats.stale.length > 0) {
+        summaryEl.hidden = false;
+        var text = 'Revisión de toques: ' + stats.complete + ' completa(s), ' +
+          stats.partial + ' parcial(es).';
+        if (stats.stale.length) {
+          text += ' Obsoletas (excluidas): ' + stats.stale.join(', ') + '.';
+        }
+        summaryEl.textContent = text;
       } else {
         summaryEl.hidden = true;
         summaryEl.textContent = '';
@@ -2820,6 +3650,16 @@
   function onAnalysisChange(e) {
     var t = e.target;
     if (!t || !t.id) return;
+    if (t.id === 'tr-note') {
+      var curR = activeRallyObject();
+      if (curR && !isTouchReviewStale(curR)) {
+        var trDoc = trEnsureWorking(curR);
+        trDoc.note = t.value === '' ? null : t.value;
+        setActiveTouchReview(trDoc);
+        saveDraftSoon();
+      }
+      return;
+    }
     if (t.id === 'landing-note') {
       var curLand = activeLanding();
       if (curLand) {
@@ -3368,9 +4208,11 @@
       analysis.entry = emptyEntry();
       analysis.cursor = -1;
       analysis.vaMeta = null;
+      touchReviewMode = false;
       revokeAllLocalVideos();
       vaResetTransient();
       resetLandingTransient();
+      trResetTransient();
       vaNotice = null;
       resetSelection();
       if (draft) {
@@ -3399,6 +4241,8 @@
   function onAnalysisClick(e) {
     var t = e.target, el;
     if (!t || !t.closest) return;
+    if ((el = t.closest('[data-tr-action]'))) { handleTouchReviewAction(el.getAttribute('data-tr-action')); return; }
+    if ((el = t.closest('[data-tr-select]'))) { trSelectChip(el.getAttribute('data-tr-select')); return; }
     if (t.closest('#analysis-video-overlay')) { handleOverlayClick(e); return; }
     if ((el = t.closest('[data-video-action]'))) { handleVideoAction(el.getAttribute('data-video-action')); return; }
     if ((el = t.closest('[data-video-step]'))) {
@@ -3453,6 +4297,28 @@
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     var k = e.key;
+    if (touchReviewMode) {
+      var low = k.length === 1 ? k.toLowerCase() : k;
+      if (low === 'j') { trMarkOwn(); e.preventDefault(); return; }
+      if (low === 'k') { trMarkList('rival'); e.preventDefault(); return; }
+      if (low === 'h') { trMarkList('own_extra'); e.preventDefault(); return; }
+      if (low === 'n') { trSkipOwn('not_visible'); e.preventDefault(); return; }
+      if (k === 'Backspace') { trUndo(); e.preventDefault(); return; }
+      if (k === ' ') { videoController.togglePlay(); e.preventDefault(); return; }
+      if (k === ',' && videoActive()) { videoController.stepFrames(-1, getSetFps(currentSet())); e.preventDefault(); return; }
+      if (k === '.' && videoActive()) { videoController.stepFrames(1, getSetFps(currentSet())); e.preventDefault(); return; }
+      if (k === 'Escape') { trSelected = null; trError = ''; renderTouchReviewPanel(); e.preventDefault(); return; }
+      if (k === 'Enter') {
+        if (tag === 'button' || tag === 'a' ||
+            (e.target && e.target.closest && e.target.closest('button, a, [role="button"]'))) {
+          return;
+        }
+        trCompleteAndNext();
+        e.preventDefault();
+        return;
+      }
+      return;   // exclusive mode: ignore all grading keys
+    }
     if (k.length === 1 && k >= '0' && k <= '9') { playerDigit(k); e.preventDefault(); return; }
     if (k.length === 1 && 'SREADB'.indexOf(k.toUpperCase()) !== -1) { selectAction(k.toUpperCase()); e.preventDefault(); return; }
     if (k === '#' || k === '+' || k === '!' || k === '-') { selectGrade(k); e.preventDefault(); return; }
@@ -3812,6 +4678,20 @@
     if (exportFeedbackBtn) exportFeedbackBtn.addEventListener('click', exportFeedbackFile);
     var exportLandingsBtn = byId('review-export-landings');
     if (exportLandingsBtn) exportLandingsBtn.addEventListener('click', exportLandingsFile);
+    var exportTrBtn = byId('review-export-touch-review');
+    if (exportTrBtn) exportTrBtn.addEventListener('click', exportTouchReviewFile);
+    var importTrIn = byId('lg-import-touch-review');
+    var importTrBtn = byId('review-import-touch-review');
+    if (importTrBtn) {
+      importTrBtn.addEventListener('click', function () { if (importTrIn) importTrIn.click(); });
+    }
+    if (importTrIn) {
+      importTrIn.addEventListener('change', function () {
+        var trf = importTrIn.files && importTrIn.files[0];
+        importTrIn.value = '';
+        handleImportTouchReview(trf);
+      });
+    }
     var localVideoIn = byId('lg-local-video-input');
     if (localVideoIn) {
       localVideoIn.addEventListener('change', function () {
