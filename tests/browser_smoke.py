@@ -547,6 +547,20 @@ window.addEventListener('load', function () {
                             'review_reasons': [],
                         },
                         {
+                            'id': 6,
+                            't': 11.2,
+                            'frame': 336,
+                            'team': 'own',
+                            'jersey': '2',
+                            'confidence': 0.91,
+                            'contact_confidence': 0.91,
+                            'id_confidence': 0.91,
+                            'track_id': 6,
+                            'source': 'model',
+                            'needs_review': False,
+                            'review_reasons': [],
+                        },
+                        {
                             'id': 2,
                             't': 12.0,
                             'frame': 360,
@@ -1213,8 +1227,8 @@ next();
                         'assert not has_errors(t_issues), f"touches: {t_issues}"\n'
                         'r1 = t_doc["sets"][0]["rallies"][0]\n'
                         'assert r1["rally_id"] == "01_rival:s1-r1", r1\n'
-                        'assert r1["tokens"] == ["2S+", "5R!", "12E#", "7A#"], r1\n'
-                        'assert r1["t"] == [10.6, 12.1, 14.5, 16.0], r1\n'
+                        'assert r1["tokens"] == ["2S+", "2R!", "5E#", "12A+", "7D#"], r1\n'
+                        'assert r1["t"] == [10.501, 11.3, 12.1, 14.5, 16.0], r1\n'
                         'fb_issues = validate_feedback(fb_doc, teams_dir=teams)\n'
                         'assert not has_errors(fb_issues), f"feedback: {fb_issues}"\n'
                         's = import_feedback(\n'
@@ -1224,7 +1238,7 @@ next();
                         'assert (\n'
                         '    s["rallies_reviewed"], s["rallies_ignored"], s["confirmed"],\n'
                         '    s["edited"], s["deleted"], s["added"],\n'
-                        ') == (1, 3, 1, 2, 1, 1), s\n'
+                        ') == (1, 3, 1, 3, 1, 1), s\n'
                         'merged, mi = load_contacts(\n'
                         '    rallies / "s1-r1.contacts.json",\n'
                         '    use_corrections=True, teams_dir=teams,\n'
@@ -1232,10 +1246,15 @@ next();
                         'assert merged is not None and not has_errors(mi), mi\n'
                         'seq = [(c["jersey"], c["t"]) for c in merged["contacts"] '
                         'if c["team"] == "own"]\n'
-                        'assert seq == [("2", 10.6), ("5", 12.1), ("12", 14.5), ("7", 16.0)], seq\n'
+                        'assert seq == [\n'
+                        '    ("2", 10.501), ("2", 11.3), ("5", 12.1),\n'
+                        '    ("12", 14.5), ("7", 16.0),\n'
+                        '], seq\n'
                         'lbl = json.loads(labels.read_text(encoding="utf-8"))\n'
-                        'c1_lbl = [r for r in lbl["contacts"] if r["contact_id"] == 1][0]\n'
-                        'assert c1_lbl["final_t"] == 10.6, c1_lbl\n'
+                        'by_cid = {r["contact_id"]: r for r in lbl["contacts"] '
+                        'if r["contact_id"] is not None}\n'
+                        'assert by_cid[1]["final_t"] == 10.501, by_cid[1]\n'
+                        'assert by_cid[6]["final_t"] == 11.3, by_cid[6]\n'
                     )
                     subprocess.run(
                         [

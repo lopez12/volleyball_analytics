@@ -169,7 +169,7 @@
         if (sessionStorage.getItem('logger-assisted-phase') === 'reload') {
             sessionStorage.removeItem('logger-assisted-phase');
             await waitFor(function () {
-                return review().includes('2S+ 5R! 12E# 7A#');
+                return review().includes('2S+ 2R! 5E# 12A+ 7D#');
             }, 'assisted reload restore');
             location.hash = '#review';
             window.dispatchEvent(new Event('hashchange'));
@@ -288,19 +288,27 @@
         assert(document.querySelector('.lg-va-editor__hint').textContent.includes('no confirma'),
             'Missing nudge hint');
 
-        // Accept reliable confirms ONLY unflagged id 1.
+        // Accept reliable confirms ONLY unflagged id 1 and id 6.
         document.querySelector('[data-va-action="accept-reliable"]').click();
-        assert(document.querySelector('[data-va-select="c:1"]').textContent.includes('Confirmado'), 'Reliable not confirmed');
+        assert(document.querySelector('[data-va-select="c:1"]').textContent.includes('Confirmado'), 'Reliable 1 not confirmed');
+        assert(document.querySelector('[data-va-select="c:6"]').textContent.includes('Confirmado'), 'Reliable 6 not confirmed');
         assert(document.querySelector('[data-va-select="c:2"]').textContent.includes('Revisar'), 'Accept reliable touched flagged 2');
         assert(document.querySelector('[data-va-select="c:3"]').textContent.includes('Revisar'), 'Accept reliable touched flagged 3');
         assert(document.querySelector('[data-va-select="c:4"]').textContent.includes('Revisar'), 'Accept reliable touched flagged 4');
 
-        // Sub-tolerance +0.1s nudge on unflagged c:1 (10.5 -> 10.6) becomes an edit so
-        // touches.json and Python import-feedback agree on the timestamp.
+        // Exact 1 ms unflagged edit (10.500 -> 10.501) becomes an edit so touches.json and
+        // Python import-feedback agree to the millisecond.
         document.querySelector('[data-va-select="c:1"]').click();
-        document.querySelector('[data-va-nudge="0.1"]').click();
+        input('#va-edit-time', '10.501');
+        el('va-edit-time').dispatchEvent(new Event('change', {bubbles: true}));
         assert(document.querySelector('[data-va-select="c:1"]').textContent.includes('Editado'),
-            'Sub-tolerance time edit on unflagged c:1 did not become edit');
+            '1 ms time edit on unflagged c:1 did not become edit');
+
+        // +0.1 s nudge on unflagged c:6 (11.2 -> 11.3) also becomes an edit.
+        document.querySelector('[data-va-select="c:6"]').click();
+        document.querySelector('[data-va-nudge="0.1"]').click();
+        assert(document.querySelector('[data-va-select="c:6"]').textContent.includes('Editado'),
+            'Sub-tolerance +0.1 s edit on unflagged c:6 did not become edit');
 
         // Confirm flagged id 2 explicitly (time is now 12.1, within 0.15s of 12.0).
         document.querySelector('[data-va-select="c:2"]').click();
@@ -332,8 +340,8 @@
         assert(document.querySelector('[data-va-select="a:1"]').textContent.includes('Añadido'), 'Added touch missing');
         checkVaTouchTargets();
 
-        // Grade matching tokens for rally 1: 2S+ 5R! 12E# 7A#
-        [['2', 'S', '+'], ['5', 'R', '!'], ['12', 'E', '#'], ['7', 'A', '#']].forEach(function (t) {
+        // Grade matching tokens for rally 1: 2S+ 2R! 5E# 12A+ 7D#
+        [['2', 'S', '+'], ['2', 'R', '!'], ['5', 'E', '#'], ['12', 'A', '+'], ['7', 'D', '#']].forEach(function (t) {
             document.querySelector('[data-player="' + t[0] + '"]').click();
             document.querySelector('[data-action="' + t[1] + '"]').click();
             document.querySelector('[data-grade="' + t[2] + '"]').click();
@@ -344,12 +352,20 @@
         document.querySelector('[data-va-action="ignore"]').click();
         assert(el('analysis-va-strip').textContent.includes('ignoradas'), 'Ignore not reflected');
 
-        // Switch to Set 2 and ignore the entire set via the toolbar action.
+        // Switch to Set 2 (outside replay), open rally 2 in the regular editor, and ignore
+        // the entire set — the open entry must be ignored too and save immediately.
         document.querySelector('[data-set="1"]').click();
         await waitFor(function () { return !el('analysis-ignore-set-va').hidden; }, 'set 2 ignore btn');
+        document.querySelector('[data-edit="1"]').click();
+        await waitFor(function () { return !el('analysis-va-strip').hidden; }, 'set 2 rally 2 open');
         el('analysis-ignore-set-va').click();
         assert(el('analysis-ignore-set-va').textContent.includes('Restaurar'),
             'Set-level ignore did not toggle button label');
+        assert(el('analysis-va-strip').textContent.includes('ignoradas'),
+            'Set-level ignore left open rally in analysis.entry unresolved');
+        el('analysis-send').click();
+        assert(document.querySelectorAll('#analysis-rallies .lg-rally').length === 2,
+            'Open rally could not be saved immediately after set-level ignore');
         checkVaTouchTargets();
 
         // Switch back to Set 1 for the mobile/dark layout check.
@@ -367,7 +383,7 @@
             records().then(function (list) {
                 persisted = list.some(function (d) {
                     return d.analysis && d.analysis.vaMeta &&
-                        d.analysis.sets[0].rallies[0].tokens.join(' ') === '2S+ 5R! 12E# 7A#' &&
+                        d.analysis.sets[0].rallies[0].tokens.join(' ') === '2S+ 2R! 5E# 12A+ 7D#' &&
                         d.analysis.sets[0].rallies[1].va &&
                         d.analysis.sets[0].rallies[1].va.status === 'ignored' &&
                         d.analysis.sets[1].rallies[0].va &&

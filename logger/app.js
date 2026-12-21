@@ -41,7 +41,6 @@
   var VA_FEEDBACK_KIND = 'va-feedback';
   var VA_TOUCHES_KIND = 'va-touch-times';
   var VA_TIMING_TOLERANCE_S = 0.15;
-  var VA_TIME_CHANGE_EPS = 0.001;
   var VA_HEX64 = /^[0-9a-f]{64}$/;
   var VA_FORBIDDEN_KEYS = ['grade', 'action', 'outcome', 'zone', 'coordinates', 'quality'];
   var VA_DELETE_REASONS = [
@@ -1190,13 +1189,28 @@
     return pending;
   }
 
+  function vaCurrentSetVas() {
+    var vas = [];
+    var set = currentSet();
+    if (set) {
+      set.rallies.forEach(function (r) {
+        if (r && r.va && vas.indexOf(r.va) === -1) vas.push(r.va);
+      });
+    }
+    if (!gradingActive() && analysis && analysis.entry && analysis.entry.va &&
+        vas.indexOf(analysis.entry.va) === -1) {
+      vas.push(analysis.entry.va);
+    }
+    return vas;
+  }
+
   function vaIsEditAgainstOriginal(item) {
     if (!item || !item.original) return false;
     var orig = item.original;
     if (item.team !== orig.team) return true;
     if (orig.jersey != null && item.jersey !== orig.jersey) return true;
-    var dt = Math.abs(item.t - orig.t);
-    return orig.needs_review ? (dt > VA_TIMING_TOLERANCE_S) : (dt > VA_TIME_CHANGE_EPS);
+    if (orig.needs_review) return Math.abs(item.t - orig.t) > VA_TIMING_TOLERANCE_S;
+    return vaRound3(item.t) !== vaRound3(orig.t);
   }
 
   function vaClearPendingNotice() {
@@ -1299,15 +1313,12 @@
   function renderVaToolbar() {
     var status = byId('analysis-va-status');
     var ignoreSetBtn = byId('analysis-ignore-set-va');
-    var set = currentSet();
-    var setVaRallies = set
-      ? set.rallies.filter(function (r) { return !!r.va; })
-      : [];
+    var setVas = vaCurrentSetVas();
     if (ignoreSetBtn) {
-      if (!setVaRallies.length) {
+      if (!setVas.length) {
         ignoreSetBtn.hidden = true;
       } else {
-        var allIgnored = setVaRallies.every(function (r) { return r.va.status === 'ignored'; });
+        var allIgnored = setVas.every(function (v) { return v.status === 'ignored'; });
         ignoreSetBtn.hidden = false;
         ignoreSetBtn.setAttribute('data-va-action', allIgnored ? 'unignore-set' : 'ignore-set');
         ignoreSetBtn.textContent = allIgnored
@@ -1614,12 +1625,10 @@
 
   function vaHandleAction(action, el) {
     if (action === 'ignore-set' || action === 'unignore-set') {
-      var targetSet = currentSet();
-      if (!targetSet) return;
+      var setVas = vaCurrentSetVas();
+      if (!setVas.length) return;
       var nextStatus = action === 'ignore-set' ? 'ignored' : 'reviewed';
-      targetSet.rallies.forEach(function (r) {
-        if (r.va) r.va.status = nextStatus;
-      });
+      setVas.forEach(function (v) { v.status = nextStatus; });
       if (nextStatus === 'ignored') {
         vaResetTransient();
         vaClearPendingNotice();
