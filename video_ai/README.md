@@ -269,11 +269,11 @@ contact, in time order, from the contact to the next one (the last is capped at 
 | Field | Meaning |
 | --- | --- |
 | `origin` | the toucher's feet (`source: toucher_feet`) or `unknown` (human-added contact, no track), its zone, and the fitted ball height at the touch |
-| `destination.kind` | `next_contact` (the next toucher's feet), `floor` (first predicted landing), `net` (the last flight crosses the net plane below the tape, within the net's span, tracked up to the net, at most 0.1 s extrapolated, and not seen more than 0.5 m past it afterwards; there is no floor landing after it, and a rebound is not modelled), `out_of_view` (extrapolated past the image edge) or `unknown` (no fit, or a fit faster than 28 m/s horizontally) |
+| `destination.kind` | `next_contact` (the next toucher's feet), `floor` (first predicted landing), `net` (the last flight crosses the net plane below the tape, within the net's span, tracked up to the net, at most 0.1 s extrapolated, and not seen more than 0.5 m past it afterwards; there is no floor landing after it, and a rebound is not modelled), `out_of_view` (extrapolated past the image edge) or `unknown` (no fit, a fit faster than 28 m/s horizontally, or an `implausible_landing`) |
 | `zone` | `region` `court`/`out`/`net`/`unknown`, `out_kind` `long`/`side`/`long_side`, `side` `near`/`far`, `defending` `own`/`opponent`, `number` 1–6 (court only) |
 | `boundary_margin_m` | signed distance to the court boundary, positive inside (lines are in) |
 | `net_crossing` | the crossing within the segment's own time span (contact to next contact or landing): time, `x_m`, `height_above_tape_m` (ball bottom over the tape) and `between_antennae`; dropped when play continues after a crossing more than 0.6 m below the tape (the mesh is there) |
-| `floor_contact` | the predicted landing with its 1-sigma `sigma_xy_m` and `extrapolated` (more than 0.25 s past the last fitted observation); for the last segment also past the 3 s cap. Before a next contact it must come more than 0.15 s earlier (closer, it is a low dig or pickup) |
+| `floor_contact` | the predicted landing with its 1-sigma `sigma_xy_m` and `extrapolated` (more than 0.25 s past the last fitted observation); for the last segment also past the 3 s cap. Before a next contact it must come more than 0.15 s earlier (closer, it is a low dig or pickup). Dropped as `implausible_landing` when it is more than 5 m outside the court lines (unless the ball left the image), or when it is mid-rally and play later crosses the net over the tape at least twice (a floor contact ends the rally; one crossing can be a toss back after it) |
 | `fit` | apex height and time, pixel RMSE, inliers and the fitted initial state (`p0_m`, `v0_mps`, `t0`) |
 | `contact_check` | Phase 1 evidence: `ball_to_toucher_m` (horizontal distance from the feet to the ball's ray at 0.2–3.6 m), a `closer_track`, `after_floor_contact`, `net_crossings_since_previous` |
 
@@ -282,7 +282,7 @@ contact, in time order, from the contact to the next one (the last is capped at 
 contacts or than the corrections merged into them. A segment needs review below `review_threshold` (confidence = inlier share ×
 exp(−(RMSE / 6 px)²)) or with a reason: `ball_lost`, `fit_failed`, `near_line` (closer to a
 deciding boundary than max(5 cm, 2σ along its normal); inside the court the sideline and the
-endline are checked separately), `extrapolated_landing`, `offscreen`,
+endline are checked separately), `extrapolated_landing`, `implausible_landing`, `offscreen`,
 `calibration_uncertain`, `ball_far_from_toucher` (more than 1.2 m), `closer_player_exists`
 (another track 0.5 m closer), `after_floor_contact`, `team_net_mismatch` (the team changed
 without a net crossing, or the reverse) and `upstream_unidentified`. Locations are facts, not

@@ -53,6 +53,7 @@ REVIEW_REASONS = (
     'fit_failed',
     'near_line',
     'extrapolated_landing',
+    'implausible_landing',
     'offscreen',
     'calibration_uncertain',
     'ball_far_from_toucher',
@@ -112,6 +113,12 @@ DEFAULT_PARAMS = {
     # A landing this long after the last fitted observation is an extrapolation.
     'extrapolation_s': 0.25,
     'floor_before_contact_s': 0.15,
+    # A predicted landing farther than this outside the court lines is a degenerate depth fit
+    # (no out ball in these gyms lands that far); it is dropped as implausible_landing.
+    'landing_max_out_m': 5.0,
+    # A floor contact ends the rally: a mid-rally landing followed by this many crossings above
+    # the tape is a misfit (one crossing can be a post-rally toss back over the net).
+    'landing_rejected_after_crossings': 2,
     # A crossing more than this far below the tape (a positive depth) cannot precede another
     # contact: the mesh is there.
     'crossing_max_below_tape_m': 0.6,
@@ -554,12 +561,20 @@ def build_segment(
         x, y, _ = fit.landing_xyz
         extrapolated = fit.landing_t - last_inlier.t > params['extrapolation_s']
         sigma = fit.landing_sigma_xy
-        floor_contact = {
-            't': _s(fit.landing_t),
-            'court_xy_m': [_m(x), _m(y)],
-            'sigma_xy_m': None if sigma is None else [_m(sigma[0]), _m(sigma[1])],
-            'extrapolated': extrapolated,
-        }
+        # A ball that left the image is out_of_view below; its landing is already uncertain.
+        leaves_image = extrapolated and _near_edge(camera, last_inlier, params['edge_margin_px'])
+        if (
+            not leaves_image
+            and floor_region(x, y)['boundary_margin_m'] < -params['landing_max_out_m']
+        ):
+            reasons.append('implausible_landing')
+        else:
+            floor_contact = {
+                't': _s(fit.landing_t),
+                'court_xy_m': [_m(x), _m(y)],
+                'sigma_xy_m': None if sigma is None else [_m(sigma[0]), _m(sigma[1])],
+                'extrapolated': extrapolated,
+            }
 
     destination = {
         'kind': 'unknown',
@@ -703,22 +718,40 @@ def build_trajectories(
         or correlation < (drift.get('min_correlation') or 0.0)
     )
     contacts = sorted(contacts_doc['contacts'], key=lambda c: c['t'])
-    segments, previous = [], None
+    built = []
     for i, contact in enumerate(contacts):
         nxt = contacts[i + 1] if i + 1 < len(contacts) else None
-        segment, state, feet, reasons = build_segment(
-            contact,
-            nxt,
-            frames,
-            fps,
-            grounded,
-            court,
-            camera,
-            own_side_at,
-            net_height_m,
-            params,
-            step,
+        built.append(
+            build_segment(
+                contact,
+                nxt,
+                frames,
+                fps,
+                grounded,
+                court,
+                camera,
+                own_side_at,
+                net_height_m,
+                params,
+                step,
+            )
         )
+    # A floor contact ends the rally, so a mid-rally landing before play crossed the net again
+    # (over the tape, more than once) was never on the floor.
+    for i, (segment, state, _, reasons) in enumerate(built):
+        if segment['floor_contact'] is None or segment['destination']['kind'] != 'next_contact':
+            continue
+        over = sum(
+            1
+            for later, _, _, _ in built[i + 1 :]
+            if later['net_crossing'] is not None
+            and later['net_crossing']['height_above_tape_m'] >= 0
+        )
+        if over >= params['landing_rejected_after_crossings']:
+            segment['floor_contact'] = state['floor_contact'] = None
+            reasons.append('implausible_landing')
+    segments, previous = [], None
+    for contact, (segment, state, feet, reasons) in zip(contacts, built, strict=True):
         check, check_reasons = contact_check(
             contact, frames, grounded, camera, feet, previous, params, step
         )
