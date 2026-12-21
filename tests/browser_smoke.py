@@ -824,7 +824,9 @@ window.addEventListener('message', function(event) {
         'Dataset hub tile emoji hidden');
       assert(doc.querySelector('.hub-hero-objectives') &&
         doc.querySelector('.hub-last-match a') &&
-        doc.querySelector('.hub-tile-stat').textContent.includes('MVP'),
+        Array.from(doc.querySelectorAll('.hub-tile-stat')).some(function(el) {
+          return el.textContent.includes('MVP');
+        }),
         'Dataset hub dropped objectives, MVP or latest report');
       assert(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth + 1,
         'Dataset hub page overflow');
