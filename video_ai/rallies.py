@@ -5,7 +5,9 @@ matches is run and compared with the human log before anything is run on a whole
 come from ``analytics.parse_log(...)['replay']``, so only certified sets (complete outcomes,
 valid ``@t:`` windows, reconciled score) are eligible; skipped sets are listed with the
 engine's own diagnostics. Held-out and excluded matches are never sampled, and a rally drawn
-once for a phase is not drawn again for that phase (memory in the git-ignored work folder).
+once for a phase is not drawn again for that phase (memory in the git-ignored work folder); a
+``check`` sample also skips every rally drawn for an earlier phase. ``reuse_sample`` builds a
+later phase's sample from earlier samples (e.g. Phase 2 tunes on the Phase 1 tune rallies).
 """
 
 import random
@@ -305,7 +307,12 @@ def sample_rallies(
             )
         pool_matches = [m for m in pool_matches if m in matches]
     pool, skipped = build_pool(dataset, pool_matches, teams_dir, manifests_dir)
-    already = (drawn or {}).get(phase, set())
+    drawn = drawn or {}
+    if purpose == 'check':
+        # A check needs rallies never seen while tuning this phase or an earlier one.
+        already = set().union(*(ids for p, ids in drawn.items() if p <= phase))
+    else:
+        already = drawn.get(phase, set())
     candidates = [r for r in pool if r['rally_id'] not in already]
     if count > len(candidates):
         raise ValueError(
@@ -327,4 +334,52 @@ def sample_rallies(
         'pool_size': len(candidates),
         'rallies': picked,
         'skipped_sets': skipped,
+    }
+
+
+def reuse_sample(dataset, samples, phase, purpose):
+    """A sample for ``phase`` made of the rallies of earlier samples (e.g. Phase 1 tune).
+
+    Rally entries are copied unchanged, so their ``run_window`` (and the cached detections
+    keyed on it) stay valid. Duplicates keep their first occurrence.
+
+    Args:
+        samples (list[dict]): Sample documents written by ``sample-rallies``.
+
+    Returns:
+        dict: The sample document; ``seed`` is None and ``reused_from`` lists the sources.
+
+    Raises:
+        ValueError: Bad arguments, or a source sample from another dataset.
+    """
+    if phase not in PHASES:
+        raise ValueError(f'phase must be one of {PHASES}')
+    if purpose not in PURPOSES:
+        raise ValueError(f'purpose must be one of {PURPOSES}')
+    if not samples:
+        raise ValueError('give at least one sample to reuse')
+    rallies, seen, sources = [], set(), []
+    for sample in samples:
+        if sample.get('dataset') != dataset:
+            raise ValueError(f'a reused sample is for {sample.get("dataset")}, not {dataset}')
+        sources.append(
+            {'phase': sample['phase'], 'purpose': sample['purpose'], 'seed': sample['seed']}
+        )
+        for rally in sample['rallies']:
+            if rally['rally_id'] not in seen:
+                seen.add(rally['rally_id'])
+                rallies.append(dict(rally))
+    rallies.sort(key=lambda r: (r['match_file'], r['set'], r['rally']))
+    return {
+        'schema_version': SCHEMA_VERSION,
+        'seed': None,
+        'purpose': purpose,
+        'phase': phase,
+        'dataset': dataset,
+        'pre_roll_s': samples[0].get('pre_roll_s', PRE_ROLL_S),
+        'tail_s': samples[0].get('tail_s', TAIL_S),
+        'pool_size': len(rallies),
+        'rallies': rallies,
+        'skipped_sets': [],
+        'reused_from': sources,
     }

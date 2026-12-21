@@ -236,3 +236,29 @@ def test_cli_export_suggestions_refuses_overwrite_without_force(tmp_path, capsys
     assert main(args) == 1
     assert f'{out} already exists; pass --force to overwrite it' in capsys.readouterr().err
     assert out.read_text(encoding='utf-8') == SENTINEL
+
+
+def test_reuse_sample_and_review_summary(tmp_path, capsys):
+    work = tmp_path / 'work'
+    base = ['sample-rallies', '--phase', '1', '--purpose', 'tune', '--work-dir', str(work)]
+    assert main([*base, '--count', '3', '--seed', '5']) == 0
+    samples = work / 'nova' / 'atlas-chapalita-cup-2026' / 'samples'
+    reuse = ['sample-rallies', '--phase', '2', '--purpose', 'tune', '--work-dir', str(work)]
+    assert main([*reuse, '--reuse', str(samples / 'phase1-tune-seed5.json'), '--seed', '1']) == 1
+    assert main([*reuse, '--reuse', str(samples / 'phase1-tune-seed5.json')]) == 0
+    reused = read_json(samples / 'phase2-tune-seedreuse.json')
+    assert (reused['phase'], reused['seed'], len(reused['rallies'])) == (2, None, 3)
+    capsys.readouterr()
+
+    review = tmp_path / 'review.csv'
+    review.write_text('rally_id,phase,item,model,auto,verdict,error_category\n', encoding='utf-8')
+    assert main(['review-summary', '--review', str(review)]) == 1
+    assert 'no phase 2 rows' in capsys.readouterr().err
+    review.write_text(
+        'rally_id,phase,item,model,auto,verdict,error_category\n'
+        '01_atlas_a:s1-r8,2,c3_landing,n5 1.20,clear,ok,\n',
+        encoding='utf-8',
+    )
+    out_json = tmp_path / 'summary.json'
+    assert main(['review-summary', '--review', str(review), '--json', str(out_json)]) == 0
+    assert read_json(out_json)['landings']['clear']['correct'] == 1

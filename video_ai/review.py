@@ -53,16 +53,40 @@ def _caption(cv2, image, lines, color):
         y += 36
 
 
+def _draw_overlay(cv2, image, overlay):
+    for item in overlay:
+        color = tuple(item.get('color', WHITE))
+        width = item.get('width', 2)
+        if 'polyline' in item:
+            points = [(int(round(u)), int(round(v))) for u, v in item['polyline']]
+            for a, b in zip(points, points[1:], strict=False):
+                cv2.line(image, a, b, color, width, cv2.LINE_AA)
+        elif 'point' in item:
+            u, v = (int(round(c)) for c in item['point'])
+            cv2.circle(image, (u, v), item.get('radius', 8), color, width, cv2.LINE_AA)
+
+
+def _crop(image, box):
+    height, width = image.shape[:2]
+    x1, y1, x2, y2 = (int(round(v)) for v in box)
+    x1, x2 = max(0, min(x1, width - 1)), max(1, min(x2, width))
+    y1, y2 = max(0, min(y1, height - 1)), max(1, min(y2, height))
+    return image[y1:y2, x1:x2] if x2 > x1 and y2 > y1 else image
+
+
 def draw_tile(image, tile):
     """Annotate one frame (in place) and return it resized to ``TILE``.
 
     Args:
         image: BGR frame.
         tile (dict): ``lines`` (caption), ``flagged`` (bool), ``boxes``
-            ``[{"box": [x1, y1, x2, y2], "team": ..., "label": str, "main": bool}]`` and
-            ``ball`` ``[x, y]`` or None.
+            ``[{"box": [x1, y1, x2, y2], "team": ..., "label": str, "main": bool}]``,
+            ``ball`` ``[x, y]`` or None, and optionally ``overlay`` (pixel
+            ``{"polyline": [[u, v], ...]}`` / ``{"point": [u, v], "radius": int}`` items with
+            ``color`` and ``width``) and ``crop`` ``[x1, y1, x2, y2]`` (applied after drawing).
     """
     cv2, _ = _deps()
+    _draw_overlay(cv2, image, tile.get('overlay', []))
     for item in tile.get('boxes', []):
         x1, y1, x2, y2 = (int(round(v)) for v in item['box'])
         color = TEAM_COLORS.get(item.get('team'), GREY)
@@ -80,6 +104,8 @@ def draw_tile(image, tile):
     ball = tile.get('ball')
     if ball:
         cv2.circle(image, (int(ball[0]), int(ball[1])), 16, MAGENTA, 3)
+    if tile.get('crop'):
+        image = _crop(image, tile['crop']).copy()
     _caption(cv2, image, tile.get('lines', []), ORANGE if tile.get('flagged') else WHITE)
     return cv2.resize(image, TILE, interpolation=cv2.INTER_AREA)
 

@@ -11,8 +11,9 @@ import csv
 import io
 from pathlib import Path
 
-from video_ai.common import ERROR, WORK_DIR, format_t, token_jersey
+from video_ai.common import ERROR, WORK_DIR, format_t, read_json, token_jersey
 from video_ai.contacts import load_contacts
+from video_ai.court import CENTER_Y_M, floor_region
 
 REVIEW_COLUMNS = (
     'rally_id',
@@ -34,6 +35,17 @@ ERROR_CATEGORIES = (
     'wrong_jersey_unflagged',
     'wrong_jersey_flagged',
     'ball_lost',
+)
+# Phase 2 error categories (#73).
+REVIEW_CATEGORIES_PHASE2 = (
+    'calibration',
+    'wrong_zone',
+    'wrong_region',
+    'missed_floor_contact',
+    'missed_net_crossing',
+    'fit_failed',
+    'ball_lost',
+    'upstream',
 )
 UNKNOWN = '?'
 
@@ -235,7 +247,10 @@ def format_sheet_block(rally, result, sample):
 
 
 def compare_sample(sample, work_dir=None, teams_dir=None):
-    """Compare every rally of a sample with its per-rally contacts.
+    """Compare every rally of a sample with its per-rally model output.
+
+    Phase 1 samples use the contacts view; phase 2 samples the trajectories view
+    (``compare_trajectories``).
 
     Returns:
         tuple[str, list[dict], list]: The sheet text, review rows and issues found while loading.
@@ -258,10 +273,294 @@ def compare_sample(sample, work_dir=None, teams_dir=None):
                 if found != expected:
                     issues.append((ERROR, path.name, f'is for {found}, expected {expected}'))
                     doc = None
-        result = compare_rally(rally, doc, sample['phase'], sample['purpose'])
-        blocks.append(format_sheet_block(rally, result, sample))
+        if sample['phase'] == 2:
+            trajectories = None
+            traj_path = rally_trajectories_path(dataset, rally['rally_id'], work_dir)
+            if doc is not None and traj_path.is_file():
+                trajectories = read_json(traj_path)
+                found = (trajectories.get('rally') or {}).get('rally_id')
+                if found != rally['rally_id']:
+                    issues.append(
+                        (ERROR, traj_path.name, f'is for {found}, expected {rally["rally_id"]}')
+                    )
+                    trajectories = None
+            result = compare_trajectories(rally, doc, trajectories, sample['purpose'])
+            blocks.append(format_trajectory_block(rally, result, sample))
+        else:
+            result = compare_rally(rally, doc, sample['phase'], sample['purpose'])
+            blocks.append(format_sheet_block(rally, result, sample))
         rows += result['rows']
     return '\n\n'.join(blocks) + '\n', rows, issues
+
+
+# --- Phase 2 view ---------------------------------------------------------------------------
+
+# Rally end states, from the first ball-floor contact (or net) of the rally, by the team
+# defending the half it landed in.
+END_STATES = ('floor_own', 'floor_opp', 'out', 'net', 'none')
+CLEAR_MARGIN_M = 0.30
+
+
+def rally_trajectories_path(dataset, rally_id, work_dir=None):
+    """Return the per-rally trajectories file for ``'<match>:<sN-rM>'``."""
+    path = rally_contacts_path(dataset, rally_id, work_dir)
+    return path.with_name(path.name.replace('.contacts.json', '.trajectories.json'))
+
+
+def zone_code(zone):
+    """Short zone label: ``n5`` / ``f6`` (half + zone), ``nout`` / ``fout``, ``net`` or ``?``."""
+    region, side = zone.get('region'), zone.get('side')
+    if region == 'court' and side:
+        return f'{side[0]}{zone["number"]}'
+    if region == 'out' and side:
+        return f'{side[0]}out'
+    if region == 'net':
+        return 'net'
+    return UNKNOWN
+
+
+def review_targets(doc):
+    """The physical events a reviewer checks on the overlay strips, in time order.
+
+    A ``landing`` is every first floor contact (the segment's ``floor_contact``, including a
+    landing before the next contact) or a ball stopped by the net; a ``crossing`` is every
+    net-plane crossing.
+
+    Returns:
+        list[dict]: ``kind``, ``contact_id``, ``t``, ``xyz`` (court meters), ``code``,
+            ``margin`` (m, None for the net), ``sigma_xy``, ``extrapolated``,
+            ``destination`` (the segment's destination kind) and ``segment``.
+    """
+    targets = []
+    for segment in doc['segments']:
+        dest = segment['destination']
+        cross = segment['net_crossing']
+        if cross is not None and dest['kind'] != 'net':
+            targets.append(
+                {
+                    'kind': 'crossing',
+                    'contact_id': segment['contact_id'],
+                    't': cross['t'],
+                    'xyz': [cross['x_m'], CENTER_Y_M, None],
+                    'code': f'x{cross["x_m"]:.1f}',
+                    'margin': None,
+                    'sigma_xy': None,
+                    'extrapolated': False,
+                    'destination': dest['kind'],
+                    'segment': segment,
+                }
+            )
+        if dest['kind'] == 'net':
+            targets.append(
+                {
+                    'kind': 'landing',
+                    'contact_id': segment['contact_id'],
+                    't': cross['t'] if cross else segment['t_end'],
+                    'xyz': [dest['court_xy_m'][0], CENTER_Y_M, dest['ball_height_m']],
+                    'code': 'net',
+                    'margin': None,
+                    'sigma_xy': None,
+                    'extrapolated': False,
+                    'destination': 'net',
+                    'segment': segment,
+                }
+            )
+            continue
+        floor = segment['floor_contact']
+        if floor is None:
+            continue
+        x, y = floor['court_xy_m']
+        if dest['kind'] in ('floor', 'out_of_view'):
+            code, margin = zone_code(dest['zone']), dest['boundary_margin_m']
+        else:
+            region = floor_region(x, y)
+            code, margin = zone_code(region), region['boundary_margin_m']
+        targets.append(
+            {
+                'kind': 'landing',
+                'contact_id': segment['contact_id'],
+                't': floor['t'],
+                'xyz': [x, y, 0.0],
+                'code': code,
+                'margin': margin,
+                'sigma_xy': floor['sigma_xy_m'],
+                'extrapolated': floor['extrapolated'],
+                'destination': dest['kind'],
+                'segment': segment,
+            }
+        )
+    return sorted(targets, key=lambda t: t['t'])
+
+
+def model_end(targets, contacts_doc, own_side):
+    """The rally's end as the model sees it: its first landing (floor, out or net).
+
+    Returns:
+        dict: ``state`` (one of ``END_STATES``), ``code``, ``contact_id``, ``team`` (of the
+            last toucher) and ``flagged``.
+    """
+    teams = {c['id']: c['team'] for c in (contacts_doc or {}).get('contacts', [])}
+    for target in targets:
+        if target['kind'] != 'landing':
+            continue
+        if target['destination'] == 'next_contact' and target['extrapolated']:
+            # A fit that only predicts the floor before the next touch did not see it land.
+            continue
+        code = target['code']
+        if code == 'net':
+            state = 'net'
+        elif code.endswith('out'):
+            state = 'out'
+        elif code == UNKNOWN:
+            state = 'none'
+        else:
+            state = 'floor_own' if code[0] == (own_side or '?')[0] else 'floor_opp'
+        return {
+            'state': state,
+            'code': code,
+            'contact_id': target['contact_id'],
+            'team': teams.get(target['contact_id']),
+            'flagged': target['segment']['needs_review'],
+        }
+    return {'state': 'none', 'code': '-', 'contact_id': None, 'team': None, 'flagged': False}
+
+
+def _split_token(token):
+    return (token[-2], token[-1]) if len(token) >= 2 else (None, None)
+
+
+def expected_end(rally):
+    """End states consistent with the human log line (the #73 consistency reference).
+
+    Returns:
+        tuple[frozenset[str] | None, str]: Allowed ``END_STATES`` (None when the log cannot
+            tell) and a short description.
+    """
+    outcome = rally.get('outcome') or {}
+    result, cause = outcome.get('result'), outcome.get('cause')
+    tokens = rally.get('human_tokens') or []
+    action, grade = _split_token(tokens[-1]) if tokens else (None, None)
+    if result == 'won' and cause == 'se':
+        return frozenset({'net', 'out'}), 'opponent serve into the net or out'
+    if result == 'won' and cause == 're':
+        return frozenset({'out', 'net', 'floor_opp'}), 'opponent error: out, net or their floor'
+    if result == 'won':
+        if action in ('A', 'S', 'B') and grade == '#':
+            return frozenset({'floor_opp'}), f'{tokens[-1]} kill: floor in the opponent half'
+        return None, '@won without a kill or cause'
+    if result == 'lost':
+        if action in ('A', 'S') and grade == '-':
+            return frozenset({'out', 'net', 'floor_own'}), f'{tokens[-1]}: out, net or blocked'
+        if action == 'B':
+            return frozenset({'floor_own', 'out'}), f'{tokens[-1]}: our floor or off the block'
+        if action == 'E' and grade == '-':
+            return frozenset({'floor_own', 'out', 'net'}), f'{tokens[-1]}: set error'
+        if action in ('R', 'D') and grade == '-':
+            return frozenset({'floor_own', 'out'}), f'{tokens[-1]}: our floor or out'
+        return frozenset({'floor_own'}), 'opponent point: floor in our half'
+    return None, 'no outcome in the log'
+
+
+def _target_row_model(target):
+    if target['kind'] == 'crossing':
+        height = target['segment']['net_crossing']['height_above_tape_m']
+        return f'{target["code"]} {height:+.2f}' if height is not None else target['code']
+    if target['margin'] is None:
+        return target['code']
+    return f'{target["code"]} {target["margin"]:.2f}'
+
+
+def _target_auto(target):
+    reasons = target['segment']['review_reasons']
+    if target['kind'] == 'landing' and 'near_line' in reasons:
+        return 'near_line'
+    if target['kind'] == 'landing' and target['margin'] is not None:
+        clear = target['margin'] > CLEAR_MARGIN_M
+        base = 'clear' if clear else 'close'
+    else:
+        base = 'crossing' if target['kind'] == 'crossing' else 'net'
+    return f'{base},flagged' if target['segment']['needs_review'] else base
+
+
+def compare_trajectories(rally, contacts_doc, doc, purpose):
+    """Review rows and the sheet summary of one rally's trajectories (Phase 2 view).
+
+    Rows: ``end_state`` (the model's first landing vs the log's consistency reference) and one
+    row per landing (``c<id>_landing``) and net crossing (``c<id>_crossing``). For a landing
+    the reviewer writes ``ok`` or the zone code seen on the overlay strip (``n5``, ``fout``,
+    ``net``, ``none`` for no landing, ``?`` when it cannot be seen); for a crossing ``ok`` or
+    ``none``. ``error_category`` takes a Phase 2 category (``REVIEW_CATEGORIES_PHASE2``).
+
+    Returns:
+        dict: ``rows``, ``lines`` (sheet text) and ``end`` (model end, expected, auto).
+    """
+
+    def row(item, human_value, model_value, auto):
+        return {
+            'rally_id': rally['rally_id'],
+            'phase': 2,
+            'purpose': purpose,
+            'item': item,
+            'human': human_value,
+            'model': model_value,
+            'auto': auto,
+            'verdict': '',
+            'error_category': '',
+            'note': '',
+        }
+
+    allowed, description = expected_end(rally)
+    expected_text = '|'.join(sorted(allowed)) if allowed else 'unverifiable'
+    if doc is None:
+        return {
+            'rows': [row('end_state', expected_text, '', 'no_output')],
+            'lines': [f'expected end : {description}', 'model        : no trajectories'],
+            'end': None,
+        }
+    targets = review_targets(doc)
+    end = model_end(targets, contacts_doc, rally.get('own_side'))
+    if allowed is None:
+        auto = 'unverifiable'
+    elif end['state'] == 'none':
+        auto = 'no_landing'
+    elif end['state'] in allowed:
+        auto = 'consistent'
+    else:
+        auto = 'inconsistent,flagged' if end['flagged'] else 'inconsistent'
+    rows = [row('end_state', expected_text, f'{end["state"]} {end["code"]}', auto)]
+    lines = [f'expected end : {description} ({expected_text})']
+    for target in targets:
+        model_value = _target_row_model(target)
+        rows.append(
+            row(f'c{target["contact_id"]}_{target["kind"]}', '', model_value, _target_auto(target))
+        )
+        segment = target['segment']
+        reasons = ','.join(segment['review_reasons'])
+        lines.append(
+            f'c{target["contact_id"]:<3} {target["kind"]:<8} t {target["t"]:.2f}  '
+            f'{model_value:<12} {target["destination"]:<12} conf {segment["confidence"]:.2f}'
+            + (f'  [{reasons}]' if reasons else '')
+        )
+    who = f'c{end["contact_id"]} ({end["team"]})' if end['contact_id'] is not None else '-'
+    lines.append(f'model end    : {end["state"]} {end["code"]} after {who} -> {auto}')
+    return {'rows': rows, 'lines': lines, 'end': dict(end, expected=expected_text, auto=auto)}
+
+
+def format_trajectory_block(rally, result, sample):
+    """Render one rally of the Phase 2 sheet."""
+    lo, hi = rally['run_window']
+    tokens = ' '.join(rally['human_tokens']) or '(no own touches)'
+    outcome = rally.get('outcome') or {}
+    mark = outcome.get('result') or '?'
+    if outcome.get('cause'):
+        mark += f':{outcome["cause"]}'
+    header = (
+        f'{rally["rally_id"]}   @t:{format_t(rally["start"])}-{format_t(rally["end"])}   '
+        f'run {lo:.1f}-{hi:.1f}   {sample["purpose"]}, '
+        f'seed {sample["seed"] if sample.get("seed") is not None else "reuse"}   '
+        f'own side {rally.get("own_side") or "?"}'
+    )
+    return '\n'.join([header, f'human        : {tokens} @{mark}', *result['lines']])
 
 
 def review_csv(rows):

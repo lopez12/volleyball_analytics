@@ -1,9 +1,13 @@
+import pytest
+
 from video_ai.common import ERROR, write_json
 from video_ai.compare import (
     align,
     compare_rally,
     compare_sample,
+    expected_end,
     format_sheet_block,
+    model_end,
     rally_contacts_path,
     review_csv,
 )
@@ -132,3 +136,49 @@ def test_compare_sample_loads_per_rally_files(tmp_path, teams_dir):
     _, rows, issues = compare_sample(SAMPLE, work_dir=work, teams_dir=teams_dir)
     assert [severity for severity, _, _ in issues] == [ERROR]
     assert rows[0]['auto'] == 'no_output'
+
+
+@pytest.mark.parametrize(
+    ('tokens', 'outcome', 'allowed'),
+    [
+        (['5A#'], ('won', None), {'floor_opp'}),
+        (['2R+', '5A+'], ('won', 're'), {'floor_opp', 'net', 'out'}),
+        ([], ('won', 'se'), {'net', 'out'}),
+        (['5A+'], ('won', None), None),
+        (['5A-'], ('lost', None), {'floor_own', 'net', 'out'}),
+        (['5B!'], ('lost', None), {'floor_own', 'out'}),
+        (['2R-'], ('lost', None), {'floor_own', 'out'}),
+        (['2R+', '5A+'], ('lost', None), {'floor_own'}),
+        (['5A+'], (None, None), None),
+    ],
+)
+def test_expected_end_follows_the_consistency_reference(tokens, outcome, allowed):
+    rally = {'human_tokens': tokens, 'outcome': {'result': outcome[0], 'cause': outcome[1]}}
+    found, _ = expected_end(rally)
+    assert found == (None if allowed is None else frozenset(allowed))
+
+
+def _target(cid, code, destination='floor', extrapolated=False, kind='landing'):
+    return {
+        'kind': kind,
+        'contact_id': cid,
+        'code': code,
+        'destination': destination,
+        'extrapolated': extrapolated,
+        'segment': {'needs_review': False},
+    }
+
+
+def test_model_end_skips_landings_predicted_before_the_next_touch():
+    contacts = {'contacts': [{'id': 1, 'team': 'own'}, {'id': 4, 'team': 'opponent'}]}
+    targets = [
+        _target(1, 'f3', 'next_contact', extrapolated=True),
+        _target(2, 'x4.5', kind='crossing'),
+        _target(4, 'nout'),
+    ]
+    end = model_end(targets, contacts, 'near')
+    assert (end['state'], end['contact_id'], end['team']) == ('out', 4, 'opponent')
+    targets[0]['extrapolated'] = False
+    assert model_end(targets, contacts, 'near')['state'] == 'floor_opp'
+    assert model_end(targets, contacts, 'far')['state'] == 'floor_own'
+    assert model_end([], contacts, 'near')['state'] == 'none'

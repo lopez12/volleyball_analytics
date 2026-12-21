@@ -527,3 +527,45 @@ def test_driver_refuses_a_stale_camera_sidecar_and_writes_valid_outputs(
     assert validate_trajectories(written, contacts_doc, phase2.file_sha256(contacts_file)) == []
     svg = phase2.topdown_path('demo/cup', rally['rally_id'], tmp_path).read_text(encoding='utf-8')
     assert svg.startswith('<svg') and '01_alpha set 1 s1-r1' in svg
+
+
+def test_review_rows_end_state_and_overlay_strip(doc, camera):
+    from video_ai.compare import compare_trajectories
+    from video_ai.phase2 import strip_tiles
+
+    data, contacts_doc = doc
+    rally = {
+        'rally_id': '01_alpha:s1-r1',
+        'human_tokens': ['3R-'],
+        'outcome': {'result': 'lost', 'cause': None},
+        'own_side': 'near',
+    }
+    result = compare_trajectories(rally, contacts_doc, data, 'tune')
+    rows = [(r['item'], r['auto']) for r in result['rows']]
+    assert rows == [
+        ('end_state', 'consistent'),
+        ('c1_crossing', 'crossing'),
+        ('c3_crossing', 'crossing'),
+        ('c3_landing', 'clear'),
+    ]
+    models = [r['model'] for r in result['rows']]
+    assert models[0] == 'floor_own n6'
+    assert all(m.startswith('x') and ' +' in m for m in models[1:3])
+    assert models[3].startswith('n6 ')
+    kill = dict(rally, human_tokens=['3A#'], outcome={'result': 'won', 'cause': None})
+    assert compare_trajectories(kill, contacts_doc, data, 'tune')['rows'][0]['auto'] == (
+        'inconsistent'
+    )
+
+    detections, _ = _rally(camera)
+    tiles = strip_tiles(data, detections, camera, 2.24)
+    assert len(tiles) == 9
+    landing = data['segments'][2]['floor_contact']
+    u, v = camera.project(*landing['court_xy_m'], 0.0)
+    middle = tiles[7]
+    assert middle['frame'] == round(landing['t'] * FPS)
+    assert middle['lines'][0].startswith('c3 landing n6 m')
+    assert middle['overlay'][-1]['point'] == pytest.approx([u, v])
+    x1, y1, x2, y2 = middle['crop']
+    assert 0 <= x1 <= u <= x2 <= IMAGE_SIZE[0] and 0 <= y1 <= v <= y2 <= IMAGE_SIZE[1]
+    assert (x2 - x1, y2 - y1) == (640, 360)

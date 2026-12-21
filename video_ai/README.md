@@ -296,7 +296,39 @@ dashed when flagged, with landing ellipses and net crossings.
 On the 30 cached tune rallies of `01`, `03` and `04`, 147 of 221 segments fit; most of the 67
 failures span more than 2 s, i.e. a contact Phase 1 missed. The median toucher distance is
 0.3 m. These are development numbers before M4's manual checks, not an evaluation. Not yet
-done: a second parabola after a bounce, video overlays and the manual landing checks (M4).
+done: a second parabola after a bounce.
+
+### Manual landing and net checks (M4)
+
+Phase 2 is checked on the rallies already used to tune Phase 1, so no new detection is needed:
+
+1. `sample-rallies --phase 2 --purpose tune --reuse <phase1 sample> [--reuse …]` copies those
+   rallies unchanged (same `run_window`, so the cached detections stay valid) into
+   `phase2-tune-seedreuse.json`. A `--purpose check` sample never contains a rally drawn for
+   this phase or an earlier one.
+2. `trajectories --sample … --strips` also writes `<sN-rM>.landing.jpg`: three frames around each
+   predicted landing (±6 frames) and net crossing (±3 frames), cropped to 640×360 around the
+   point. The tiles show the court lines, the zone lines (x = 3 m, x = 6 m), the net tape
+   (cyan), the fitted flight (yellow) and the 2σ landing ellipse.
+3. `compare-rallies --sample <phase 2 sample>` writes one row per target to
+   `rally_review.csv`:
+   - `c<id>_landing`: model `<code> <margin m>` (`n5`, `f6`, `nout`, `fout`, or `net`). `auto` is
+     `clear` (more than 0.30 m from a boundary), `close`, `near_line` or `net`, plus
+     `,flagged` when the segment needs review. Verdict: `ok`, the code the reviewer sees,
+     `none` (no landing there) or `?` / `invisible`.
+   - `c<id>_crossing`: model `x<x m> <height above the tape>`. Verdict: `ok` or `none`.
+   - `end_state`: the model's first landing (ignoring extrapolated landings before a next
+     contact) as `floor_own`, `floor_opp`, `out` or `net`, compared with the end states the log
+     allows (for example `@won:se` allows `net` or `out`, and an own `A#` allows `floor_opp`).
+     `auto` is `consistent`, `inconsistent`, `no_landing` or `unverifiable`. Leave the
+     verdict empty or `ok` to accept it, or write `invisible`.
+   - `error_category`: `calibration`, `wrong_zone`, `wrong_region`, `missed_floor_contact`,
+     `missed_net_crossing`, `fit_failed`, `ball_lost` or `upstream` (a Phase 1 error,
+     counted separately and left out of the bars).
+4. `review-summary --review rally_review.csv [--json out.json]` scores the provisional bars:
+   at least 80% of clear landings in the zone the reviewer sees (near and far reported
+   separately), every wrong close call flagged `near_line`, and an end state consistent with
+   the log in at least 90% of the rallies with a visible landing.
 
 ## How Phase 1 works
 
