@@ -269,19 +269,20 @@ contact, in time order, from the contact to the next one (the last is capped at 
 | Field | Meaning |
 | --- | --- |
 | `origin` | the toucher's feet (`source: toucher_feet`) or `unknown` (human-added contact, no track), its zone, and the fitted ball height at the touch |
-| `destination.kind` | `next_contact` (the next toucher's feet), `floor` (first predicted landing), `net` (crosses below the tape and comes back), `out_of_view` (extrapolated past the image edge) or `unknown` (no fit) |
+| `destination.kind` | `next_contact` (the next toucher's feet), `floor` (first predicted landing), `net` (the last flight crosses the net plane below the tape, within the net's span; there is no floor landing after it, and a rebound is not modelled until M4), `out_of_view` (extrapolated past the image edge) or `unknown` (no fit) |
 | `zone` | `region` `court`/`out`/`net`/`unknown`, `out_kind` `long`/`side`/`long_side`, `side` `near`/`far`, `defending` `own`/`opponent`, `number` 1–6 (court only) |
 | `boundary_margin_m` | signed distance to the court boundary, positive inside (lines are in) |
-| `net_crossing` | time, `x_m`, `height_above_tape_m` (ball bottom over the tape) and `between_antennae` |
-| `floor_contact` | the predicted landing with its 1-sigma `sigma_xy_m` and `extrapolated` (more than 0.25 s past the last fitted observation) |
+| `net_crossing` | the crossing within the segment's own time span (contact to next contact or landing): time, `x_m`, `height_above_tape_m` (ball bottom over the tape) and `between_antennae` |
+| `floor_contact` | the predicted landing with its 1-sigma `sigma_xy_m` and `extrapolated` (more than 0.25 s past the last fitted observation); for the last segment also past the 3 s cap |
 | `fit` | apex height and time, pixel RMSE, inliers and the fitted initial state (`p0_m`, `v0_mps`, `t0`) |
 | `contact_check` | Phase 1 evidence: `ball_to_toucher_m` (horizontal distance from the feet to the ball's ray at 0.2–3.6 m), a `closer_track`, `after_floor_contact`, `net_crossings_since_previous` |
 
 `inputs` stores the SHA-256 of the raw `contacts.json` (and of the corrections and detections), so
 `validate-trajectories --contacts …` reports a trajectories file that is older than its
-contacts. A segment needs review below `review_threshold` (confidence = inlier share ×
-exp(−(RMSE / 6 px)²)) or with a reason: `ball_lost`, `fit_failed`, `near_line` (closer to the
-boundary than max(5 cm, 2σ along its normal)), `extrapolated_landing`, `offscreen`,
+contacts or than the corrections merged into them. A segment needs review below `review_threshold` (confidence = inlier share ×
+exp(−(RMSE / 6 px)²)) or with a reason: `ball_lost`, `fit_failed`, `near_line` (closer to a
+deciding boundary than max(5 cm, 2σ along its normal); inside the court the sideline and the
+endline are checked separately), `extrapolated_landing`, `offscreen`,
 `calibration_uncertain`, `ball_far_from_toucher` (more than 1.2 m), `closer_player_exists`
 (another track 0.5 m closer), `after_floor_contact`, `team_net_mismatch` (the team changed
 without a net crossing, or the reverse) and `upstream_unidentified`. Locations are facts, not

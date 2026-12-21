@@ -19,12 +19,13 @@ import time
 from pathlib import Path
 
 from video_ai.camera_model import Camera, resolve_focal
-from video_ai.common import format_issues, has_errors, read_json, write_json
+from video_ai.common import format_issues, has_errors, read_json, write_json, write_text
 from video_ai.compare import rally_contacts_path
 from video_ai.contacts import corrections_path, load_contacts
 from video_ai.court import Court
 from video_ai.detect import read_detections
 from video_ai.manifest import net_height, own_side_at
+from video_ai.phase1 import params_with
 from video_ai.pipeline import MatchContext, camera_record_path, detections_path, ensure_drift
 from video_ai.trajectories import build_trajectories, file_sha256, validate_trajectories
 
@@ -53,16 +54,25 @@ def _relative(path, base):
 
 
 def rally_drift(context, rally, calibration, min_correlation, refresh, work_dir, log):
-    """Return ``(drift record, video name)`` for a rally from its sidecar.
+    """Return the rally's drift record from its camera sidecar (re-measured on ``refresh``).
 
     Raises:
-        StaleCameraError: The sidecar is missing or stale and ``refresh`` is off.
+        StaleCameraError: The sidecar is missing, unreadable or stale and ``refresh`` is off.
     """
     from video_ai.camera import record_matches
 
     entry = context.set_entry(rally['set'])
     path = camera_record_path(context.dataset, rally['rally_id'], work_dir)
-    record = read_json(path) if path.is_file() else None
+    record = None
+    if path.is_file():
+        try:
+            record = read_json(path)
+        except (OSError, ValueError):
+            if not refresh:
+                raise StaleCameraError(
+                    f'{rally["rally_id"]}: camera sidecar {path.name} is unreadable; rerun with '
+                    '--refresh-camera (needs the video and the video extras) or run-rallies'
+                ) from None
     video_name = Path(entry.get('video_file') or '').name or None
     if record is None or not record_matches(record, rally['start'], calibration, video_name):
         if not refresh:
@@ -97,8 +107,13 @@ def run_rally(
     work_dir=None,
     log=print,
     teams_dir=None,
+    focal=None,
 ):
     """Fit, validate and write one rally's trajectories.
+
+    Args:
+        focal (dict | None): ``camera_model.resolve_focal`` of the match; resolved (and its
+            warning logged) here when not given.
 
     Returns:
         dict: ``{'rally_id', 'doc', 'path', 'seconds'}``.
@@ -113,7 +128,7 @@ def run_rally(
         raise FileNotFoundError(f'{rally_id}: no {contacts_file.name}; run run-rallies first')
     contacts_doc, issues = load_contacts(contacts_file, use_corrections, teams_dir)
     if contacts_doc is None or has_errors(issues):
-        raise ValueError(format_issues(str(contacts_file), issues))
+        raise ValueError('\n'.join(format_issues(str(contacts_file), issues)))
     detections_file = detections_path(dataset, rally_id, work_dir)
     if not detections_file.is_file():
         raise FileNotFoundError(f'{rally_id}: no cached detections {detections_file.name}')
@@ -123,17 +138,25 @@ def run_rally(
     calibration = entry.get('court_calibration')
     if not calibration:
         raise ValueError(f'{rally_id}: the set has no court_calibration')
-    focal = resolve_focal(context.manifest)['focal_px']
+    if list(detections.get('image_size') or []) != list(calibration['image_size']):
+        raise ValueError(
+            f'{rally_id}: detections are {detections.get("image_size")} px but the court '
+            f'calibration is {calibration["image_size"]} px'
+        )
     if focal is None:
+        focal = resolve_focal(context.manifest)
+        if focal['warning']:
+            log(f'[WARN] {context.match_file}: {focal["warning"]}')
+    if focal['focal_px'] is None:
         raise ValueError(f'{rally_id}: no focal length (set camera.focal_px)')
-    phase1_params = (contacts_doc.get('generator') or {}).get('params') or {}
-    min_correlation = phase1_params.get('camera_min_correlation', 0.0)
+    phase1_params = params_with((contacts_doc.get('generator') or {}).get('params'))
+    min_correlation = phase1_params['camera_min_correlation']
     record = rally_drift(
         context, rally, calibration, min_correlation, refresh_camera, work_dir, log
     )
     drifted = drifted_calibration_from_record(calibration, record)
     court = Court(drifted)
-    camera = Camera.from_calibration(drifted, focal)
+    camera = Camera.from_calibration(drifted, focal['focal_px'])
 
     base = contacts_file.parent.parent
     corrections = corrections_path(contacts_file)
@@ -149,7 +172,7 @@ def run_rally(
     drift = {
         'shift_px': record.get('shift_px'),
         'correlation': record.get('correlation'),
-        'min_correlation': record.get('min_correlation', 0.0),
+        'min_correlation': record.get('min_correlation', min_correlation),
         'error': record.get('error'),
     }
     doc = build_trajectories(
@@ -163,16 +186,17 @@ def run_rally(
         params=params,
         net_height_m=net_height(context.manifest),
     )
-    issues = validate_trajectories(doc, contacts_doc, inputs['contacts_sha256'])
+    issues = validate_trajectories(
+        doc, contacts_doc, inputs['contacts_sha256'], inputs['corrections_sha256']
+    )
     if has_errors(issues):
-        raise ValueError(format_issues(rally_id, issues))
+        raise ValueError('\n'.join(format_issues(rally_id, issues)))
     path = trajectories_path(dataset, rally_id, work_dir)
     write_json(path, doc)
     if svg:
         from video_ai.topdown import render_rally
 
-        out = topdown_path(dataset, rally_id, work_dir)
-        out.write_text(render_rally(doc, contacts_doc), encoding='utf-8', newline='\n')
+        write_text(topdown_path(dataset, rally_id, work_dir), render_rally(doc, contacts_doc))
     return {
         'rally_id': rally_id,
         'doc': doc,
@@ -208,7 +232,7 @@ def run_sample(
         missing = sorted(set(only) - {rally['rally_id'] for rally in sample['rallies']})
         if missing:
             raise ValueError(f'{sample_path}: no rally {", ".join(missing)} in the sample')
-    contexts, results = {}, []
+    contexts, focals, results = {}, {}, []
     for rally in sample['rallies']:
         if only and rally['rally_id'] not in only:
             continue
@@ -218,6 +242,9 @@ def run_sample(
         match_file = rally['match_file']
         if match_file not in contexts:
             contexts[match_file] = MatchContext(dataset, match_file, teams_dir)
+            focals[match_file] = resolve_focal(contexts[match_file].manifest)
+            if focals[match_file]['warning']:
+                log(f'[WARN] {match_file}: {focals[match_file]["warning"]}')
         result = run_rally(
             contexts[match_file],
             rally,
@@ -228,6 +255,7 @@ def run_sample(
             work_dir,
             log,
             teams_dir,
+            focals[match_file],
         )
         segments = result['doc']['segments']
         summary = ' '.join(_short(s) for s in segments)

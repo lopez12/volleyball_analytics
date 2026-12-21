@@ -1,4 +1,5 @@
 import copy
+import json
 import math
 import random
 
@@ -23,7 +24,6 @@ TOUCHES = [
     (2.3, (4.5, 15.0), (4.5, 15.0, 1.0), (1.0 / 1.2, -4.0 / 1.2, 7.136), 'opponent', 1),
     (3.5, (5.5, 11.0), (5.5, 11.0, 3.0), (-1.0, -8.0, -1.0), 'opponent', 2),
 ]
-SIDE_CHANGE = {'own': 'near'}
 
 
 def _calibration(camera):
@@ -169,7 +169,7 @@ def test_synthetic_rally_maps_every_contact_to_its_destination(doc):
         'out_kind': None,
         'side': 'near',
         'defending': 'own',
-        'number': floor_zone(*landing, None, 'near', params_with_overrides())[0]['number'],
+        'number': 6,
     }
     assert spike['floor_contact']['extrapolated'] is False
     for segment in data['segments']:
@@ -226,7 +226,96 @@ def test_spike_into_the_tape_ends_at_the_net(camera):
     assert spike['destination']['kind'] == 'net'
     assert spike['destination']['zone']['region'] == 'net'
     assert spike['destination']['zone']['side'] == 'far'
+    # The ball stops at the net: no landing through it on the other half.
+    assert spike['floor_contact'] is None
     assert validate_trajectories(data, contacts_doc) == []
+
+
+def _replace_flight(detections, camera, t_lo, t_hi, p0, v0, visible=None):
+    """Redraw the ball over [t_lo, t_hi) as the flight (p0, v0) starting at t_lo."""
+    for record in detections['frames']:
+        t = record['f'] / FPS
+        if t_lo <= t < t_hi:
+            ball = _position(p0, v0, t - t_lo)
+            record['b'] = None
+            if ball[2] < 0.105 or (visible is not None and not visible(ball)):
+                continue
+            u, v = camera.project(*ball)
+            if 0 <= u <= IMAGE_SIZE[0] and 0 <= v <= IMAGE_SIZE[1]:
+                record['b'] = [u, v, 0.8, camera.apparent_width(*ball, 0.21)]
+
+
+def test_wide_ball_below_the_tape_is_not_a_net_ball(camera):
+    detections, contacts_doc = _rally(camera)
+    # A shank from 1.5 m crosses y = 9 at x = -1 m, below tape height but outside the net.
+    _replace_flight(detections, camera, 3.5, 4.4, (1.5, 11.0, 2.3), (-10.0, -8.0, 0.5))
+    contacts_doc['contacts'][2]['track_id'] = None
+    data = _build(detections, contacts_doc, camera)
+    spike = data['segments'][2]
+    assert spike['net_crossing']['height_above_tape_m'] < 0
+    assert spike['net_crossing']['x_m'] == pytest.approx(-1.0, abs=0.2)
+    assert spike['net_crossing']['between_antennae'] is False
+    assert spike['destination']['kind'] in ('floor', 'out_of_view')
+    assert spike['destination']['zone']['region'] == 'out'
+    assert spike['floor_contact'] is not None
+    assert validate_trajectories(data, contacts_doc) == []
+
+
+def test_last_flight_landing_after_the_segment_cap_keeps_its_landing(camera):
+    detections, contacts_doc = _rally(camera)
+    # The spike lands 0.67 s after the touch, past a 0.5 s cap on the last segment.
+    params = params_with_overrides({'last_segment_max_s': 0.5})
+    data = _build(detections, contacts_doc, camera, params=params)
+    spike = data['segments'][2]
+    assert spike['t_end'] == pytest.approx(4.0)
+    assert spike['floor_contact']['t'] > spike['t_end']
+    assert spike['destination']['kind'] == 'floor'
+    assert spike['destination']['court_xy_m'] == spike['floor_contact']['court_xy_m']
+    assert validate_trajectories(data, contacts_doc) == []
+
+
+def test_net_crossing_is_bounded_by_the_segment(camera):
+    detections, contacts_doc = _rally(camera)
+    # A set that would cross the net 0.05 s after the (human-added, untracked) next touch.
+    _replace_flight(detections, camera, 2.3, 3.5, (4.5, 15.0, 1.0), (0.83, -4.8, 7.136))
+    contacts_doc['contacts'][2].update(track_id=None, source='human')
+    data = _build(detections, contacts_doc, camera)
+    reception, spike = data['segments'][1:]
+    assert reception['fit'] is not None
+    assert reception['net_crossing'] is None
+    assert spike['contact_check']['net_crossings_since_previous'] == 0
+    assert 'team_net_mismatch' not in spike['review_reasons']
+
+
+def test_contact_after_the_previous_landing_is_flagged(camera):
+    detections, contacts_doc = _rally(camera)
+    # A low reception that lands at t = 3.3 s, before the touch credited at 3.5 s.
+    _replace_flight(detections, camera, 2.3, 3.5, (4.5, 15.0, 1.0), (0.83, -3.33, 4.0))
+    data = _build(detections, contacts_doc, camera)
+    reception, spike = data['segments'][1:]
+    assert reception['floor_contact']['t'] == pytest.approx(3.3, abs=0.05)
+    assert spike['contact_check']['after_floor_contact'] is True
+    assert 'after_floor_contact' in spike['review_reasons']
+
+
+def test_ball_leaving_the_frame_is_out_of_view(camera):
+    detections, contacts_doc = _rally(camera)
+    # A fast cross-court ball exits the right image edge long before it lands.
+    _replace_flight(
+        detections,
+        camera,
+        3.5,
+        4.4,
+        (5.5, 11.0, 3.0),
+        (12.0, -2.0, 2.0),
+        visible=lambda ball: camera.project(*ball)[0] < IMAGE_SIZE[0] - 20,
+    )
+    params = params_with_overrides({'edge_margin_px': 80.0})
+    data = _build(detections, contacts_doc, camera, params=params)
+    spike = data['segments'][2]
+    assert spike['destination']['kind'] == 'out_of_view'
+    assert {'offscreen', 'extrapolated_landing'} <= set(spike['review_reasons'])
+    assert spike['floor_contact']['extrapolated'] is True
 
 
 def test_uncertain_drift_flags_every_segment(camera):
@@ -241,6 +330,14 @@ def test_uncertain_drift_flags_every_segment(camera):
     assert all('calibration_uncertain' in s['review_reasons'] for s in data['segments'])
 
 
+@pytest.mark.parametrize('correlation', [0.0, None])
+def test_failed_registration_is_untrusted_even_without_a_minimum(camera, correlation):
+    detections, contacts_doc = _rally(camera)
+    drift = {'shift_px': 0.0, 'correlation': correlation, 'min_correlation': 0.0}
+    data = _build(detections, contacts_doc, camera, drift=drift)
+    assert data['camera']['calibration_trusted'] is False
+
+
 @pytest.mark.parametrize(
     ('x', 'y', 'sigma', 'region', 'out_kind', 'near'),
     [
@@ -250,6 +347,10 @@ def test_uncertain_drift_flags_every_segment(camera):
         (4.5, 18.4, (0.1, 0.3), 'out', 'long', True),
         (9.3, 12.0, (0.1, 0.3), 'out', 'side', False),
         (9.03, 12.0, (0.01, 0.01), 'out', 'side', True),
+        # Far corner: 3 sigma from the sideline but well within 2 sigma of the endline.
+        (0.3, 17.5, (0.1, 0.8), 'court', None, True),
+        (-0.1, 18.1, (0.1, 0.1), 'out', 'long_side', True),
+        (-0.5, 18.1, (0.1, 0.1), 'out', 'long_side', False),
     ],
 )
 def test_line_calls_use_sigma_along_the_boundary_normal(x, y, sigma, region, out_kind, near):
@@ -284,6 +385,15 @@ def _mutated(doc, change):
         (lambda d: d['segments'].pop(1), 'segments'),
         (lambda d: d['segments'].reverse(), 't_start'),
         (lambda d: d['segments'][1].update(confidence=1.5), 'confidence'),
+        (lambda d: d['segments'][0]['destination'].update(contact_id=1), 'next segment'),
+        (lambda d: d['segments'][0]['destination'].update(contact_id=3), 'next segment'),
+        (lambda d: d['segments'][0].update(contact_id=[1]), 'contact_id'),
+        (
+            lambda d: d['segments'][2].update(
+                confidence=0.1, review_reasons=[], needs_review=False
+            ),
+            'review_threshold',
+        ),
     ],
 )
 def test_validator_rejects_grades_bad_references_and_enums(doc, change, where):
@@ -291,10 +401,75 @@ def test_validator_rejects_grades_bad_references_and_enums(doc, change, where):
     assert any(where in w or where in m for w, m in errors), errors
 
 
+def test_validator_reports_nested_duplicate_keys(doc, tmp_path):
+    from video_ai.common import read_json
+
+    data, contacts_doc = doc
+    path = tmp_path / 't.json'
+    text = json.dumps(data).replace('"kind": "floor"', '"kind": "floor", "kind": "floor"')
+    path.write_text(text, encoding='utf-8')
+    errors = [
+        (w, m) for s, w, m in validate_trajectories(read_json(path), contacts_doc) if s == ERROR
+    ]
+    assert errors == [('$.segments[2].destination', 'duplicate key "kind"')]
+
+
 def test_validator_detects_changed_contacts(doc):
     data, contacts_doc = doc
     issues = validate_trajectories(data, contacts_doc, contacts_sha256='c' * 64)
     assert [(s, w) for s, w, _ in issues] == [(ERROR, 'inputs.contacts_sha256')]
+    issues = validate_trajectories(data, contacts_doc, corrections_sha256='d' * 64)
+    assert [(s, w) for s, w, _ in issues] == [(ERROR, 'inputs.corrections_sha256')]
+    assert validate_trajectories(data, contacts_doc, corrections_sha256=None) == []
+
+
+def test_validate_trajectories_cli_checks_contacts_and_corrections(doc, tmp_path, capsys):
+    from video_ai.cli import main
+    from video_ai.common import write_json
+    from video_ai.contacts import corrections_path
+    from video_ai.trajectories import file_sha256
+
+    data, contacts_doc = doc
+    contacts_doc = copy.deepcopy(contacts_doc)
+    # A real dataset, so the CLI's default roster check knows the jersey.
+    contacts_doc.update(dataset='nova/atlas-chapalita-cup-2026', match_file='07_omega')
+    contacts_doc['contacts'][0]['jersey'] = '13'
+    contacts = tmp_path / 's1-r1.contacts.json'
+    write_json(contacts, contacts_doc)
+    data = copy.deepcopy(data)
+    data['inputs'] = dict(INPUTS, contacts_sha256=file_sha256(contacts))
+    path = tmp_path / 's1-r1.trajectories.json'
+    write_json(path, data)
+    assert main(['validate-trajectories', str(path), '--contacts', str(contacts)]) == 0
+    assert 'trajectories OK: 3 segments' in capsys.readouterr().out
+
+    # Corrections added after the run change the merged contacts.
+    write_json(corrections_path(contacts), {'schema_version': 1, 'corrections': []})
+    assert main(['validate-trajectories', str(path), '--contacts', str(contacts)]) == 1
+    assert 'inputs.corrections_sha256' in capsys.readouterr().out
+
+
+def test_topdown_svg_is_well_formed_escaped_and_clamped(doc):
+    from xml.etree import ElementTree
+
+    from video_ai.topdown import render_rally
+
+    data, contacts_doc = doc
+    data = copy.deepcopy(data)
+    contacts_doc = copy.deepcopy(contacts_doc)
+    contacts_doc['contacts'][0]['jersey'] = '<12&>'
+    data['segments'][2]['destination']['court_xy_m'] = [4.0, 40.0]
+    data['segments'][1]['origin']['court_xy_m'] = [float('nan'), 2.0]
+    data['segments'][1]['fit'] = None
+    svg = render_rally(data, contacts_doc)
+    root = ElementTree.fromstring(svg)
+    assert '1:&lt;12&amp;&gt;' in svg
+    width, height = float(root.get('width')), float(root.get('height'))
+    for element in root.iter():
+        for key in ('x', 'y', 'cx', 'cy', 'x1', 'y1', 'x2', 'y2'):
+            if element.get(key) is not None:
+                value = float(element.get(key))
+                assert 0 <= value <= max(width, height), (element.tag, key, value)
 
 
 class _Context:

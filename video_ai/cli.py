@@ -523,6 +523,7 @@ def cmd_trajectories(args):
 
 
 def cmd_validate_trajectories(args):
+    from video_ai.contacts import corrections_path
     from video_ai.trajectories import file_sha256, validate_trajectories
 
     path = Path(args.trajectories)
@@ -532,6 +533,7 @@ def cmd_validate_trajectories(args):
         print(f'{path}: cannot read trajectories: {exc}', file=sys.stderr)
         return 1
     contacts_doc = raw_sha = None
+    extra = {}
     if args.contacts:
         contacts_doc, contact_issues = _load_contacts_or_report(
             args.contacts, not args.no_corrections
@@ -539,7 +541,10 @@ def cmd_validate_trajectories(args):
         if contacts_doc is None or has_errors(contact_issues):
             return 1
         raw_sha = file_sha256(args.contacts)
-    issues = validate_trajectories(data, contacts_doc, raw_sha)
+        corrections = corrections_path(Path(args.contacts))
+        used = not args.no_corrections and corrections.is_file()
+        extra['corrections_sha256'] = file_sha256(corrections) if used else None
+    issues = validate_trajectories(data, contacts_doc, raw_sha, **extra)
     _print_issues(path, issues)
     if has_errors(issues):
         print('trajectories have errors')

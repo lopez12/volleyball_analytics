@@ -74,6 +74,27 @@ class FlightFit:
             self.p0[2] + self.v0[2] * dt - 0.5 * GRAVITY_MPS2 * dt * dt,
         )
 
+    def plane_crossing(self, plane_y, t_lo, t_hi):
+        """Where the fitted flight crosses the vertical plane ``y = plane_y`` in a time window.
+
+        Unlike ``net_crossing_t`` (bounded by the fit's own span), the caller chooses the
+        window, which may start before ``t0`` when the flight is extrapolated back.
+
+        Returns:
+            tuple[float, float, float | None] | None: ``(t, height, height sigma)``, or None
+                when the flight does not cross the plane within ``[t_lo, t_hi]``.
+        """
+        vy, vz = self.v0[1], self.v0[2]
+        if abs(vy) <= 1e-12:
+            return None
+        dt = (plane_y - self.p0[1]) / vy
+        t = self.t0 + dt
+        if not t_lo <= t <= t_hi:
+            return None
+        m = -(vz - GRAVITY_MPS2 * dt) / vy
+        sigma = _propagated_sigma(self.covariance, (0, m, 1, 0, m * dt, dt))
+        return t, self.position(t)[2], sigma
+
 
 def _finite(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)

@@ -29,7 +29,13 @@ from video_ai.ballistics import (
 )
 from video_ai.common import ERROR, WARN, is_confidence, is_number
 from video_ai.contacts import forbidden_keys
-from video_ai.court import CENTER_Y_M, between_antennae, floor_region
+from video_ai.court import (
+    CENTER_Y_M,
+    COURT_LENGTH_M,
+    COURT_WIDTH_M,
+    between_antennae,
+    floor_region,
+)
 from video_ai.phase1 import ground_all, params_with
 from video_ai.tracking import track_players
 
@@ -57,6 +63,9 @@ REVIEW_REASONS = (
 )
 # Phase 2 records locations (zones, coordinates); judging them is Phase 3's job.
 FORBIDDEN_FIELDS = ('grade', 'action', 'outcome', 'quality', 'point_won', 'won', 'lost')
+# The net (9.5-10 m long) reaches up to 0.5 m beyond each sideline; its mesh is 1 m deep.
+NET_OVERHANG_M = 0.5
+NET_MESH_HEIGHT_M = 1.0
 TOP_LEVEL_FIELDS = (
     'schema_version',
     'dataset',
@@ -186,16 +195,21 @@ def floor_sigma(court, x, y, sigma_px):
     return sx, sy
 
 
-def _record_index(frames, frame):
+def _record_index(frames, frame, max_gap):
+    """Index of the cached frame nearest ``frame``, or None when none is within ``max_gap``."""
     best, best_gap = None, None
     for i, record in enumerate(frames):
         gap = abs(record['f'] - frame)
         if best_gap is None or gap < best_gap:
             best, best_gap = i, gap
-    return best
+    return best if best_gap is not None and best_gap <= max_gap else None
 
 
-def toucher_feet(contact, frames, grounded, court, params):
+def _max_gap(params, step):
+    return params['contact_window_frames'] * max(1, step)
+
+
+def toucher_feet(contact, frames, grounded, court, params, step=1):
     """The toucher's feet ``{xy, sigma, clipped}`` at the contact, or None when unknown.
 
     Uses the contact's ``track_id`` (None for human-added contacts and inferred serves).
@@ -203,7 +217,9 @@ def toucher_feet(contact, frames, grounded, court, params):
     tid = contact.get('track_id')
     if tid is None or not frames:
         return None
-    index = _record_index(frames, contact['frame'])
+    index = _record_index(frames, contact['frame'], _max_gap(params, step))
+    if index is None:
+        return None
     pos, clipped = grounded.get((index, tid), (None, False))
     if pos is None:
         return None
@@ -235,17 +251,25 @@ def _anchor(t, feet, params):
 # --- zones and line calls -----------------------------------------------------------------
 
 
-def _normal_sigma(x, y, sigma_xy, kind):
+def _is_near_line(x, y, sigma_xy, kind, width):
+    """Whether a floor point is within ``max(width, 2 sigma)`` of the line that decides it.
+
+    sigma is taken along each deciding boundary's normal: inside the court both the nearest
+    sideline (x) and the nearest endline (y) can decide, so each axis is checked on its own;
+    a point beyond a corner (``long_side``) is plausibly in only when both axes are close.
+    """
     sx, sy = sigma_xy
+    across = min(x, COURT_WIDTH_M - x)
+    depth = min(y, COURT_LENGTH_M - y)
+    near_x = abs(across) < max(width, 2.0 * sx)
+    near_y = abs(depth) < max(width, 2.0 * sy)
     if kind == 'long':
-        return sy
+        return near_y
     if kind == 'side':
-        return sx
+        return near_x
     if kind == 'long_side':
-        return math.hypot(sx, sy)
-    across = min(x, 9.0 - x)
-    depth = min(y, 18.0 - y)
-    return sx if across <= depth else sy
+        return near_x and near_y
+    return near_x or near_y
 
 
 def floor_zone(x, y, sigma_xy, own_side, params):
@@ -253,8 +277,8 @@ def floor_zone(x, y, sigma_xy, own_side, params):
 
     Returns:
         tuple[dict, float, bool]: ``zone``, ``boundary_margin_m`` (positive inside; lines are
-            in) and whether the call is within ``max(line_width_m, 2 sigma)`` of the boundary,
-            with sigma taken along the boundary's normal.
+            in) and whether the call is within ``max(line_width_m, 2 sigma)`` of a deciding
+            boundary, with sigma taken along that boundary's normal.
     """
     region = floor_region(x, y)
     zone = {
@@ -267,8 +291,7 @@ def floor_zone(x, y, sigma_xy, own_side, params):
     margin = region['boundary_margin_m']
     near = False
     if sigma_xy is not None:
-        sigma = _normal_sigma(x, y, sigma_xy, region['out_kind'])
-        near = abs(margin) < max(params['line_width_m'], 2.0 * sigma)
+        near = _is_near_line(x, y, sigma_xy, region['out_kind'], params['line_width_m'])
     return zone, margin, near
 
 
@@ -289,10 +312,13 @@ def _unknown_zone():
 # --- contact check ------------------------------------------------------------------------
 
 
-def _ball_at_contact(frames, index, params):
+def _ball_at_contact(frames, index, frame, params):
+    """The best-scoring ball within ``contact_window_frames`` video frames of ``frame``."""
     reach = params['contact_window_frames']
     best = None
     for j in range(max(0, index - reach), min(len(frames), index + reach + 1)):
+        if abs(frames[j]['f'] - frame) > reach:
+            continue
         ball = frames[j].get('b')
         if ball and ball[2] >= params['ball_min_score'] and (best is None or ball[2] > best[2]):
             best = ball
@@ -322,23 +348,28 @@ def _reach_distance(camera, ball, xy):
     s = lo
     if horizontal > 1e-12:
         s = ((xy[0] - origin[0]) * d[0] + (xy[1] - origin[1]) * d[1]) / horizontal
-        s = min(max(s, lo), hi if math.isfinite(hi) else s)
+        s = min(max(s, lo), hi)
     return math.hypot(origin[0] + s * d[0] - xy[0], origin[1] + s * d[1] - xy[1])
 
 
-def contact_check(contact, frames, grounded, camera, feet, previous, params):
+def contact_check(contact, frames, grounded, camera, feet, previous, params, step=1):
     """Physical evidence about one Phase 1 contact (no changes to the contact).
 
     Args:
-        previous (dict | None): ``{'team', 'fit', 'floor_contact'}`` of the previous segment.
+        previous (dict | None): ``{'team', 'fit', 'net_crossing', 'floor_contact'}`` of the
+            previous segment; its crossing is already bounded to that segment's time span.
+        step (int): The detections' ``frame_step``.
 
     Returns:
         tuple[dict, list[str]]: The ``contact_check`` object and its review reasons.
     """
     reasons = []
     distance = closer = None
-    index = feet['index'] if feet else _record_index(frames, contact['frame'])
-    ball = _ball_at_contact(frames, index, params) if index is not None else None
+    best_other = None
+    index = (
+        feet['index'] if feet else _record_index(frames, contact['frame'], _max_gap(params, step))
+    )
+    ball = _ball_at_contact(frames, index, contact['frame'], params) if index is not None else None
     if ball is not None and feet is not None:
         distance = _reach_distance(camera, ball, feet['xy'])
         record = frames[index]
@@ -352,7 +383,8 @@ def contact_check(contact, frames, grounded, camera, feet, previous, params):
             if other is None or distance is None:
                 continue
             if other < distance - params['closer_margin_m'] and other <= params['reach_m']:
-                if closer is None or other < closer['distance_m']:
+                if best_other is None or other < best_other:
+                    best_other = other
                     closer = {'track_id': tid, 'distance_m': _m(other)}
     if distance is not None and distance > params['reach_m']:
         reasons.append('ball_far_from_toucher')
@@ -367,7 +399,7 @@ def contact_check(contact, frames, grounded, camera, feet, previous, params):
             landing is not None and landing['t'] < contact['t'] - params['floor_before_contact_s']
         )
         if previous['fit'] is not None:
-            crossings = 0 if previous['fit'].net_crossing_t is None else 1
+            crossings = 0 if previous['net_crossing'] is None else 1
             teams = (previous['team'], contact.get('team'))
             if all(team in DEFENDING for team in teams):
                 changed = teams[0] != teams[1]
@@ -415,13 +447,14 @@ def _confidence(fit, params):
 
 
 def build_segment(
-    contact, nxt, frames, fps, grounded, court, camera, own_side_at, net_height_m, params
+    contact, nxt, frames, fps, grounded, court, camera, own_side_at, net_height_m, params, step=1
 ):
     """One segment: the ball's flight from ``contact`` until ``nxt`` (or the end of play).
 
     Returns:
-        tuple[dict, dict]: The segment and internal state for the next contact's check
-            (``fit``, ``floor_contact``, ``team``).
+        tuple[dict, dict, dict | None, list[str]]: The segment, internal state for the next
+            contact's check (``fit``, ``net_crossing``, ``floor_contact``, ``team``), the
+            toucher's feet and the segment's review reasons.
     """
     gap = params['contact_gap_frames'] / fps
     t_start = contact['t']
@@ -429,8 +462,8 @@ def build_segment(
     observations = ball_observations(
         frames, fps, t_start + gap, t_end - gap, params['ball_min_score']
     )
-    feet = toucher_feet(contact, frames, grounded, court, params)
-    next_feet = toucher_feet(nxt, frames, grounded, court, params) if nxt else None
+    feet = toucher_feet(contact, frames, grounded, court, params, step)
+    next_feet = toucher_feet(nxt, frames, grounded, court, params, step) if nxt else None
     start_anchor = _anchor(t_start, feet, params)
     end_anchor = _anchor(t_end, next_feet, params) if nxt else None
     fit = None
@@ -460,20 +493,34 @@ def build_segment(
     if fit is not None:
         origin['ball_height_m'] = _m(fit.position(t_start)[2])
 
+    # The flight ends at the next contact or the predicted landing (the last segment, which
+    # has no next contact, at the landing); a crossing outside [t_start, end] is not real.
+    flight_end = t_end
+    if fit is not None and fit.landing_t is not None:
+        flight_end = min(t_end, fit.landing_t) if nxt is not None else fit.landing_t
     net_crossing = None
-    if fit is not None and fit.net_crossing_t is not None:
-        x = fit.position(fit.net_crossing_t)[0]
+    hits_net = False
+    crossing = fit.plane_crossing(CENTER_Y_M, t_start, flight_end) if fit is not None else None
+    if crossing is not None:
+        net_t, height, sigma = crossing
+        x = fit.position(net_t)[0]
+        above_tape = height - BALL_RADIUS_M - net_height_m
         net_crossing = {
-            't': _s(fit.net_crossing_t),
+            't': _s(net_t),
             'x_m': _m(x),
-            'height_above_tape_m': _m(fit.net_crossing_height - BALL_RADIUS_M - net_height_m),
-            'sigma_m': _m(fit.net_crossing_sigma),
+            'height_above_tape_m': _m(above_tape),
+            'sigma_m': _m(sigma),
             'between_antennae': between_antennae(x, BALL_RADIUS_M),
         }
+        hits_net = (
+            -NET_OVERHANG_M <= x <= COURT_WIDTH_M + NET_OVERHANG_M
+            and -(NET_MESH_HEIGHT_M + 2.0 * BALL_RADIUS_M) <= above_tape < 0
+        )
 
     floor_contact = None
     last_inlier = observations[fit.inliers[-1]] if fit is not None else None
-    if fit is not None and fit.landing_t is not None and fit.landing_t <= t_end:
+    landed = fit is not None and fit.landing_t is not None
+    if landed and not (nxt is None and hits_net) and (nxt is None or fit.landing_t <= t_end):
         x, y, _ = fit.landing_xyz
         extrapolated = fit.landing_t - last_inlier.t > params['extrapolation_s']
         sigma = fit.landing_sigma_xy
@@ -499,7 +546,7 @@ def build_segment(
         if fit is not None:
             destination['ball_height_m'] = _m(fit.position(t_end)[2])
         if next_feet is not None:
-            zone, margin, near = floor_zone(
+            zone, margin, _ = floor_zone(
                 *next_feet['xy'], next_feet['sigma'], own_side_at(t_end), params
             )
             destination.update(
@@ -512,16 +559,16 @@ def build_segment(
             )
     elif fit is not None:
         origin_side = 'near' if fit.position(t_start)[1] <= CENTER_Y_M else 'far'
-        if net_crossing is not None and net_crossing['height_above_tape_m'] < 0:
+        if hits_net:
             destination.update(
                 {
                     'kind': 'net',
                     'court_xy_m': [net_crossing['x_m'], _m(CENTER_Y_M)],
-                    'ball_height_m': _m(fit.net_crossing_height),
+                    'ball_height_m': _m(crossing[1]),
                     'zone': _net_zone(origin_side, own_side),
                 }
             )
-        elif fit.landing_t is not None:
+        elif floor_contact is not None:
             x, y, _ = fit.landing_xyz
             sigma = fit.landing_sigma_xy
             zone, margin, near = floor_zone(x, y, sigma, own_side_at(fit.landing_t), params)
@@ -569,7 +616,12 @@ def build_segment(
         },
         'confidence': _r(_confidence(fit, params), 3),
     }
-    state = {'fit': fit, 'floor_contact': floor_contact, 'team': contact.get('team')}
+    state = {
+        'fit': fit,
+        'net_crossing': net_crossing,
+        'floor_contact': floor_contact,
+        'team': contact.get('team'),
+    }
     return segment, state, feet, reasons
 
 
@@ -612,18 +664,33 @@ def build_trajectories(
     grounded = ground_all(tracks, court, detections['image_size'][1], fps, step, phase1_params)
 
     drift = drift or {}
-    calibration_uncertain = bool(drift.get('error')) or drift.get('correlation', 1.0) < drift.get(
-        'min_correlation', 0.0
+    correlation = drift.get('correlation', 1.0)
+    # Mirrors camera.trusted_calibration: a failed (0) or weak registration was not applied.
+    calibration_uncertain = (
+        bool(drift.get('error'))
+        or not is_number(correlation)
+        or correlation <= 0.0
+        or correlation < (drift.get('min_correlation') or 0.0)
     )
     contacts = sorted(contacts_doc['contacts'], key=lambda c: c['t'])
     segments, previous = [], None
     for i, contact in enumerate(contacts):
         nxt = contacts[i + 1] if i + 1 < len(contacts) else None
         segment, state, feet, reasons = build_segment(
-            contact, nxt, frames, fps, grounded, court, camera, own_side_at, net_height_m, params
+            contact,
+            nxt,
+            frames,
+            fps,
+            grounded,
+            court,
+            camera,
+            own_side_at,
+            net_height_m,
+            params,
+            step,
         )
         check, check_reasons = contact_check(
-            contact, frames, grounded, camera, feet, previous, params
+            contact, frames, grounded, camera, feet, previous, params, step
         )
         segment['contact_check'] = check
         reasons = reasons + check_reasons
@@ -717,13 +784,30 @@ def _check_zone(zone, where, issues):
         issues.append((ERROR, f'{where}.number', 'only a court point has a zone number'))
 
 
-def _check_segment(segment, where, ids, issues):
+def _is_id(value):
+    return type(value) is int and value >= 1
+
+
+def _nested_duplicate_keys(value, where, issues):
+    for key in getattr(value, 'duplicate_keys', ()):
+        issues.append((ERROR, where, f'duplicate key "{key}"'))
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _nested_duplicate_keys(item, f'{where}.{key}', issues)
+    elif isinstance(value, list):
+        for i, item in enumerate(value):
+            _nested_duplicate_keys(item, f'{where}[{i}]', issues)
+
+
+def _check_segment(segment, where, ids, issues, threshold=None):
     if not isinstance(segment, dict):
         issues.append((ERROR, where, 'expected an object'))
         return
     for key in segment:
         if key not in SEGMENT_FIELDS and key not in FORBIDDEN_FIELDS:
             issues.append((WARN, f'{where}.{key}', f'unknown field "{key}"'))
+    if not _is_id(segment.get('contact_id')):
+        issues.append((ERROR, f'{where}.contact_id', 'expected a contact id >= 1'))
     for key in ('t_start', 't_end'):
         if not is_number(segment.get(key)) or segment.get(key) < 0:
             issues.append((ERROR, f'{where}.{key}', 'expected seconds >= 0'))
@@ -755,7 +839,7 @@ def _check_segment(segment, where, ids, issues):
             issues.append((ERROR, f'{where}.destination.kind', f'unknown kind {kind!r}'))
         target = dest.get('contact_id')
         if kind == 'next_contact':
-            if target not in ids:
+            if not _is_id(target) or target not in ids:
                 issues.append(
                     (ERROR, f'{where}.destination.contact_id', f'no contact with id {target!r}')
                 )
@@ -809,12 +893,26 @@ def _check_segment(segment, where, ids, issues):
         issues.append(
             (ERROR, f'{where}.needs_review', 'a segment with review reasons needs review')
         )
+    elif (
+        is_confidence(threshold)
+        and is_confidence(segment.get('confidence'))
+        and segment['confidence'] < threshold
+        and not segment['needs_review']
+    ):
+        issues.append(
+            (ERROR, f'{where}.needs_review', 'a segment below review_threshold needs review')
+        )
     check = segment.get('contact_check')
     if not isinstance(check, dict) or not isinstance(check.get('after_floor_contact'), bool):
         issues.append((ERROR, f'{where}.contact_check', 'expected a contact_check object'))
 
 
-def validate_trajectories(data, contacts_doc=None, contacts_sha256=None):
+_UNCHECKED = object()
+
+
+def validate_trajectories(
+    data, contacts_doc=None, contacts_sha256=None, corrections_sha256=_UNCHECKED
+):
     """Validate a parsed trajectories document.
 
     Args:
@@ -823,6 +921,9 @@ def validate_trajectories(data, contacts_doc=None, contacts_sha256=None):
             there must be exactly one segment per contact, in time order.
         contacts_sha256 (str | None): SHA-256 of the raw contacts.json, compared with
             ``inputs.contacts_sha256``.
+        corrections_sha256 (str | None): SHA-256 of the corrections file that was merged
+            (None: no corrections were used), compared with ``inputs.corrections_sha256``;
+            omit it to skip the check.
 
     Returns:
         list[tuple[str, str, str]]: ``(severity, JSON path, message)`` issues.
@@ -833,8 +934,7 @@ def validate_trajectories(data, contacts_doc=None, contacts_sha256=None):
     if type(version) is not int or version != SCHEMA_VERSION:
         return [(ERROR, 'schema_version', f'unsupported schema_version {version!r}')]
     issues = []
-    for key in getattr(data, 'duplicate_keys', ()):
-        issues.append((ERROR, '$', f'duplicate key "{key}"'))
+    _nested_duplicate_keys(data, '$', issues)
     issues += forbidden_keys(data, fields=FORBIDDEN_FIELDS, label='Phase 2 trajectories')
     for key in data:
         if key not in TOP_LEVEL_FIELDS and key not in FORBIDDEN_FIELDS:
@@ -851,6 +951,18 @@ def validate_trajectories(data, contacts_doc=None, contacts_sha256=None):
         issues.append((ERROR, 'inputs', 'expected inputs with contacts_sha256'))
     elif contacts_sha256 is not None and inputs['contacts_sha256'] != contacts_sha256:
         issues.append((ERROR, 'inputs.contacts_sha256', 'contacts.json changed since this run'))
+    if (
+        isinstance(inputs, dict)
+        and corrections_sha256 is not _UNCHECKED
+        and inputs.get('corrections_sha256') != corrections_sha256
+    ):
+        issues.append(
+            (
+                ERROR,
+                'inputs.corrections_sha256',
+                'the merged corrections differ from this run (changed, added or removed)',
+            )
+        )
 
     segments = data.get('segments')
     if not isinstance(segments, list):
@@ -858,15 +970,31 @@ def validate_trajectories(data, contacts_doc=None, contacts_sha256=None):
         return issues
     ids = {c['id'] for c in contacts_doc['contacts']} if contacts_doc else None
     seen_ids = [s.get('contact_id') for s in segments if isinstance(s, dict)]
+    seen_ids = [i for i in seen_ids if _is_id(i)]
     known = ids if ids is not None else set(seen_ids)
+    threshold = data.get('review_threshold')
     previous_t = None
     for i, segment in enumerate(segments):
         where = f'segments[{i}]'
-        _check_segment(segment, where, known, issues)
-        if isinstance(segment, dict) and is_number(segment.get('t_start')):
+        _check_segment(segment, where, known, issues, threshold)
+        if not isinstance(segment, dict):
+            continue
+        if is_number(segment.get('t_start')):
             if previous_t is not None and segment['t_start'] < previous_t:
                 issues.append((ERROR, f'{where}.t_start', 'segments are not in time order'))
             previous_t = segment['t_start']
+        dest = segment.get('destination')
+        if isinstance(dest, dict) and dest.get('kind') == 'next_contact':
+            following = segments[i + 1] if i + 1 < len(segments) else None
+            expected = following.get('contact_id') if isinstance(following, dict) else None
+            if expected is None or dest.get('contact_id') != expected:
+                issues.append(
+                    (
+                        ERROR,
+                        f'{where}.destination.contact_id',
+                        f"next_contact must name the next segment's contact ({expected!r})",
+                    )
+                )
     if len(set(seen_ids)) != len(seen_ids):
         issues.append((ERROR, 'segments', 'more than one segment for a contact'))
     if ids is not None and set(seen_ids) != ids:

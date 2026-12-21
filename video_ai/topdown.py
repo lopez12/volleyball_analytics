@@ -7,6 +7,7 @@ red, unknown grey; dashed segments need review.
 """
 
 from html import escape
+from math import isfinite
 
 from video_ai.court import (
     ATTACK_LINE_FROM_NET_M,
@@ -17,16 +18,28 @@ from video_ai.court import (
 
 SCALE = 28.0
 PAD_M = 3.5
+# Points beyond the padded canvas are clamped to this inset so their marker stays visible.
+EDGE_M = 0.2
 TEAM_COLORS = {'own': '#1f6fb4', 'opponent': '#c62828', 'unknown': '#757575'}
 
 
 def _x(x):
+    x = min(max(x, -PAD_M + EDGE_M), COURT_WIDTH_M + PAD_M - EDGE_M)
     return round((x + PAD_M) * SCALE, 1)
 
 
 def _y(y):
     # Court y = 0 (near endline, the camera's side) is at the bottom of the drawing.
+    y = min(max(y, -PAD_M + EDGE_M), COURT_LENGTH_M + PAD_M - EDGE_M)
     return round((COURT_LENGTH_M + PAD_M - y) * SCALE, 1)
+
+
+def _finite_xy(xy):
+    if not xy or len(xy) != 2:
+        return None
+    if not all(isinstance(v, (int, float)) and isfinite(v) for v in xy):
+        return None
+    return xy
 
 
 def _court():
@@ -43,7 +56,7 @@ def _court():
             f'<line x1="{_x(0)}" y1="{_y(y)}" x2="{_x(COURT_WIDTH_M)}" y2="{_y(y)}" '
             'stroke="#333" stroke-width="1.5"/>'
         )
-    for label, y in (('cerca', -1.2), ('lejos', COURT_LENGTH_M + 1.2)):
+    for label, y in (('near', -1.2), ('far', COURT_LENGTH_M + 1.2)):
         parts.append(
             f'<text x="{_x(COURT_WIDTH_M / 2)}" y="{_y(y)}" text-anchor="middle" '
             f'font-size="13" fill="#555">{label}</text>'
@@ -56,8 +69,8 @@ def _point(segment, end):
         xy = segment['origin']['court_xy_m']
         if xy is None and segment['fit']:
             xy = segment['fit']['p0_m'][:2]
-        return xy
-    return segment['destination']['court_xy_m']
+        return _finite_xy(xy)
+    return _finite_xy(segment['destination']['court_xy_m'])
 
 
 def render_rally(doc, contacts_doc=None):
@@ -95,29 +108,32 @@ def render_rally(doc, contacts_doc=None):
         if start:
             who = contact.get('jersey') or contact.get('team', '?')[:3]
             label = f'{segment["contact_id"]}:{who}'
+            sx, sy = _x(start[0]), _y(start[1])
             parts.append(
-                f'<circle cx="{_x(start[0])}" cy="{_y(start[1])}" r="5" fill="{color}"/>'
-                f'<text x="{_x(start[0]) + 7}" y="{_y(start[1]) - 6}" font-size="12" '
+                f'<circle cx="{sx}" cy="{sy}" r="5" fill="{color}"/>'
+                f'<text x="{round(sx + 7, 1)}" y="{round(sy - 6, 1)}" font-size="12" '
                 f'fill="{color}">{escape(label)}</text>'
             )
         crossing = segment['net_crossing']
-        if crossing:
+        if crossing and _finite_xy([crossing['x_m'], CENTER_Y_M]):
             parts.append(
                 f'<circle cx="{_x(crossing["x_m"])}" cy="{_y(CENTER_Y_M)}" r="4" fill="#fff" '
                 f'stroke="{color}" stroke-width="2"/>'
             )
         dest = segment['destination']
         if dest['kind'] in ('floor', 'out_of_view') and end:
-            sigma = dest['sigma_xy_m'] or [0.0, 0.0]
+            sigma = _finite_xy(dest['sigma_xy_m']) or [0.0, 0.0]
+            ex, ey = _x(end[0]), _y(end[1])
+            rx = min(max(3.0, sigma[0] * SCALE), width)
+            ry = min(max(3.0, sigma[1] * SCALE), height)
             parts.append(
-                f'<ellipse cx="{_x(end[0])}" cy="{_y(end[1])}" '
-                f'rx="{max(3.0, sigma[0] * SCALE):.1f}" ry="{max(3.0, sigma[1] * SCALE):.1f}" '
+                f'<ellipse cx="{ex}" cy="{ey}" rx="{rx:.1f}" ry="{ry:.1f}" '
                 f'fill="none" stroke="{color}" stroke-width="1.5"{dash}/>'
             )
             size = 6
             parts.append(
-                f'<path d="M{_x(end[0]) - size} {_y(end[1]) - size}l{2 * size} {2 * size}'
-                f'M{_x(end[0]) - size} {_y(end[1]) + size}l{2 * size} {-2 * size}" '
+                f'<path d="M{round(ex - size, 1)} {round(ey - size, 1)}l{2 * size} {2 * size}'
+                f'M{round(ex - size, 1)} {round(ey + size, 1)}l{2 * size} {-2 * size}" '
                 f'stroke="{color}" stroke-width="2.5"/>'
             )
     parts.append('</svg>')
