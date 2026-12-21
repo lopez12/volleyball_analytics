@@ -1464,7 +1464,7 @@ button:active { transform: translateY(0); }
 }
 .action-grid--summary .action-pill {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(5ch, auto) minmax(4.5ch, auto) calc(4ch + 18px);
+    grid-template-columns: minmax(0, 1fr) minmax(5ch, auto) minmax(5ch, auto) calc(4ch + 18px);
     align-items: center;
     column-gap: 6px;
     min-width: 0;
@@ -1508,12 +1508,22 @@ button:active { transform: translateY(0); }
 @media (max-width: 600px) {
     .action-grid--summary { grid-template-columns: minmax(0, 1fr); }
     .action-grid--summary .action-pill {
-        /* Share spare width across the row; reserve room for season counts like 123/456. */
-        grid-template-columns: minmax(0, 1.75fr) minmax(8ch, 1.2fr) repeat(2, minmax(4.5ch, 1fr));
+        /* Share spare width across the row; reserve room for 123/456, 100%, and 10.0 + 18px. */
+        grid-template-columns:
+            minmax(0, 1.75fr)
+            minmax(7.8ch, 1.2fr)
+            minmax(5ch, 1fr)
+            minmax(calc(4ch + 18px), 1fr);
     }
     .action-grid--summary .action-name { text-align: left; }
     .action-grid--summary .action-count,
     .action-grid--summary .action-pct { text-align: center; }
+}
+@media (max-width: 360px) {
+    .action-grid--summary .action-pill {
+        padding: 4px 6px;
+        column-gap: 4px;
+    }
 }
 .action-footnote {
     margin: 12px 0 0;
