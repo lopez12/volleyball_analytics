@@ -31,6 +31,9 @@ video_ai/
 ├── camera.py        # camera drift correction for the calibration (+ per-rally sidecar)
 ├── camera_model.py  # 3D pinhole camera from the floor calibration + focal length (stdlib)
 ├── ballistics.py    # robust 3D constant-gravity fit for one ball flight (stdlib)
+├── trajectories.py  # Phase 2 trajectories.json: flights, destinations, zones, checks (stdlib)
+├── phase2.py        # trajectories: contacts + cached detections -> trajectories.json (stdlib)
+├── topdown.py       # top-down SVG of a rally's trajectories (stdlib)
 ├── tracking.py      # player tracks across frames (stdlib)
 ├── jersey.py        # closed-set jersey-number and shirt-name reader (OCR model + CTC scoring)
 ├── phase1.py        # decoder: detections + log priors -> contacts (stdlib)
@@ -122,6 +125,8 @@ python -m video_ai validate-contacts path/to/contacts.json             # merges 
 python -m video_ai contacts-csv path/to/contacts.json --out contacts.csv
 python -m video_ai eval-contacts --gold video_ai/gold/clipA.csv --pred path/to/contacts.json
 python -m video_ai weak-labels --pred path/to/contacts.json            # whole-set run vs the log
+python -m video_ai trajectories --sample video_ai/work/nova/atlas-chapalita-cup-2026/samples/phase1-tune-seed7.json
+python -m video_ai validate-trajectories path/to/s1-r5.trajectories.json --contacts path/to/s1-r5.contacts.json
 ```
 
 `python -m video_ai <command> --help` lists every option. `run-rallies` caches detections and
@@ -204,8 +209,8 @@ Uncertainty is conditional on the gravity-only model: in one exact synthetic ser
 effective `1.3g`, the `1g` fit still had 0.21 px RMSE but underpredicted landing depth by 3.56 m
 and missed a crossing. This stress probe is not a real-video accuracy result. The fitter is a
 math API only: it does not read video or write
-trajectory files, classify actions, grade touches or decide point outcomes. M3 will connect
-these fits to cached detections and the trajectory contract. Ball width currently sets the
+trajectory files, classify actions, grade touches or decide point outcomes. `trajectories.py`
+(M3, below) connects these fits to cached detections and the trajectory contract. Ball width currently sets the
 pixel-error scale only; it is not yet a depth measurement, because the bias-corrected size prior
 needs validation against the manual video annotations.
 
@@ -247,6 +252,50 @@ their boxes are not drawn.
 **Gold clips** (`video_ai/gold/<clip>.csv`, committed; footage stays outside git): one row per
 contact, header exactly `set,t,team,jersey` (`jersey` empty for opponent contacts), annotated
 frame by frame.
+
+## Phase 2 trajectories (M3, experimental)
+
+`trajectories --sample …` runs after `run-rallies` on the same sample. It is standard library
+only: it reads each rally's `contacts.json` (with `*.corrections.json` merged unless
+`--no-corrections`), the cached detections and the camera sidecar, and never re-detects or
+changes `contacts.json`. A sidecar written before the current schema (or for another rally
+start, video or calibration) is refused with a hint; `--refresh-camera` re-measures it with the
+video (video environment). `--param key=JSON` overrides a parameter (see `DEFAULT_PARAMS` in
+`trajectories.py`); `--no-svg` skips the drawings.
+
+**`trajectories.json`** (`rallies/<sN-rM>.trajectories.json`, schema 1) has one segment per
+contact, in time order, from the contact to the next one (the last is capped at 3 s):
+
+| Field | Meaning |
+| --- | --- |
+| `origin` | the toucher's feet (`source: toucher_feet`) or `unknown` (human-added contact, no track), its zone, and the fitted ball height at the touch |
+| `destination.kind` | `next_contact` (the next toucher's feet), `floor` (first predicted landing), `net` (crosses below the tape and comes back), `out_of_view` (extrapolated past the image edge) or `unknown` (no fit) |
+| `zone` | `region` `court`/`out`/`net`/`unknown`, `out_kind` `long`/`side`/`long_side`, `side` `near`/`far`, `defending` `own`/`opponent`, `number` 1–6 (court only) |
+| `boundary_margin_m` | signed distance to the court boundary, positive inside (lines are in) |
+| `net_crossing` | time, `x_m`, `height_above_tape_m` (ball bottom over the tape) and `between_antennae` |
+| `floor_contact` | the predicted landing with its 1-sigma `sigma_xy_m` and `extrapolated` (more than 0.25 s past the last fitted observation) |
+| `fit` | apex height and time, pixel RMSE, inliers and the fitted initial state (`p0_m`, `v0_mps`, `t0`) |
+| `contact_check` | Phase 1 evidence: `ball_to_toucher_m` (horizontal distance from the feet to the ball's ray at 0.2–3.6 m), a `closer_track`, `after_floor_contact`, `net_crossings_since_previous` |
+
+`inputs` stores the SHA-256 of the raw `contacts.json` (and of the corrections and detections), so
+`validate-trajectories --contacts …` reports a trajectories file that is older than its
+contacts. A segment needs review below `review_threshold` (confidence = inlier share ×
+exp(−(RMSE / 6 px)²)) or with a reason: `ball_lost`, `fit_failed`, `near_line` (closer to the
+boundary than max(5 cm, 2σ along its normal)), `extrapolated_landing`, `offscreen`,
+`calibration_uncertain`, `ball_far_from_toucher` (more than 1.2 m), `closer_player_exists`
+(another track 0.5 m closer), `after_floor_contact`, `team_net_mismatch` (the team changed
+without a net crossing, or the reverse) and `upstream_unidentified`. Locations are facts, not
+verdicts: the validator rejects `grade`, `action`, `outcome`, `quality`, `point_won`, `won` and
+`lost` anywhere in the file.
+
+A **top-down SVG** (`<sN-rM>.topdown.svg`) draws every segment as a straight line (the floor
+projection of a drag-free flight) from origin to destination, own team blue and opponent red,
+dashed when flagged, with landing ellipses and net crossings.
+
+On the 30 cached tune rallies of `01`, `03` and `04`, 147 of 221 segments fit; most of the 67
+failures span more than 2 s, i.e. a contact Phase 1 missed. The median toucher distance is
+0.3 m. These are development numbers before M4's manual checks, not an evaluation. Not yet
+done: a second parabola after a bounce, video overlays and the manual landing checks (M4).
 
 ## How Phase 1 works
 

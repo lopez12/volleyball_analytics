@@ -92,31 +92,34 @@ def corrections_path(contacts_path):
     return path.with_name(f'{stem}.corrections.json')
 
 
-def forbidden_keys(value, where='$'):
-    """Find Phase 2-3 fields (``FORBIDDEN_FIELDS``) anywhere in a parsed JSON value.
+def forbidden_keys(value, where='$', fields=FORBIDDEN_FIELDS, label='Phase 1 contacts'):
+    """Find forbidden field names (by default ``FORBIDDEN_FIELDS``) anywhere in a JSON value.
 
-    Shared with other Phase 1 sidecars (e.g. the assisted logger's feedback file, #77) so the
-    "no grades, actions or outcomes" rule has one definition.
+    Shared with other Phase 1 sidecars (e.g. the assisted logger's feedback file, #77) and,
+    with its own ``fields``, Phase 2's trajectories, so the "no grades, actions or outcomes"
+    rule has one implementation.
+
+    Args:
+        fields (tuple[str, ...]): The field names to reject.
+        label (str): The document kind named in the messages.
 
     Returns:
         list[tuple[str, str, str]]: One ``(ERROR, JSON path, message)`` per forbidden key.
     """
     issues = []
-    _forbidden_keys(value, where, issues)
+    _forbidden_keys(value, where, issues, fields, label)
     return issues
 
 
-def _forbidden_keys(value, where, issues):
+def _forbidden_keys(value, where, issues, fields=FORBIDDEN_FIELDS, label='Phase 1 contacts'):
     if isinstance(value, dict):
         for key, child in value.items():
-            if key in FORBIDDEN_FIELDS:
-                issues.append(
-                    (ERROR, f'{where}.{key}', f'"{key}" is not allowed in Phase 1 contacts')
-                )
-            _forbidden_keys(child, f'{where}.{key}', issues)
+            if key in fields:
+                issues.append((ERROR, f'{where}.{key}', f'"{key}" is not allowed in {label}'))
+            _forbidden_keys(child, f'{where}.{key}', issues, fields, label)
     elif isinstance(value, list):
         for i, child in enumerate(value):
-            _forbidden_keys(child, f'{where}[{i}]', issues)
+            _forbidden_keys(child, f'{where}[{i}]', issues, fields, label)
 
 
 def _check_candidates(candidates, roster, where, issues):
