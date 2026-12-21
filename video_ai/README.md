@@ -30,6 +30,7 @@ video_ai/
 ├── detect.py        # contact model on a rally window (OpenCV + onnxruntime)
 ├── camera.py        # camera drift correction for the calibration (+ per-rally sidecar)
 ├── camera_model.py  # 3D pinhole camera from the floor calibration + focal length (stdlib)
+├── ballistics.py    # robust 3D constant-gravity fit for one ball flight (stdlib)
 ├── tracking.py      # player tracks across frames (stdlib)
 ├── jersey.py        # closed-set jersey-number and shirt-name reader (OCR model + CTC scoring)
 ├── phase1.py        # decoder: detections + log priors -> contacts (stdlib)
@@ -189,6 +190,24 @@ frame. In our footage f ≈ 1072–1108 px (spread under 5 % per match), the cam
 4.7 m behind the near end line and 1.6–1.8 m high, residuals are at most 5.7 px, and the net tape
 lands on the real tape. The camera and the homography differ only along the lines, by at most
 0.17 m on the floor (the near end line, whose corners are extrapolated off-screen).
+
+**Ballistic fit (M2, experimental).** `ballistics.py` fits one flight to ordered image-space
+ball-centre observations and optional soft court-position anchors for the contacts. It assumes
+constant gravity (`9.81 m/s²`) and uses seeded RANSAC with a linear camera-bearing initializer
+(3 observations per sample with a contact anchor, 4 without one, because 3 bearings cannot fix a
+flight in a vertical plane through the camera) followed by a Huber-weighted Levenberg–Marquardt refinement. Pixel uncertainty is
+`max(2 px, 0.25 × width_px)`. The result includes inliers, pixel RMSE, the extrapolated floor
+landing (not an observed bounce), apex and net-crossing height, plus covariance-propagated
+uncertainties. The apex and net crossing are bounded by the next contact or predicted floor
+impact; without a next contact, a crossing can be extrapolated beyond the last observation.
+Uncertainty is conditional on the gravity-only model: in one exact synthetic serve with
+effective `1.3g`, the `1g` fit still had 0.21 px RMSE but underpredicted landing depth by 3.56 m
+and missed a crossing. This stress probe is not a real-video accuracy result. The fitter is a
+math API only: it does not read video or write
+trajectory files, classify actions, grade touches or decide point outcomes. M3 will connect
+these fits to cached detections and the trajectory contract. Ball width currently sets the
+pixel-error scale only; it is not yet a depth measurement, because the bias-corrected size prior
+needs validation against the manual video annotations.
 
 **`split.json`**: development matches (`01`, `03`, `04`, `05`) are used for tuning and checks;
 held-out matches (`07`, `08`, `09`) are kept for the final evaluation. `02_tacs` and
