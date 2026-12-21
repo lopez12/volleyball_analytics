@@ -40,6 +40,26 @@
   var VA_SUGGESTIONS_KIND = 'va-suggestions';
   var VA_FEEDBACK_KIND = 'va-feedback';
   var VA_TOUCHES_KIND = 'va-touch-times';
+  var VA_LANDINGS_KIND = 'va-landings';
+  var DEFAULT_VIDEO_FPS = 30;
+  var VIDEO_RATES = [0.25, 0.5, 1];
+  var LANDING_KINDS = ['floor', 'net', 'not_visible', 'none'];
+  var LANDING_KIND_LABELS = {
+    floor: 'Piso',
+    net: 'Red',
+    not_visible: 'No visible',
+    none: 'Sin caída'
+  };
+  var LANDING_KIND_ICONS = {
+    floor: '📍',
+    net: '🕸',
+    not_visible: '👁',
+    none: '⊘'
+  };
+  var COURT_WIDTH_M = 9.0;
+  var COURT_LENGTH_M = 18.0;
+  var CENTER_Y_M = 9.0;
+  var ATTACK_LINE_FROM_NET_M = 3.0;
   var VA_TIMING_TOLERANCE_S = 0.15;
   var VA_HEX64 = /^[0-9a-f]{64}$/;
   var VA_FORBIDDEN_KEYS = ['grade', 'action', 'outcome', 'zone', 'coordinates', 'quality'];
@@ -80,12 +100,15 @@
   var vaAddDraft = null;         // transient: { jersey, t, note, error }
   var vaNotice = null;           // transient: { kind: 'error'|'warn'|'info', lines: [] }
   var vaEditorError = '';        // transient: inline error inside chip editor
+  var localVideos = {};          // transient: setIdx -> { url, name, width, height }
+  var landingPickMode = false;   // transient: click-capture overlay armed
+  var landingPanelOpen = false;  // transient: manual landing panel toggle outside grading
+  var landingError = '';         // transient: inline error inside landing panel
 
-  // YouTube IFrame Player API state (Brief 4/6). The plain <iframe> is upgraded
-  // to a controllable player so rally timestamps can be captured (getCurrentTime)
-  // and, later, sought (seekTo). All access goes through `videoController`.
+  // Video controller state (local <video> file or YouTube IFrame API).
+  // Playback/capture/landing logic goes exclusively through `videoController`.
   var ytApiState = { loading: false, callbacks: [] };
-  var video = { player: null, mountedId: null, ready: false };
+  var video = { provider: null, player: null, el: null, mountedId: null, ready: false, rate: 1 };
 
   // ---------------------------------------------------------------
   // Small helpers
@@ -429,7 +452,7 @@
   // straight to the canonical .txt grammar, so the log stays valid at
   // all times (validate_logs.py roster/@set/@youtube/outcome rules).
   // ---------------------------------------------------------------
-  function emptyEntry() { return { tokens: [], outcome: null, start: null, end: null, startAuto: false, va: null }; }
+  function emptyEntry() { return { tokens: [], outcome: null, start: null, end: null, startAuto: false, va: null, landing: null }; }
 
   function newAnalysis(s) {
     var sets = (s.sets || []).map(function (st) {
@@ -532,29 +555,146 @@
   }
 
   // ---------------------------------------------------------------
-  // Video controller (provider-agnostic seam over the YouTube IFrame API).
-  // Playback/capture logic calls only these methods, never YT.* directly,
-  // so a different provider could be dropped in later (Brief 6 R2).
+  // Video controller (provider-agnostic seam over local <video> and YouTube).
+  // Playback/capture/landing logic calls only these methods, never YT.* or
+  // raw media elements directly.
   // ---------------------------------------------------------------
   var videoController = {
-    isReady: function () { return !!(video.player && video.ready); },
+    getProvider: function () { return video.provider; },
+    isReady: function () {
+      if (video.provider === 'local') return !!(video.el && video.ready);
+      if (video.provider === 'youtube') return !!(video.player && video.ready);
+      return false;
+    },
     getCurrentTime: function () {
       if (!this.isReady()) return null;
-      try { return video.player.getCurrentTime(); } catch (e) { return null; }
+      try {
+        if (video.provider === 'local') {
+          var t = video.el.currentTime;
+          return (typeof t === 'number' && isFinite(t) && t >= 0) ? t : null;
+        }
+        return video.player.getCurrentTime();
+      } catch (e) { return null; }
+    },
+    getDuration: function () {
+      if (!this.isReady()) return null;
+      try {
+        if (video.provider === 'local') {
+          var d = video.el.duration;
+          return (typeof d === 'number' && isFinite(d) && d > 0) ? d : null;
+        }
+        if (typeof video.player.getDuration === 'function') {
+          var yd = video.player.getDuration();
+          return (typeof yd === 'number' && isFinite(yd) && yd > 0) ? yd : null;
+        }
+        return null;
+      } catch (e) { return null; }
     },
     seekTo: function (seconds) {
-      if (!this.isReady()) return;
-      try { video.player.seekTo(seconds, true); } catch (e) {}
+      if (!this.isReady() || typeof seconds !== 'number' || !isFinite(seconds)) return;
+      var target = Math.max(0, seconds);
+      var dur = this.getDuration();
+      if (dur != null && target > dur) target = dur;
+      try {
+        if (video.provider === 'local') video.el.currentTime = target;
+        else video.player.seekTo(target, true);
+      } catch (e) {}
+      updateVideoReadout();
     },
     play: function () {
       if (!this.isReady()) return;
-      try { video.player.playVideo(); } catch (e) {}
+      try {
+        if (video.provider === 'local') {
+          var p = video.el.play();
+          if (p && typeof p.catch === 'function') p.catch(noop);
+        } else {
+          video.player.playVideo();
+        }
+      } catch (e) {}
     },
     pause: function () {
       if (!this.isReady()) return;
-      try { video.player.pauseVideo(); } catch (e) {}
+      try {
+        if (video.provider === 'local') video.el.pause();
+        else video.player.pauseVideo();
+      } catch (e) {}
+    },
+    isPaused: function () {
+      if (!this.isReady()) return true;
+      try {
+        if (video.provider === 'local') return !!video.el.paused;
+        if (typeof video.player.getPlayerState === 'function') {
+          return video.player.getPlayerState() !== 1;
+        }
+        return true;
+      } catch (e) { return true; }
+    },
+    togglePlay: function () {
+      if (this.isPaused()) this.play();
+      else this.pause();
+      updateVideoReadout();
+    },
+    setPlaybackRate: function (rate) {
+      if (typeof rate !== 'number' || !isFinite(rate) || rate <= 0) return;
+      video.rate = rate;
+      try {
+        if (video.provider === 'local' && video.el) video.el.playbackRate = rate;
+        else if (video.provider === 'youtube' && video.player && video.ready &&
+                 typeof video.player.setPlaybackRate === 'function') {
+          video.player.setPlaybackRate(rate);
+        }
+      } catch (e) {}
+      renderVideoBar();
+    },
+    getPlaybackRate: function () { return video.rate || 1; },
+    stepFrames: function (deltaFrames, fps) {
+      if (!this.isReady()) return;
+      this.pause();
+      var cur = this.getCurrentTime();
+      if (typeof cur !== 'number' || !isFinite(cur)) return;
+      var effFps = (typeof fps === 'number' && isFinite(fps) && fps > 0) ? fps : DEFAULT_VIDEO_FPS;
+      var next = Math.max(0, Math.round((cur + deltaFrames / effFps) * 10000) / 10000);
+      var dur = this.getDuration();
+      if (dur != null && next > dur) next = dur;
+      this.seekTo(next);
+      updateVideoReadout();
+    },
+    getIntrinsicSize: function () {
+      if (video.provider === 'local' && video.el && video.el.videoWidth > 0 && video.el.videoHeight > 0) {
+        return [video.el.videoWidth, video.el.videoHeight];
+      }
+      return null;
     }
   };
+
+  function revokeLocalVideo(idx) {
+    var entry = localVideos[idx];
+    if (entry && entry.url) {
+      try { URL.revokeObjectURL(entry.url); } catch (e) {}
+    }
+    delete localVideos[idx];
+  }
+
+  function revokeAllLocalVideos() {
+    Object.keys(localVideos).forEach(function (k) { revokeLocalVideo(k); });
+  }
+
+  function shiftLocalVideosAfterRemoval(removedIdx) {
+    revokeLocalVideo(removedIdx);
+    var next = {};
+    Object.keys(localVideos).forEach(function (k) {
+      var n = parseInt(k, 10);
+      if (isNaN(n)) return;
+      if (n > removedIdx) next[n - 1] = localVideos[k];
+      else next[n] = localVideos[k];
+    });
+    localVideos = next;
+  }
+
+  function localVideoForCurrentSet() {
+    if (!analysis) return null;
+    return localVideos[analysis.currentSet] || null;
+  }
 
   function ytApiIsReady() { return !!(window.YT && window.YT.Player); }
 
@@ -578,9 +718,58 @@
 
   function destroyPlayer() {
     if (video.player) { try { video.player.destroy(); } catch (e) {} }
+    if (video.el) {
+      try { video.el.pause(); video.el.removeAttribute('src'); video.el.load(); } catch (e) {}
+    }
+    video.provider = null;
     video.player = null;
+    video.el = null;
     video.mountedId = null;
     video.ready = false;
+  }
+
+  function mountLocalVideo(entry, setIdx) {
+    destroyPlayer();
+    var host = byId('analysis-video');
+    if (!host) return;
+    host.className = 'lg-video lg-a-video lg-video--embed';
+    host.innerHTML =
+      '<video id="lg-local-video" class="lg-video__media" playsinline controls preload="metadata"></video>' +
+      '<div id="analysis-video-overlay" class="lg-video__overlay" aria-hidden="true"></div>';
+    var el = byId('lg-local-video');
+    if (!el) return;
+    video.provider = 'local';
+    video.el = el;
+    video.mountedId = entry.url;
+    video.ready = false;
+    el.src = entry.url;
+    el.addEventListener('loadedmetadata', function () {
+      if (video.el !== el) return;
+      video.ready = true;
+      if (el.videoWidth > 0 && el.videoHeight > 0) {
+        entry.width = el.videoWidth;
+        entry.height = el.videoHeight;
+        var st = analysis && analysis.sets[setIdx];
+        if (st) st.landingImageSize = [el.videoWidth, el.videoHeight];
+      }
+      try { el.playbackRate = video.rate || 1; } catch (e) {}
+      if (gradingActive()) {
+        var set = currentSet();
+        var r = set && set.rallies[analysis.cursor];
+        if (r && r.start != null) videoController.seekTo(r.start);
+      }
+      renderVideoBar();
+      renderVideoOverlay();
+      renderLandingPanel();
+      renderCapture();
+    });
+    ['timeupdate', 'seeked', 'play', 'pause'].forEach(function (ev) {
+      el.addEventListener(ev, function () {
+        if (video.el !== el) return;
+        updateVideoReadout();
+      });
+    });
+    renderVideoOverlay();
   }
 
   function mountPlayer(id) {
@@ -589,6 +778,7 @@
       var target = byId('lg-yt-player');
       if (!target) return;   // video area was re-rendered away before we mounted
       destroyPlayer();
+      video.provider = 'youtube';
       video.mountedId = id;
       video.player = new YT.Player('lg-yt-player', {
         videoId: id,
@@ -596,12 +786,20 @@
         events: {
           onReady: function () {
             video.ready = true;
+            try {
+              if (video.rate && video.rate !== 1 && typeof video.player.setPlaybackRate === 'function') {
+                video.player.setPlaybackRate(video.rate);
+              }
+            } catch (e) {}
             // Resume at the current graded rally's start once the player is live.
             if (gradingActive()) {
               var set = currentSet();
               var r = set && set.rallies[analysis.cursor];
               if (r && r.start != null) videoController.seekTo(r.start);
             }
+            renderVideoBar();
+            renderCapture();
+            renderLandingPanel();
           }
         }
       });
@@ -620,9 +818,24 @@
     return !!analysisVideoId() && /^https?:$/.test(window.location.protocol);
   }
 
+  function videoActive() {
+    return !!localVideoForCurrentSet() || videoEmbedActive();
+  }
+
   function renderVideo() {
     var host = byId('analysis-video');
     if (!host) return;
+    var local = localVideoForCurrentSet();
+    if (local) {
+      if (video.provider === 'local' && video.mountedId === local.url && byId('lg-local-video')) {
+        host.className = 'lg-video lg-a-video lg-video--embed';
+        renderVideoOverlay();
+        return;
+      }
+      mountLocalVideo(local, analysis.currentSet);
+      return;
+    }
+
     var set = currentSet();
     var url = set && set.video_url ? set.video_url : '';
     var id = url ? extractYouTubeId(url) : null;
@@ -631,13 +844,17 @@
     if (id && served) {
       // Reuse the live player when the set video is unchanged, so routine
       // re-renders don't tear down playback or lose the current time.
-      if (video.player && video.mountedId === id && byId('lg-yt-player')) {
+      if (video.provider === 'youtube' && video.player && video.mountedId === id && byId('lg-yt-player')) {
         host.className = 'lg-video lg-a-video lg-video--embed';
+        renderVideoOverlay();
         return;
       }
       host.className = 'lg-video lg-a-video lg-video--embed';
-      host.innerHTML = '<div id="lg-yt-player" class="lg-video__frame"></div>';
+      host.innerHTML =
+        '<div id="lg-yt-player" class="lg-video__frame"></div>' +
+        '<div id="analysis-video-overlay" class="lg-video__overlay" aria-hidden="true"></div>';
       mountPlayer(id);
+      renderVideoOverlay();
       return;
     }
 
@@ -645,7 +862,7 @@
     host.className = 'lg-video lg-a-video';
     if (id && !served) {
       host.innerHTML = '<span class="lg-video__icon" aria-hidden="true">▶</span>' +
-        '<span class="lg-video__hint">Abre el registro desde un servidor web (o GitHub Pages) para ver el video aquí.</span>' +
+        '<span class="lg-video__hint">Abre el registro desde un servidor web (o GitHub Pages) para ver YouTube, o carga un video local abajo.</span>' +
         videoOpenLink(url);
     } else if (url) {
       host.innerHTML = '<span class="lg-video__icon" aria-hidden="true">▶</span>' +
@@ -653,7 +870,7 @@
         videoOpenLink(url);
     } else {
       host.innerHTML = '<span class="lg-video__icon" aria-hidden="true">▶</span>' +
-        '<span class="lg-video__hint">Sin video para este set</span>';
+        '<span class="lg-video__hint">Sin video para este set. Puedes cargar un video local abajo.</span>';
     }
   }
 
@@ -730,7 +947,7 @@
   function renderCapture() {
     var bar = byId('analysis-capture');
     if (!bar) return;
-    var active = videoEmbedActive();
+    var active = videoActive();
     bar.hidden = !active;
     if (!active) return;
     var e = analysis ? analysis.entry : null;
@@ -795,10 +1012,16 @@
       ? '<span class="lg-rally__time" title="Marca de tiempo del video">⏱ ' +
         esc(fmtClock(r.start)) + (r.end != null ? '–' + esc(fmtClock(r.end)) : '') + '</span>'
       : '';
+    var landingBadge = '';
+    if (r.landing && r.landing.kind && LANDING_KIND_ICONS[r.landing.kind]) {
+      var lLabel = LANDING_KIND_LABELS[r.landing.kind] || r.landing.kind;
+      landingBadge = '<span class="lg-rally__landing" title="Caída: ' + esc(lLabel) + '">' +
+        LANDING_KIND_ICONS[r.landing.kind] + '</span>';
+    }
     var cur = (gradingActive() && i === analysis.cursor) ? ' is-current' : '';
     return '<li class="lg-rally' + cur + '" data-idx="' + i + '">' +
       '<span class="lg-rally__idx">' + (i + 1) + '</span>' +
-      '<code class="lg-rally__chain">' + esc(chain) + '</code>' + badge + time +
+      '<code class="lg-rally__chain">' + esc(chain) + '</code>' + badge + time + landingBadge +
       '<div class="lg-rally__actions">' +
         '<button type="button" class="lg-rally__edit" data-edit="' + i + '" aria-label="Editar rally ' + (i + 1) + '">✎</button>' +
         '<button type="button" class="lg-rally__del" data-del="' + i + '" aria-label="Eliminar rally ' + (i + 1) + '">🗑</button>' +
@@ -858,6 +1081,7 @@
     renderVaToolbar();
     renderVaBanner();
     renderVideo();
+    renderVideoBar();
     renderCapture();
     renderRoster();
     renderActions();
@@ -866,6 +1090,7 @@
     renderRallies();
     renderReplay();
     renderVaStrip();
+    renderLandingPanel();
     updateSendState();
   }
 
@@ -893,6 +1118,8 @@
       start: resolveStart(e, set, analysis.cursor), end: e.end
     };
     if (e.va || prev.va) saved.va = e.va || prev.va;
+    if (e.landing || prev.landing) saved.landing = e.landing !== undefined ? e.landing : prev.landing;
+    if (!saved.landing) delete saved.landing;
     set.rallies[analysis.cursor] = saved;
   }
 
@@ -905,9 +1132,10 @@
     analysis.entry = {
       tokens: r.tokens.slice(), outcome: r.outcome,
       start: (r.start != null ? r.start : null), end: (r.end != null ? r.end : null),
-      startAuto: false, va: r.va || null
+      startAuto: false, va: r.va || null, landing: r.landing ? copyLanding(r.landing) : null
     };
     vaResetTransient();
+    resetLandingTransient();
     resetSelection();
     renderAnalysis();
     if (r.start != null) { videoController.seekTo(r.start); videoController.play(); }
@@ -1023,12 +1251,15 @@
       start: resolveStart(e, set, -1), end: end
     };
     if (e.va) pushed.va = e.va;
+    if (e.landing) pushed.landing = copyLanding(e.landing);
     set.rallies.push(pushed);
     analysis.entry = emptyEntry();
     vaResetTransient();
+    resetLandingTransient();
     resetSelection();
     renderRoster(); renderActions(); renderChain(); renderOutcomes();
-    renderRallies(); renderVaStrip(); renderVaToolbar(); updateSendState(); renderCapture();
+    renderRallies(); renderVaStrip(); renderLandingPanel(); renderVaToolbar(); updateSendState(); renderCapture();
+    renderVideoOverlay();
     saveDraftNow();
   }
 
@@ -1052,14 +1283,16 @@
         start: resolveStart(analysis.entry, set, -1), end: analysis.entry.end
       };
       if (analysis.entry.va) prev.va = analysis.entry.va;
+      if (analysis.entry.landing) prev.landing = copyLanding(analysis.entry.landing);
       set.rallies.push(prev);
     }
     analysis.entry = {
       tokens: r.tokens.slice(), outcome: r.outcome,
       start: (r.start != null ? r.start : null), end: (r.end != null ? r.end : null),
-      startAuto: false, va: r.va || null
+      startAuto: false, va: r.va || null, landing: r.landing ? copyLanding(r.landing) : null
     };
     vaResetTransient();
+    resetLandingTransient();
     resetSelection();
     renderAnalysis();
     saveDraftNow();
@@ -1081,6 +1314,7 @@
     analysis.cursor = -1;
     analysis.entry = emptyEntry();
     vaResetTransient();
+    resetLandingTransient();
     resetSelection();
     renderAnalysis();
     saveDraftNow();
@@ -1094,10 +1328,671 @@
         !window.confirm('El Set ' + (idx + 1) + ' tiene ' + set.rallies.length +
           ' rally(s). ¿Eliminarlo?')) return;
     analysis.sets.splice(idx, 1);
+    shiftLocalVideosAfterRemoval(idx);
     if (analysis.currentSet > idx) analysis.currentSet -= 1;
     if (analysis.currentSet >= analysis.sets.length) analysis.currentSet = analysis.sets.length - 1;
+    resetLandingTransient();
     renderAnalysis();
     saveDraftNow();
+  }
+
+  // ---------------------------------------------------------------
+  // Landing marker & local video controls (#73 / #77 v1)
+  // Exported as <match_file>.landings.json (kind: "va-landings" v1).
+  // Zones and in/out are display-only and NEVER written to JSON.
+  // ---------------------------------------------------------------
+  function resetLandingTransient() {
+    landingPickMode = false;
+    landingError = '';
+  }
+
+  function isPosFinite(v) { return vaIsFiniteNum(v) && v > 0; }
+  function round1(v) { return Math.round(v * 10) / 10; }
+  function round2(v) { return Math.round(v * 100) / 100; }
+
+  function isValidPoint2(p) {
+    return Array.isArray(p) && p.length === 2 && vaIsFiniteNum(p[0]) && vaIsFiniteNum(p[1]);
+  }
+
+  function isValidImageSize(s) {
+    return isValidPoint2(s) && s[0] > 0 && s[1] > 0;
+  }
+
+  function isValidHomography(H) {
+    if (!Array.isArray(H) || H.length !== 3) return false;
+    for (var i = 0; i < 3; i++) {
+      if (!Array.isArray(H[i]) || H[i].length !== 3) return false;
+      for (var j = 0; j < 3; j++) {
+        if (!vaIsFiniteNum(H[i][j])) return false;
+      }
+    }
+    return true;
+  }
+
+  function copyPoint2(p, rounder) {
+    if (!isValidPoint2(p)) return null;
+    return [rounder ? rounder(p[0]) : p[0], rounder ? rounder(p[1]) : p[1]];
+  }
+
+  function copySuggestion(s) {
+    if (!s || typeof s !== 'object' || !vaIsFiniteNum(s.t) || s.t < 0) return null;
+    return {
+      t: vaRound3(s.t),
+      image_px: copyPoint2(s.image_px, round1),
+      court_xy_m: copyPoint2(s.court_xy_m, round2)
+    };
+  }
+
+  function copyLanding(l) {
+    if (!l || typeof l !== 'object') return null;
+    var kind = LANDING_KINDS.indexOf(l.kind) !== -1 ? l.kind : 'none';
+    var isFloor = kind === 'floor';
+    return {
+      kind: kind,
+      t: (l.t != null && vaIsFiniteNum(l.t) && l.t >= 0) ? vaRound3(l.t) : null,
+      image_px: isFloor ? copyPoint2(l.image_px, round1) : null,
+      court_xy_m: isFloor ? copyPoint2(l.court_xy_m, round2) : null,
+      suggestion: copySuggestion(l.suggestion),
+      accepted: Boolean(isFloor && l.accepted && l.suggestion),
+      note: typeof l.note === 'string' ? l.note : ''
+    };
+  }
+
+  function getSetFps(set) {
+    return (set && set.vaSet && isPosFinite(set.vaSet.fps)) ? set.vaSet.fps : DEFAULT_VIDEO_FPS;
+  }
+
+  function getSetImageSizeInfo(set, setIdx) {
+    if (set && set.vaSet && isValidImageSize(set.vaSet.image_size)) {
+      return { size: [set.vaSet.image_size[0], set.vaSet.image_size[1]], source: 'calibration' };
+    }
+    var local = localVideos[setIdx];
+    if (local && local.width > 0 && local.height > 0) {
+      return { size: [local.width, local.height], source: 'local' };
+    }
+    if (set && isValidImageSize(set.landingImageSize)) {
+      return { size: [set.landingImageSize[0], set.landingImageSize[1]], source: 'local' };
+    }
+    return { size: [1920, 1080], source: 'fallback' };
+  }
+
+  function getRallyHomography(set, rally) {
+    if (rally && rally.va && isValidHomography(rally.va.floor_homography)) {
+      return rally.va.floor_homography;
+    }
+    if (set && set.vaSet && isValidHomography(set.vaSet.floor_homography)) {
+      return set.vaSet.floor_homography;
+    }
+    return null;
+  }
+
+  function projectImageToCourt(H, imagePx) {
+    if (!isValidHomography(H) || !isValidPoint2(imagePx)) return null;
+    var u = imagePx[0], v = imagePx[1];
+    var x = H[0][0] * u + H[0][1] * v + H[0][2];
+    var y = H[1][0] * u + H[1][1] * v + H[1][2];
+    var w = H[2][0] * u + H[2][1] * v + H[2][2];
+    if (!isFinite(w) || Math.abs(w) <= 1e-9) return null;
+    var cx = x / w, cy = y / w;
+    if (!isFinite(cx) || !isFinite(cy)) return null;
+    return [round2(cx), round2(cy)];
+  }
+
+  // Display-only Spanish court zone / in-out label (never exported to JSON).
+  function describeCourtPoint(xy, ownSide) {
+    if (!isValidPoint2(xy)) return '';
+    var x = xy[0], y = xy[1];
+    var isLong = y < 0 || y > COURT_LENGTH_M;
+    var isSide = x < 0 || x > COURT_WIDTH_M;
+    if (isLong && isSide) return 'Fuera (esquina)';
+    if (isLong) return 'Fuera (larga)';
+    if (isSide) return 'Fuera (lateral)';
+    var side = y <= CENTER_Y_M ? 'near' : 'far';
+    var across = side === 'near' ? x : COURT_WIDTH_M - x;
+    var depth = side === 'near' ? y : COURT_LENGTH_M - y;
+    var col = Math.min(Math.floor(across / 3.0), 2);
+    var zone = depth >= (CENTER_Y_M - ATTACK_LINE_FROM_NET_M) ? [4, 3, 2][col] : [5, 6, 1][col];
+    var sideLabel = ownSide ? (side === ownSide ? 'propia' : 'rival') : (side === 'near' ? 'cerca' : 'lejos');
+    return 'Zona ' + zone + ' (' + sideLabel + ')';
+  }
+
+  // Map a click event to [u, v] in image pixel coordinates respecting object-fit: contain.
+  function overlayClientToImagePx(overlayEl, clientX, clientY, imageSize) {
+    if (!overlayEl || !isValidImageSize(imageSize)) return null;
+    var rect = overlayEl.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+    var imgW = imageSize[0], imgH = imageSize[1];
+    var imgAspect = imgW / imgH;
+    var boxAspect = rect.width / rect.height;
+    var contentW, contentH, offsetX, offsetY;
+    if (boxAspect > imgAspect) {
+      contentH = rect.height;
+      contentW = contentH * imgAspect;
+      offsetX = (rect.width - contentW) / 2;
+      offsetY = 0;
+    } else {
+      contentW = rect.width;
+      contentH = contentW / imgAspect;
+      offsetX = 0;
+      offsetY = (rect.height - contentH) / 2;
+    }
+    var localX = clientX - rect.left - offsetX;
+    var localY = clientY - rect.top - offsetY;
+    if (localX < -2 || localY < -2 || localX > contentW + 2 || localY > contentH + 2) {
+      return null;
+    }
+    var u = Math.max(0, Math.min(imgW, (localX / contentW) * imgW));
+    var v = Math.max(0, Math.min(imgH, (localY / contentH) * imgH));
+    return [round1(u), round1(v)];
+  }
+
+  function activeRallyObject() {
+    if (!analysis) return null;
+    if (gradingActive()) {
+      var set = currentSet();
+      return (set && set.rallies[analysis.cursor]) || null;
+    }
+    return analysis.entry || null;
+  }
+
+  function activeLanding() {
+    var r = activeRallyObject();
+    return (r && r.landing) ? r.landing : null;
+  }
+
+  function activeSuggestion() {
+    var va = vaActiveVa();
+    return (va && va.landing_suggestion) ? va.landing_suggestion : null;
+  }
+
+  function setActiveLanding(val) {
+    if (!analysis) return;
+    var clean = val ? copyLanding(val) : null;
+    analysis.entry.landing = clean;
+    if (gradingActive()) {
+      var set = currentSet();
+      if (set && set.rallies[analysis.cursor]) {
+        if (clean) set.rallies[analysis.cursor].landing = copyLanding(clean);
+        else delete set.rallies[analysis.cursor].landing;
+      }
+    }
+  }
+
+  function fmtClockDec2(sec) {
+    if (!vaIsFiniteNum(sec)) return '—';
+    var clamped = Math.max(0, sec);
+    var m = Math.floor(clamped / 60);
+    var rem = Math.round((clamped - m * 60) * 100) / 100;
+    if (rem >= 60) { m += 1; rem -= 60; }
+    var whole = Math.floor(rem);
+    var centi = Math.round((rem - whole) * 100);
+    return m + ':' + (whole < 10 ? '0' : '') + whole + '.' + (centi < 10 ? '0' : '') + centi;
+  }
+
+  function updateVideoReadout() {
+    var readout = byId('video-time-readout');
+    if (readout) readout.textContent = fmtClockDec2(nowVideoTime());
+    var playBtn = byId('video-play-toggle');
+    if (playBtn) {
+      var paused = videoController.isPaused();
+      playBtn.textContent = paused ? '▶' : '⏸';
+      playBtn.setAttribute('aria-label', paused ? 'Reproducir video' : 'Pausar video');
+    }
+  }
+
+  function renderVideoBar() {
+    var bar = byId('analysis-video-bar');
+    if (!bar) return;
+    var local = localVideoForCurrentSet();
+    var fileHtml = local
+      ? '<span class="lg-video-bar__file">' +
+          '<span class="lg-video-bar__name" title="' + esc(local.name) + '">🎬 ' + esc(local.name) + '</span>' +
+          '<button type="button" class="lg-btn-ghost lg-video-bar__btn" data-video-action="clear-local" aria-label="Quitar video local">✕</button>' +
+        '</span>'
+      : '<button type="button" id="video-load-local" class="lg-btn-ghost lg-video-bar__btn" data-video-action="pick-local">🎬 Video local</button>';
+    var controlsHtml = '';
+    if (videoActive()) {
+      var paused = videoController.isPaused();
+      var rate = videoController.getPlaybackRate();
+      var rateBtns = VIDEO_RATES.map(function (r) {
+        var active = Math.abs(rate - r) < 0.001 ? ' is-active' : '';
+        return '<button type="button" class="lg-btn-ghost lg-video-bar__btn' + active +
+          '" data-video-rate="' + r + '" aria-pressed="' + (active ? 'true' : 'false') + '">' + r + '×</button>';
+      }).join('');
+      var landingToggle = !gradingActive()
+        ? '<button type="button" class="lg-btn-ghost lg-video-bar__btn' + (landingPanelOpen ? ' is-active' : '') +
+          '" data-landing-action="toggle-panel" aria-pressed="' + (landingPanelOpen ? 'true' : 'false') + '">📍 Caída</button>'
+        : '';
+      controlsHtml =
+        '<span class="lg-video-bar__group">' +
+          '<button type="button" id="video-play-toggle" class="lg-btn-ghost lg-video-bar__btn" data-video-action="toggle-play" aria-label="' + (paused ? 'Reproducir video' : 'Pausar video') + '">' + (paused ? '▶' : '⏸') + '</button>' +
+          '<button type="button" class="lg-btn-ghost lg-video-bar__btn" data-video-step="-1" title="Retroceder 1 cuadro (,)">◀ 1f</button>' +
+          '<button type="button" class="lg-btn-ghost lg-video-bar__btn" data-video-step="1" title="Avanzar 1 cuadro (.)">1f ▶</button>' +
+        '</span>' +
+        '<span class="lg-video-bar__group" role="group" aria-label="Velocidad">' + rateBtns + '</span>' +
+        landingToggle +
+        '<span id="video-time-readout" class="lg-video-bar__time" aria-live="off">' + esc(fmtClockDec2(nowVideoTime())) + '</span>';
+    }
+    bar.innerHTML = fileHtml + controlsHtml;
+  }
+
+  function renderVideoOverlay() {
+    var overlay = byId('analysis-video-overlay');
+    if (!overlay) return;
+    overlay.classList.toggle('is-picking', !!landingPickMode);
+    overlay.setAttribute('aria-hidden', landingPickMode ? 'false' : 'true');
+    if (!analysis) { overlay.innerHTML = ''; return; }
+    var set = currentSet();
+    var imgInfo = getSetImageSizeInfo(set, analysis.currentSet);
+    var w = imgInfo.size[0], h = imgInfo.size[1];
+    var r = Math.max(8, Math.round(Math.min(w, h) * 0.014));
+    var stroke = Math.max(2, Math.round(r * 0.25));
+    var shapes = [];
+    var sug = activeSuggestion();
+    if (sug && isValidPoint2(sug.image_px)) {
+      shapes.push(
+        '<circle cx="' + sug.image_px[0] + '" cy="' + sug.image_px[1] + '" r="' + (r + stroke) +
+        '" fill="none" stroke="#f59e0b" stroke-width="' + stroke + '" stroke-dasharray="' + (stroke * 2) + ' ' + stroke + '"/>'
+      );
+    }
+    var land = activeLanding();
+    if (land && land.kind === 'floor' && isValidPoint2(land.image_px)) {
+      shapes.push(
+        '<circle cx="' + land.image_px[0] + '" cy="' + land.image_px[1] + '" r="' + r +
+        '" fill="#22c55e" fill-opacity="0.7" stroke="#ffffff" stroke-width="' + stroke + '"/>'
+      );
+    }
+    if (!shapes.length) {
+      overlay.innerHTML = '';
+      return;
+    }
+    overlay.innerHTML =
+      '<svg class="lg-video__pins" viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="xMidYMid meet">' +
+      shapes.join('') + '</svg>';
+  }
+
+  function landingSetCounts(set) {
+    var rallies = (set && set.rallies) || [];
+    var marked = 0;
+    rallies.forEach(function (r) { if (r && r.landing && r.landing.kind) marked += 1; });
+    return { marked: marked, total: rallies.length };
+  }
+
+  function landingTotalCount() {
+    if (!analysis) return 0;
+    var count = 0;
+    analysis.sets.forEach(function (s) {
+      (s.rallies || []).forEach(function (r) {
+        if (r && r.landing && r.landing.kind) count += 1;
+      });
+    });
+    return count;
+  }
+
+  function renderLandingPanel() {
+    var host = byId('analysis-landing-panel');
+    if (!host || !analysis) return;
+    var land = activeLanding();
+    var sug = activeSuggestion();
+    var show = gradingActive() || !!land || !!sug || landingPanelOpen;
+    host.hidden = !show;
+    if (!show) { host.innerHTML = ''; return; }
+    var set = currentSet();
+    var counts = landingSetCounts(set);
+    var ownSide = (set && set.vaSet && set.vaSet.own_side) || null;
+    var statusText = land
+      ? ((LANDING_KIND_ICONS[land.kind] || '') + ' ' + (LANDING_KIND_LABELS[land.kind] || land.kind) +
+         (land.accepted ? ' (aceptada)' : ''))
+      : 'Sin marcar';
+
+    var sugHtml = '';
+    if (sug) {
+      var sugZone = sug.court_xy_m ? describeCourtPoint(sug.court_xy_m, ownSide) : '';
+      var sugText = 'Sugerencia: ' + fmtClockDec2(sug.t) +
+        (sug.court_xy_m ? (' · (' + sug.court_xy_m[0] + ', ' + sug.court_xy_m[1] + ' m)') : '') +
+        (sugZone ? (' · ' + sugZone) : '');
+      var canAccept = isValidPoint2(sug.image_px);
+      sugHtml =
+        '<div class="lg-landing-panel__suggestion">' +
+          '<span>' + esc(sugText) + '</span>' +
+          '<button type="button" class="lg-btn-ghost lg-landing-btn" data-landing-action="seek-suggestion"' +
+            (videoController.isReady() ? '' : ' disabled') + '>🎯 Ir a sugerencia</button>' +
+          '<button type="button" class="btn-success lg-landing-btn" data-landing-action="accept-suggestion"' +
+            (canAccept ? '' : ' disabled') + '>✓ Aceptar sugerencia</button>' +
+        '</div>';
+    }
+
+    var pickActive = landingPickMode ? ' is-active' : '';
+    var isYt = videoController.getProvider() === 'youtube';
+    var hintHtml = '';
+    if (landingPickMode) {
+      hintHtml = '<p class="lg-landing-panel__hint">' +
+        (isYt
+          ? 'Modo YouTube: pausa en el cuadro de impacto y haz clic en el piso sobre el video.'
+          : 'Haz clic en el punto del piso donde toca el balón.') +
+        '</p>';
+    }
+    var pauseYtBtn = (landingPickMode && isYt)
+      ? '<button type="button" class="lg-btn-ghost lg-landing-btn" data-landing-action="pause-video">⏸ Pausar aquí</button>'
+      : '';
+
+    var kindBtns =
+      '<button type="button" class="lg-btn-ghost lg-landing-btn' + pickActive +
+        '" data-landing-action="toggle-pick" aria-pressed="' + (landingPickMode ? 'true' : 'false') +
+        '"' + (videoActive() ? '' : ' disabled') + '>📍 Marcar en video</button>' +
+      pauseYtBtn +
+      '<button type="button" class="lg-btn-ghost lg-landing-btn' + ((land && land.kind === 'net') ? ' is-active' : '') +
+        '" data-landing-kind="net">🕸 Red</button>' +
+      '<button type="button" class="lg-btn-ghost lg-landing-btn' + ((land && land.kind === 'not_visible') ? ' is-active' : '') +
+        '" data-landing-kind="not_visible">👁 No visible</button>' +
+      '<button type="button" class="lg-btn-ghost lg-landing-btn' + ((land && land.kind === 'none') ? ' is-active' : '') +
+        '" data-landing-kind="none">⊘ Sin caída</button>' +
+      (land ? '<button type="button" class="lg-btn-ghost lg-landing-btn" data-landing-action="clear-landing">✕ Limpiar</button>' : '');
+
+    var detailHtml = '';
+    if (land) {
+      var parts = ['t: ' + (land.t != null ? (land.t + ' s') : '—')];
+      if (land.kind === 'floor') {
+        if (isValidPoint2(land.image_px)) {
+          parts.push('px: (' + land.image_px[0] + ', ' + land.image_px[1] + ')');
+        }
+        if (isValidPoint2(land.court_xy_m)) {
+          parts.push('cancha: (' + land.court_xy_m[0] + ', ' + land.court_xy_m[1] + ' m)');
+          var zoneText = describeCourtPoint(land.court_xy_m, ownSide);
+          if (zoneText) parts.push(zoneText);
+        }
+      }
+      var noCalWarn = (land.kind === 'floor' && !isValidPoint2(land.court_xy_m))
+        ? '<p class="lg-landing-panel__warn">Sin calibración de cancha: se guardará image_px con court_xy_m: null.</p>'
+        : '';
+      var syncTimeBtn = (land.kind !== 'none')
+        ? '<button type="button" class="lg-btn-ghost lg-landing-btn" data-landing-action="sync-time"' +
+            (videoController.isReady() ? '' : ' disabled') + '>⏱ Tiempo actual</button>'
+        : '';
+      detailHtml =
+        '<div class="lg-landing-panel__meta">' +
+          '<span class="lg-landing-panel__readout">' + esc(parts.join(' · ')) + '</span>' +
+          syncTimeBtn +
+        '</div>' +
+        noCalWarn +
+        '<input type="text" id="landing-note" class="lg-va-note-input" placeholder="Nota opcional sobre la caída…" aria-label="Nota de caída" value="' + esc(land.note || '') + '">';
+    }
+
+    var errHtml = landingError
+      ? '<p class="lg-error" role="alert" style="display:block">' + esc(landingError) + '</p>'
+      : '';
+
+    host.innerHTML =
+      '<div class="lg-landing-panel__head">' +
+        '<div class="lg-va-strip__meta">' +
+          '<span class="lg-va-strip__title">Caída del rally</span>' +
+          '<span class="lg-va-strip__summary">' + esc(statusText) + '</span>' +
+        '</div>' +
+        '<span class="lg-va-status">' + counts.marked + ' / ' + counts.total + ' marcadas</span>' +
+      '</div>' +
+      sugHtml +
+      '<div class="lg-landing-panel__controls">' + kindBtns + '</div>' +
+      hintHtml + detailHtml + errHtml;
+  }
+
+  function handleLocalVideoFile(file) {
+    if (!file || !analysis) return;
+    var idx = analysis.currentSet;
+    revokeLocalVideo(idx);
+    var url = URL.createObjectURL(file);
+    localVideos[idx] = { url: url, name: file.name || 'video', width: 0, height: 0 };
+    landingError = '';
+    renderVideo();
+    renderVideoBar();
+    renderCapture();
+    renderLandingPanel();
+  }
+
+  function handleVideoAction(action) {
+    if (action === 'pick-local') {
+      var input = byId('lg-local-video-input');
+      if (input) input.click();
+      return;
+    }
+    if (action === 'clear-local') {
+      if (!analysis) return;
+      revokeLocalVideo(analysis.currentSet);
+      destroyPlayer();
+      renderVideo();
+      renderVideoBar();
+      renderCapture();
+      renderLandingPanel();
+      return;
+    }
+    if (action === 'toggle-play') {
+      videoController.togglePlay();
+      return;
+    }
+  }
+
+  function handleLandingAction(action) {
+    if (!analysis) return;
+    landingError = '';
+    if (action === 'toggle-panel') {
+      landingPanelOpen = !landingPanelOpen;
+      renderVideoBar();
+      renderLandingPanel();
+      return;
+    }
+    if (action === 'toggle-pick') {
+      landingPickMode = !landingPickMode;
+      if (landingPickMode) videoController.pause();
+      renderVideoOverlay();
+      renderLandingPanel();
+      return;
+    }
+    if (action === 'pause-video') {
+      videoController.pause();
+      updateVideoReadout();
+      return;
+    }
+    if (action === 'seek-suggestion') {
+      var sug = activeSuggestion();
+      if (sug && vaIsFiniteNum(sug.t)) {
+        videoController.pause();
+        videoController.seekTo(Math.max(0, sug.t));
+      }
+      return;
+    }
+    if (action === 'accept-suggestion') {
+      var s = activeSuggestion();
+      if (!s || !isValidPoint2(s.image_px)) {
+        landingError = 'La sugerencia no incluye image_px; marca el punto en el video.';
+        renderLandingPanel();
+        return;
+      }
+      var set = currentSet();
+      var r = activeRallyObject();
+      var H = getRallyHomography(set, r);
+      var px = copyPoint2(s.image_px, round1);
+      var xy = isValidPoint2(s.court_xy_m) ? copyPoint2(s.court_xy_m, round2) : projectImageToCourt(H, px);
+      var cur = activeLanding();
+      setActiveLanding({
+        kind: 'floor',
+        t: vaRound3(s.t),
+        image_px: px,
+        court_xy_m: xy,
+        suggestion: copySuggestion(s),
+        accepted: true,
+        note: cur && cur.note ? cur.note : ''
+      });
+      landingPickMode = false;
+      saveDraftNow();
+      renderVideoOverlay();
+      renderLandingPanel();
+      renderRallies();
+      renderLandingsReview();
+      return;
+    }
+    if (action === 'clear-landing') {
+      setActiveLanding(null);
+      landingPickMode = false;
+      saveDraftNow();
+      renderVideoOverlay();
+      renderLandingPanel();
+      renderRallies();
+      renderLandingsReview();
+      return;
+    }
+    if (action === 'sync-time') {
+      var existing = activeLanding();
+      if (!existing || existing.kind === 'none') return;
+      var vt = nowVideoTime();
+      if (vt == null) {
+        landingError = 'El video no está listo para leer el tiempo actual.';
+        renderLandingPanel();
+        return;
+      }
+      var next = copyLanding(existing);
+      next.t = vaRound3(vt);
+      next.accepted = false;
+      setActiveLanding(next);
+      saveDraftNow();
+      renderLandingPanel();
+      renderLandingsReview();
+      return;
+    }
+  }
+
+  function handleLandingKind(kind) {
+    if (!analysis || LANDING_KINDS.indexOf(kind) === -1 || kind === 'floor') return;
+    landingError = '';
+    landingPickMode = false;
+    var vt = nowVideoTime();
+    var existing = activeLanding();
+    var sug = activeSuggestion() || (existing ? existing.suggestion : null);
+    setActiveLanding({
+      kind: kind,
+      t: (kind === 'net' && vt != null) ? vaRound3(vt) : (existing && existing.t != null && kind === 'not_visible' ? existing.t : null),
+      image_px: null,
+      court_xy_m: null,
+      suggestion: copySuggestion(sug),
+      accepted: false,
+      note: existing && existing.note ? existing.note : ''
+    });
+    saveDraftNow();
+    renderVideoOverlay();
+    renderLandingPanel();
+    renderRallies();
+    renderLandingsReview();
+  }
+
+  function handleOverlayClick(e) {
+    if (!landingPickMode || !analysis) return;
+    var overlay = byId('analysis-video-overlay');
+    if (!overlay) return;
+    var t = nowVideoTime();
+    if (t == null) {
+      landingError = 'El video no está listo para capturar el tiempo actual.';
+      renderLandingPanel();
+      return;
+    }
+    var set = currentSet();
+    var imgInfo = getSetImageSizeInfo(set, analysis.currentSet);
+    var px = overlayClientToImagePx(overlay, e.clientX, e.clientY, imgInfo.size);
+    if (!px) {
+      landingError = 'Haz clic dentro de la imagen del video (no en las barras laterales).';
+      renderLandingPanel();
+      return;
+    }
+    var r = activeRallyObject();
+    var H = getRallyHomography(set, r);
+    var xy = projectImageToCourt(H, px);
+    var existing = activeLanding();
+    var sug = activeSuggestion() || (existing ? existing.suggestion : null);
+    setActiveLanding({
+      kind: 'floor',
+      t: vaRound3(t),
+      image_px: px,
+      court_xy_m: xy,
+      suggestion: copySuggestion(sug),
+      accepted: false,
+      note: existing && existing.note ? existing.note : ''
+    });
+    landingPickMode = false;
+    landingError = '';
+    saveDraftNow();
+    renderVideoOverlay();
+    renderLandingPanel();
+    renderRallies();
+    renderLandingsReview();
+  }
+
+  function buildLandingsExport() {
+    if (!analysis || !session) return null;
+    var dataset = (analysis.vaMeta && analysis.vaMeta.dataset) || vaSessionDataset();
+    var matchFile = (analysis.vaMeta && analysis.vaMeta.match_file) || vaSessionMatchFile();
+    if (!matchFile) return null;
+    var outSets = [];
+    analysis.sets.forEach(function (set, si) {
+      var landings = [];
+      var hasFloor = false;
+      (set.rallies || []).forEach(function (r, ri) {
+        if (!r || !r.landing || LANDING_KINDS.indexOf(r.landing.kind) === -1) return;
+        var l = copyLanding(r.landing);
+        if (l.kind === 'floor') hasFloor = true;
+        landings.push({
+          rally_index: ri + 1,
+          kind: l.kind,
+          t: l.t,
+          image_px: l.kind === 'floor' ? l.image_px : null,
+          court_xy_m: l.kind === 'floor' ? l.court_xy_m : null,
+          suggestion: l.suggestion,
+          accepted: Boolean(l.kind === 'floor' && l.accepted && l.suggestion),
+          note: l.note || ''
+        });
+      });
+      if (!landings.length) return;
+      var imgInfo = getSetImageSizeInfo(set, si);
+      var exportImgSize = (imgInfo.source !== 'fallback' || hasFloor) ? imgInfo.size : null;
+      var calSha = (set.vaSet && typeof set.vaSet.calibration_sha256 === 'string' &&
+                    set.vaSet.calibration_sha256) ? set.vaSet.calibration_sha256 : null;
+      outSets.push({
+        set_index: si + 1,
+        image_size: exportImgSize,
+        calibration_sha256: calSha,
+        landings: landings
+      });
+    });
+    if (!outSets.length) return null;
+    var doc = {
+      kind: VA_LANDINGS_KIND,
+      schema_version: VA_SCHEMA_VERSION
+    };
+    if (dataset) doc.dataset = dataset;
+    doc.match_file = matchFile;
+    doc.sets = outSets;
+    return doc;
+  }
+
+  function exportLandingsFile() {
+    var doc = buildLandingsExport();
+    if (!doc) {
+      showVaError('No hay caídas marcadas para exportar todavía.');
+      return;
+    }
+    downloadJson(doc.match_file + '.landings.json', doc);
+  }
+
+  function renderLandingsReview() {
+    var summaryEl = byId('review-landings-summary');
+    var btn = byId('review-export-landings');
+    var count = landingTotalCount();
+    if (btn) btn.hidden = count <= 0;
+    if (summaryEl) {
+      if (count > 0) {
+        summaryEl.hidden = false;
+        summaryEl.textContent = 'Caídas marcadas: ' + count + ' rally(s) listo(s) para exportar en landings.json.';
+      } else {
+        summaryEl.hidden = true;
+        summaryEl.textContent = '';
+      }
+    }
   }
 
   // ---------------------------------------------------------------
@@ -1598,6 +2493,7 @@
         bannerEl.innerHTML = '';
       }
     }
+    renderLandingsReview();
   }
 
   function vaValidateAndSetTime(va, item, rawVal) {
@@ -1858,6 +2754,16 @@
   function onAnalysisChange(e) {
     var t = e.target;
     if (!t || !t.id) return;
+    if (t.id === 'landing-note') {
+      var curLand = activeLanding();
+      if (curLand) {
+        var updated = copyLanding(curLand);
+        updated.note = t.value;
+        setActiveLanding(updated);
+        saveDraftSoon();
+      }
+      return;
+    }
     var va = vaActiveVa();
     if (!va) return;
     if (t.id === 'va-edit-time') {
@@ -1938,6 +2844,10 @@
             return { id: o.id, t: o.t, needs_review: !!o.needs_review };
           })
         : [],
+      floor_homography: isValidHomography(sr.floor_homography)
+        ? sr.floor_homography.map(function (row) { return row.slice(); })
+        : null,
+      landing_suggestion: copySuggestion(sr.landing_suggestion),
       next_add_seq: 0
     };
   }
@@ -2000,6 +2910,7 @@
         : [];
       var warnings = [];
       var matched = [];
+      var vaSetsMeta = [];
 
       data.sets.forEach(function (sEntry) {
         if (!sEntry || typeof sEntry.set_index !== 'number' || !Array.isArray(sEntry.rallies)) {
@@ -2010,6 +2921,22 @@
         if (!localSet) {
           warnings.push('Set ' + sEntry.set_index + ' no existe en el registro actual.');
           return;
+        }
+        var setCal = null;
+        if (isValidImageSize(sEntry.image_size) || isPosFinite(sEntry.fps) ||
+            sEntry.own_side === 'near' || sEntry.own_side === 'far' ||
+            (typeof sEntry.calibration_sha256 === 'string' && sEntry.calibration_sha256) ||
+            isValidHomography(sEntry.floor_homography)) {
+          setCal = {
+            image_size: isValidImageSize(sEntry.image_size) ? sEntry.image_size.slice() : null,
+            fps: isPosFinite(sEntry.fps) ? sEntry.fps : null,
+            own_side: (sEntry.own_side === 'near' || sEntry.own_side === 'far') ? sEntry.own_side : null,
+            calibration_sha256: (typeof sEntry.calibration_sha256 === 'string' && sEntry.calibration_sha256)
+              ? sEntry.calibration_sha256 : null,
+            floor_homography: isValidHomography(sEntry.floor_homography)
+              ? sEntry.floor_homography.map(function (row) { return row.slice(); }) : null
+          };
+          vaSetsMeta.push({ setIdx: sEntry.set_index - 1, vaSet: setCal });
         }
         var localVid = localSet.video_url ? extractYouTubeId(localSet.video_url) : null;
         if (sEntry.video_id && localVid && sEntry.video_id !== localVid) {
@@ -2056,6 +2983,9 @@
       }
 
       ensureAnalysis();
+      vaSetsMeta.forEach(function (sm) {
+        if (analysis.sets[sm.setIdx]) analysis.sets[sm.setIdx].vaSet = sm.vaSet;
+      });
       matched.forEach(function (m) {
         analysis.sets[m.setIdx].rallies[m.rallyIdx].va = buildVaRallyData(m.sr);
       });
@@ -2370,7 +3300,9 @@
       analysis.entry = emptyEntry();
       analysis.cursor = -1;
       analysis.vaMeta = null;
+      revokeAllLocalVideos();
       vaResetTransient();
+      resetLandingTransient();
       vaNotice = null;
       resetSelection();
       if (draft) {
@@ -2399,6 +3331,18 @@
   function onAnalysisClick(e) {
     var t = e.target, el;
     if (!t || !t.closest) return;
+    if (t.closest('#analysis-video-overlay')) { handleOverlayClick(e); return; }
+    if ((el = t.closest('[data-video-action]'))) { handleVideoAction(el.getAttribute('data-video-action')); return; }
+    if ((el = t.closest('[data-video-step]'))) {
+      videoController.stepFrames(parseInt(el.getAttribute('data-video-step'), 10), getSetFps(currentSet()));
+      return;
+    }
+    if ((el = t.closest('[data-video-rate]'))) {
+      videoController.setPlaybackRate(parseFloat(el.getAttribute('data-video-rate')));
+      return;
+    }
+    if ((el = t.closest('[data-landing-action]'))) { handleLandingAction(el.getAttribute('data-landing-action')); return; }
+    if ((el = t.closest('[data-landing-kind]'))) { handleLandingKind(el.getAttribute('data-landing-kind')); return; }
     if (t.closest('#analysis-import-suggestions')) {
       var sugIn = byId('lg-import-suggestions');
       if (sugIn) sugIn.click();
@@ -2450,6 +3394,23 @@
         return;
       }
       sendRally();
+      e.preventDefault();
+      return;
+    }
+    if (k === 'Escape' && landingPickMode) {
+      landingPickMode = false;
+      renderVideoOverlay();
+      renderLandingPanel();
+      e.preventDefault();
+      return;
+    }
+    if (k === ',' && videoActive()) {
+      videoController.stepFrames(-1, getSetFps(currentSet()));
+      e.preventDefault();
+      return;
+    }
+    if (k === '.' && videoActive()) {
+      videoController.stepFrames(1, getSetFps(currentSet()));
       e.preventDefault();
       return;
     }
@@ -2671,6 +3632,7 @@
   function deleteDraft(id) {
     dbDelete(id).then(function () {
       if (draft && draft.id === id) {
+        revokeAllLocalVideos();
         draft = newDraft();
         session = null;
         analysis = null;
@@ -2725,6 +3687,7 @@
     var resetBtn = byId('setup-reset');
     if (resetBtn) {
       resetBtn.addEventListener('click', function () {
+        revokeAllLocalVideos();
         draft = newDraft();
         session = null;
         analysis = null;
@@ -2779,6 +3742,16 @@
     if (exportTouchesBtn) exportTouchesBtn.addEventListener('click', exportTouchesFile);
     var exportFeedbackBtn = byId('review-export-feedback');
     if (exportFeedbackBtn) exportFeedbackBtn.addEventListener('click', exportFeedbackFile);
+    var exportLandingsBtn = byId('review-export-landings');
+    if (exportLandingsBtn) exportLandingsBtn.addEventListener('click', exportLandingsFile);
+    var localVideoIn = byId('lg-local-video-input');
+    if (localVideoIn) {
+      localVideoIn.addEventListener('change', function () {
+        var vf = localVideoIn.files && localVideoIn.files[0];
+        localVideoIn.value = '';
+        handleLocalVideoFile(vf);
+      });
+    }
     var importFile = byId('lg-import-file');
     function pickImport() { if (importFile) importFile.click(); }
     var homeImport = byId('home-import');
@@ -2842,5 +3815,6 @@
   }
 
   window.addEventListener('hashchange', render);
+  window.addEventListener('beforeunload', revokeAllLocalVideos);
   window.addEventListener('DOMContentLoaded', init);
 })();

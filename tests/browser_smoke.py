@@ -764,6 +764,42 @@ window.addEventListener('load', function () {
         va_sug['sets'][0]['rallies'][0]['window'] = [11.5, 18.0]
         va_sug['sets'][0]['rallies'][2]['window'] = [80.0, 90.0]
         va_sug_path.write_text(json.dumps(va_sug), encoding='utf-8')
+        # Build additive va-suggestions fixture for the landings-marker scenario (?landings=1).
+        land_sug = json.loads(
+            subprocess.run(
+                [
+                    sys.executable,
+                    '-c',
+                    va_export_code,
+                    str(va_rallies),
+                    str(va_teams),
+                    str(root / 'no_manifests'),
+                    str(root / 'logger' / 'landings_fixture.json'),
+                ],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            ).returncode
+            and '{}'
+            or (root / 'logger' / 'landings_fixture.json').read_text(encoding='utf-8')
+        )
+        # Scale homography: u in [0,1920] -> x in [0,9], v in [0,1080] -> y in [0,18].
+        land_H = [[9.0 / 1920.0, 0.0, 0.0], [0.0, 18.0 / 1080.0, 0.0], [0.0, 0.0, 1.0]]
+        land_sug['sets'][0]['image_size'] = [1920, 1080]
+        land_sug['sets'][0]['fps'] = 30.0
+        land_sug['sets'][0]['own_side'] = 'near'
+        land_sug['sets'][0]['calibration_sha256'] = 'a' * 64
+        land_sug['sets'][0]['floor_homography'] = land_H
+        land_sug['sets'][0]['rallies'][0]['floor_homography'] = land_H
+        land_sug['sets'][0]['rallies'][0]['landing_suggestion'] = {
+            't': 15.1,
+            'image_px': [960.0, 720.0],
+            'court_xy_m': [4.5, 12.0],
+        }
+        land_sug['sets'][0]['rallies'][1]['landing_suggestion'] = None
+        (root / 'logger' / 'landings_fixture.json').write_text(
+            json.dumps(land_sug), encoding='utf-8'
+        )
         (root / 'logger-mobile.html').write_text(
             (root / 'mobile.html')
             .read_text(encoding='utf-8')
@@ -774,6 +810,12 @@ window.addEventListener('load', function () {
             (root / 'mobile.html')
             .read_text(encoding='utf-8')
             .replace('src="watch.html"', 'src="logger/index.html?assisted=1"'),
+            encoding='utf-8',
+        )
+        (root / 'logger-landings-mobile.html').write_text(
+            (root / 'mobile.html')
+            .read_text(encoding='utf-8')
+            .replace('src="watch.html"', 'src="logger/index.html?landings=1"'),
             encoding='utf-8',
         )
         (root / 'layout-matrix.html').write_text(
@@ -1171,6 +1213,13 @@ next();
                     '<p id="browser-smoke-result">PASS</p>',
                 ),
                 ('logger-assisted-mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                ('logger/index.html?landings=1', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                (
+                    'logger/index.html?landings=1&theme=dark',
+                    1440,
+                    '<p id="browser-smoke-result">PASS</p>',
+                ),
+                ('logger-landings-mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
                 ('layout-matrix.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
             ):
                 url = f'http://127.0.0.1:{server.server_port}/{path}'
@@ -1301,6 +1350,55 @@ next();
                         check=True,
                     )
                     print('PASS: assisted browser JS -> Python feedback/touches round-trip.')
+                if path == 'logger/index.html?landings=1':
+                    import html as _html
+
+                    import validate_logs as _vl
+
+                    l_match = re.search(
+                        r'<pre id="landings-export-json">(.*?)</pre>', result.stdout, re.S
+                    )
+                    if not l_match:
+                        raise SystemExit('Landings logger test did not dump landings.json export.')
+                    l_doc = json.loads(_html.unescape(l_match.group(1)))
+                    assert l_doc['kind'] == 'va-landings', l_doc
+                    assert l_doc['schema_version'] == 1, l_doc
+                    assert l_doc['match_file'] == '01_rival', l_doc
+                    assert l_doc['dataset'] == 'test/test', l_doc
+                    s1 = l_doc['sets'][0]
+                    assert s1['set_index'] == 1 and s1['image_size'] == [1920, 1080], s1
+                    assert s1['calibration_sha256'] == 'a' * 64, s1
+                    r1, r2, r3 = s1['landings']
+                    assert r1['rally_index'] == 1 and r1['kind'] == 'floor', r1
+                    assert r1['accepted'] is True and r1['suggestion'] is not None, r1
+                    assert r2['rally_index'] == 2 and r2['kind'] == 'floor', r2
+                    assert r2['accepted'] is False and abs(r2['t'] - 28.5) < 0.01, r2
+                    assert r2['image_px'] is not None and r2['court_xy_m'] is not None, r2
+                    expected_x = r2['image_px'][0] * (9.0 / 1920.0)
+                    expected_y = r2['image_px'][1] * (18.0 / 1080.0)
+                    assert abs(r2['court_xy_m'][0] - expected_x) <= 0.02, r2
+                    assert abs(r2['court_xy_m'][1] - expected_y) <= 0.02, r2
+                    assert r3['rally_index'] == 3 and r3['kind'] == 'net', r3
+                    assert r3['image_px'] is None and r3['court_xy_m'] is None, r3
+                    s2 = l_doc['sets'][1]
+                    assert s2['set_index'] == 2 and len(s2['landings']) == 1, s2
+                    assert s2['landings'][0]['rally_index'] == 1, s2
+                    assert s2['landings'][0]['kind'] == 'not_visible', s2
+                    assert s2['landings'][0]['note'] == 'detrás de jugadoras', s2
+                    assert s2['landings'][0]['image_px'] is None, s2
+                    for bad_key in ('zone', 'in_out', 'grade', 'outcome'):
+                        assert f'"{bad_key}"' not in json.dumps(l_doc), bad_key
+                    video_dir = va_ds / 'video'
+                    video_dir.mkdir(exist_ok=True)
+                    (video_dir / '01_rival.landings.json').write_text(
+                        json.dumps(l_doc), encoding='utf-8'
+                    )
+                    issues = _vl.validate_file(
+                        va_ds / 'matches' / '01_rival.txt', {'2', '5', '7', '8', '12'}
+                    )
+                    r13_issues = [it for it in issues if it[2] == 'R13']
+                    assert not r13_issues, f'Unexpected R13 warnings: {r13_issues}'
+                    print('PASS: landings browser JS -> Python R13 validation round-trip.')
                 if path == 'layout-matrix.html':
                     print('PASS: responsive matrix, 170 view/viewport/theme combinations.')
                 actual = re.search(r'data-test-viewport="(\d+)"', result.stdout)

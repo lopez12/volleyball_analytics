@@ -33,6 +33,15 @@ TOUCHES_SCHEMA_VERSION = 1
 TOUCHES_KIND = 'va-touch-times'
 TOUCHES_MAX_BYTES = 100 * 1024
 
+LANDINGS_SCHEMA_VERSION = 1
+LANDINGS_KIND = 'va-landings'
+LANDINGS_MAX_BYTES = 100 * 1024
+LANDING_KINDS = ('floor', 'net', 'not_visible', 'none')
+LANDING_FORBIDDEN_KEYS = ('zone', 'in_out', 'grade', 'outcome')
+LANDING_SET_TAIL_SLACK_S = 60.0
+LANDING_RALLY_PRE_SLACK_S = 10.0
+LANDING_RALLY_POST_SLACK_S = 15.0
+
 # Shared grade values and player-rating constants. Derived from the
 # 2026-11-11 analysis (#56) and frozen: never recomputed per dataset.
 # Per-action value of each grade for team and player ratings.
@@ -363,6 +372,327 @@ def _record_assists(tokens, players, team):
 
 def _is_finite_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_point2(value):
+    return (
+        isinstance(value, list)
+        and len(value) == 2
+        and all(_is_finite_number(coord) for coord in value)
+    )
+
+
+def landings_sidecar_path(txt_path):
+    """Return the optional ``video/<stem>.landings.json`` path for a match log."""
+    path = Path(txt_path)
+    return path.parent.parent / 'video' / f'{path.stem}.landings.json'
+
+
+def load_landings_sidecar(path):
+    """Load and minimally validate a ``.landings.json`` sidecar file.
+
+    Returns:
+        tuple[dict | None, list[str]]: ``(document, warnings)``. On failure,
+            ``document`` is ``None`` and ``warnings`` explains why.
+    """
+    try:
+        raw_bytes = Path(path).read_bytes()
+        data = json.loads(raw_bytes.decode('utf-8'))
+    except (OSError, ValueError) as exc:
+        return None, [f'could not read landings sidecar: {exc}']
+    if not isinstance(data, dict):
+        return None, ['landings sidecar must be a JSON object']
+    if type(data.get('schema_version')) is not int or data['schema_version'] != (
+        LANDINGS_SCHEMA_VERSION
+    ):
+        return None, [
+            f'unsupported landings sidecar schema_version {data.get("schema_version")!r} '
+            f'(expected {LANDINGS_SCHEMA_VERSION})'
+        ]
+    if data.get('kind') != LANDINGS_KIND:
+        return None, [
+            f'unexpected landings sidecar kind {data.get("kind")!r} (expected {LANDINGS_KIND!r})'
+        ]
+    if not isinstance(data.get('sets'), list):
+        return None, ['landings sidecar must contain a sets list']
+    warnings = []
+    if len(raw_bytes) > LANDINGS_MAX_BYTES:
+        warnings.append(
+            f'landings sidecar exceeds {LANDINGS_MAX_BYTES // 1024} KB size budget '
+            f'({len(raw_bytes)} bytes)'
+        )
+    return data, warnings
+
+
+def _find_landing_forbidden_keys(obj, path='$'):
+    found = []
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            subpath = f'{path}.{key}'
+            if key in LANDING_FORBIDDEN_KEYS:
+                found.append(subpath)
+            found.extend(_find_landing_forbidden_keys(value, subpath))
+    elif isinstance(obj, list):
+        for idx, value in enumerate(obj):
+            found.extend(_find_landing_forbidden_keys(value, f'{path}[{idx}]'))
+    return found
+
+
+def _check_landing_time(t_val, rally_source, max_ts, tag, warnings):
+    if not _is_finite_number(t_val) or t_val < 0:
+        warnings.append((f'rally {tag} landing time must be a finite number >= 0', tag))
+        return False
+    if max_ts is not None and t_val > max_ts + LANDING_SET_TAIL_SLACK_S:
+        warnings.append(
+            (f'rally {tag} landing time {t_val} exceeds set video range (max @t: {max_ts})', tag)
+        )
+        return False
+    times = rally_source.get('timestamps') or []
+    if (
+        len(times) == 1
+        and times[0].get('end') is not None
+        and _is_finite_number(times[0].get('start'))
+        and _is_finite_number(times[0].get('end'))
+    ):
+        start, end = float(times[0]['start']), float(times[0]['end'])
+        if t_val < start - LANDING_RALLY_PRE_SLACK_S or t_val > end + LANDING_RALLY_POST_SLACK_S:
+            warnings.append(
+                (f'rally {tag} landing time {t_val} is outside rally @t:{start}-{end} window', tag)
+            )
+            return False
+    return True
+
+
+def validate_landings_sidecar(replay, landings_doc, expected_match_file=None):
+    """Validate a ``.landings.json`` document against ``replay`` source sets (WARN only).
+
+    Checks rally indices against ``replay_set['source']['rallies']`` so pass-1
+    segmented logs whose sets are not yet replay-eligible still validate cleanly.
+
+    Returns:
+        tuple[dict[int, dict[int, dict]], list[tuple[str, str]]]:
+            ``(valid_by_set_and_rally, warnings)`` where each warning is
+            ``(message, token)``.
+    """
+    warnings = []
+    valid = {}
+    if not isinstance(landings_doc, dict):
+        return valid, [('landings sidecar must be a JSON object', '')]
+    if type(landings_doc.get('schema_version')) is not int or (
+        landings_doc['schema_version'] != LANDINGS_SCHEMA_VERSION
+    ):
+        return valid, [
+            (
+                f'unsupported landings sidecar schema_version '
+                f'{landings_doc.get("schema_version")!r} (expected {LANDINGS_SCHEMA_VERSION})',
+                '',
+            )
+        ]
+    if landings_doc.get('kind') != LANDINGS_KIND:
+        return valid, [
+            (
+                f'unexpected landings sidecar kind {landings_doc.get("kind")!r} '
+                f'(expected {LANDINGS_KIND!r})',
+                '',
+            )
+        ]
+    dataset = landings_doc.get('dataset')
+    if dataset is not None and (not isinstance(dataset, str) or not dataset.strip()):
+        warnings.append(('landings sidecar dataset must be a non-empty string', ''))
+    match_file = landings_doc.get('match_file')
+    if not isinstance(match_file, str) or not match_file.strip():
+        warnings.append(('landings sidecar match_file must be a non-empty string', ''))
+    elif expected_match_file is not None and match_file != expected_match_file:
+        warnings.append(
+            (
+                f'landings sidecar match_file {match_file!r} does not match '
+                f'log stem {expected_match_file!r}',
+                match_file,
+            )
+        )
+    sets = landings_doc.get('sets')
+    if not isinstance(sets, list):
+        return valid, warnings + [('landings sidecar must contain a sets list', '')]
+
+    replay_by_num = {s['number']: s for s in replay.get('sets', ())}
+    seen_sets = set()
+    for set_entry in sets:
+        if not isinstance(set_entry, dict):
+            warnings.append(('landings set entry must be an object', ''))
+            continue
+        set_index = set_entry.get('set_index')
+        if type(set_index) is not int or set_index < 1:
+            warnings.append((f'invalid set_index {set_index!r} in landings sidecar', ''))
+            continue
+        if set_index in seen_sets:
+            warnings.append(
+                (f'duplicate set_index {set_index} in landings sidecar', f's{set_index}')
+            )
+            continue
+        seen_sets.add(set_index)
+
+        replay_set = replay_by_num.get(set_index)
+        if replay_set is None:
+            warnings.append((f'set {set_index} not found in match log', f's{set_index}'))
+            continue
+
+        image_size = set_entry.get('image_size')
+        valid_image_size = None
+        if image_size is not None:
+            if _is_point2(image_size) and image_size[0] > 0 and image_size[1] > 0:
+                valid_image_size = (float(image_size[0]), float(image_size[1]))
+            else:
+                warnings.append(
+                    (f'set {set_index} has invalid image_size {image_size!r}', f's{set_index}')
+                )
+
+        cal_sha = set_entry.get('calibration_sha256')
+        if cal_sha is not None and (not isinstance(cal_sha, str) or not cal_sha.strip()):
+            warnings.append(
+                (f'set {set_index} has invalid calibration_sha256', f's{set_index}')
+            )
+
+        landings = set_entry.get('landings')
+        if not isinstance(landings, list):
+            warnings.append((f'set {set_index} landings must be a list', f's{set_index}'))
+            continue
+
+        source_rallies = (replay_set.get('source') or {}).get('rallies') or []
+        ts_ends = []
+        for sr in source_rallies:
+            for ts in sr.get('timestamps') or []:
+                end_v = ts.get('end') if ts.get('end') is not None else ts.get('start')
+                if _is_finite_number(end_v) and end_v >= 0:
+                    ts_ends.append(float(end_v))
+        max_ts = max(ts_ends) if ts_ends else None
+
+        seen_rallies = set()
+        valid_set = {}
+        for entry in landings:
+            if not isinstance(entry, dict):
+                warnings.append(('landings rally entry must be an object', f's{set_index}'))
+                continue
+            rally_index = entry.get('rally_index')
+            if type(rally_index) is not int or rally_index < 1:
+                warnings.append(
+                    (
+                        f'invalid rally_index {rally_index!r} in set {set_index}',
+                        f's{set_index}',
+                    )
+                )
+                continue
+            tag = f's{set_index}-r{rally_index}'
+            if rally_index in seen_rallies:
+                warnings.append((f'duplicate rally_index {rally_index} in set {set_index}', tag))
+                continue
+            seen_rallies.add(rally_index)
+            if rally_index > len(source_rallies):
+                warnings.append((f'rally {tag} not found in match log', tag))
+                continue
+            rally_source = source_rallies[rally_index - 1]
+
+            forbidden = _find_landing_forbidden_keys(entry, f'${tag}')
+            if forbidden:
+                warnings.append(
+                    (f'rally {tag} contains forbidden field(s): {", ".join(forbidden)}', tag)
+                )
+
+            kind = entry.get('kind')
+            if kind not in LANDING_KINDS:
+                warnings.append((f'rally {tag} has invalid landing kind {kind!r}', tag))
+                continue
+
+            entry_ok = True
+            t_val = entry.get('t')
+            image_px = entry.get('image_px')
+            court_xy = entry.get('court_xy_m')
+
+            if kind == 'floor':
+                if t_val is None:
+                    warnings.append((f'rally {tag} floor landing requires t', tag))
+                    entry_ok = False
+                else:
+                    _check_landing_time(t_val, rally_source, max_ts, tag, warnings)
+                if not _is_point2(image_px):
+                    warnings.append((f'rally {tag} floor landing requires image_px [u, v]', tag))
+                    entry_ok = False
+                else:
+                    u, v = float(image_px[0]), float(image_px[1])
+                    if valid_image_size is not None:
+                        w, h = valid_image_size
+                        if not (0.0 <= u <= w and 0.0 <= v <= h):
+                            warnings.append(
+                                (f'rally {tag} image_px {image_px!r} outside image_size', tag)
+                            )
+                    else:
+                        if u < 0.0 or v < 0.0:
+                            warnings.append(
+                                (f'rally {tag} image_px {image_px!r} has negative coordinate', tag)
+                            )
+                        warnings.append(
+                            (f'rally {tag} image_size missing for floor landing', tag)
+                        )
+                if court_xy is not None and not _is_point2(court_xy):
+                    warnings.append(
+                        (f'rally {tag} court_xy_m must be [x, y] or null', tag)
+                    )
+            else:
+                if image_px is not None:
+                    warnings.append(
+                        (f'rally {tag} {kind!r} landing must have image_px: null', tag)
+                    )
+                    entry_ok = False
+                if court_xy is not None:
+                    warnings.append(
+                        (f'rally {tag} {kind!r} landing must have court_xy_m: null', tag)
+                    )
+                    entry_ok = False
+                if t_val is not None:
+                    _check_landing_time(t_val, rally_source, max_ts, tag, warnings)
+
+            suggestion = entry.get('suggestion')
+            if suggestion is not None:
+                if not isinstance(suggestion, dict):
+                    warnings.append((f'rally {tag} suggestion must be an object or null', tag))
+                else:
+                    sug_t = suggestion.get('t')
+                    if not _is_finite_number(sug_t) or sug_t < 0:
+                        warnings.append(
+                            (f'rally {tag} suggestion.t must be a finite number >= 0', tag)
+                        )
+                    sug_px = suggestion.get('image_px')
+                    if sug_px is not None and not _is_point2(sug_px):
+                        warnings.append(
+                            (f'rally {tag} suggestion.image_px must be [u, v] or null', tag)
+                        )
+                    sug_xy = suggestion.get('court_xy_m')
+                    if sug_xy is not None and not _is_point2(sug_xy):
+                        warnings.append(
+                            (f'rally {tag} suggestion.court_xy_m must be [x, y] or null', tag)
+                        )
+
+            accepted = entry.get('accepted', False)
+            if not isinstance(accepted, bool):
+                warnings.append((f'rally {tag} accepted must be a boolean', tag))
+            elif accepted:
+                if suggestion is None:
+                    warnings.append(
+                        (f'rally {tag} accepted is true without a suggestion', tag)
+                    )
+                if kind != 'floor':
+                    warnings.append(
+                        (f'rally {tag} accepted is true for non-floor kind {kind!r}', tag)
+                    )
+
+            note = entry.get('note')
+            if note is not None and not isinstance(note, str):
+                warnings.append((f'rally {tag} note must be a string or null', tag))
+
+            if entry_ok:
+                valid_set[rally_index] = entry
+        if valid_set:
+            valid[set_index] = valid_set
+    return valid, warnings
 
 
 def touches_sidecar_path(txt_path):

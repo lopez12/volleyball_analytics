@@ -397,10 +397,256 @@
         sessionStorage.setItem('logger-assisted-phase', 'reload');
         location.reload();
     }
+    async function runLandingsTests(query) {
+        var seekCalls = [];
+        var ytPaused = false;
+        var ytTime = 28.5;
+        var origAppend = document.head.appendChild.bind(document.head);
+        document.head.appendChild = function (node) {
+            if (node && node.src === 'https://www.youtube.com/iframe_api') {
+                setTimeout(function () { if (window.onYouTubeIframeAPIReady) window.onYouTubeIframeAPIReady(); }, 0);
+                return node;
+            }
+            return origAppend(node);
+        };
+        window.YT = {
+            Player: function (id, opts) {
+                var api = {
+                    seekTo: function (s) { ytTime = s; seekCalls.push(Math.round(s * 1000) / 1000); },
+                    playVideo: function () { ytPaused = false; },
+                    pauseVideo: function () { ytPaused = true; },
+                    getCurrentTime: function () { return ytTime; },
+                    getDuration: function () { return 120; },
+                    getPlayerState: function () { return ytPaused ? 2 : 1; },
+                    setPlaybackRate: function () {},
+                    destroy: function () {}
+                };
+                setTimeout(function () { opts.events.onReady(); }, 0);
+                return api;
+            }
+        };
+        function checkLandingTouchTargets() {
+            assert(document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1,
+                'Landings mode overflows viewport (' + document.documentElement.scrollWidth +
+                ' > ' + document.documentElement.clientWidth + ')');
+            document.querySelectorAll('#analysis-video-bar button, #analysis-landing-panel button').forEach(function (btn) {
+                if (btn.hidden || btn.offsetParent === null) return;
+                var box = btn.getBoundingClientRect();
+                assert(box.width >= 44 && box.height >= 44,
+                    'Landing button below 44x44: ' + btn.textContent + ' ' + box.width + 'x' + box.height);
+            });
+        }
+        function importJson(text, name) {
+            var transfer = new DataTransfer();
+            transfer.items.add(new File([text], name || 'sug.json', {type: 'application/json'}));
+            var node = el('lg-import-suggestions');
+            node.files = transfer.files;
+            node.dispatchEvent(new Event('change'));
+        }
+        function stubAndLoadLocalVideo(name, width, height, duration) {
+            var transfer = new DataTransfer();
+            transfer.items.add(new File([''], name || 'set1.mp4', {type: 'video/mp4'}));
+            var node = el('lg-local-video-input');
+            node.files = transfer.files;
+            node.dispatchEvent(new Event('change'));
+            var vid = el('lg-local-video');
+            assert(vid, 'Local <video> element did not mount');
+            var simTime = 12.0;
+            var simPaused = true;
+            Object.defineProperty(vid, 'videoWidth', { configurable: true, get: function () { return width; } });
+            Object.defineProperty(vid, 'videoHeight', { configurable: true, get: function () { return height; } });
+            Object.defineProperty(vid, 'duration', { configurable: true, get: function () { return duration; } });
+            Object.defineProperty(vid, 'paused', { configurable: true, get: function () { return simPaused; } });
+            Object.defineProperty(vid, 'currentTime', {
+                configurable: true,
+                get: function () { return simTime; },
+                set: function (v) { simTime = v; }
+            });
+            vid.play = function () { simPaused = false; vid.dispatchEvent(new Event('play')); return Promise.resolve(); };
+            vid.pause = function () { simPaused = true; vid.dispatchEvent(new Event('pause')); };
+            vid.dispatchEvent(new Event('loadedmetadata'));
+            return {
+                el: vid,
+                getTime: function () { return simTime; },
+                setTime: function (v) { simTime = v; vid.dispatchEvent(new Event('seeked')); },
+                isPaused: function () { return simPaused; }
+            };
+        }
+
+        if (sessionStorage.getItem('logger-landings-phase') === 'reload') {
+            sessionStorage.removeItem('logger-landings-phase');
+            await waitFor(function () {
+                location.hash = '#review';
+                window.dispatchEvent(new Event('hashchange'));
+                return !el('review-export-landings').hidden;
+            }, 'landings reload restore');
+            var txtOut = el('review-log').textContent;
+            assert(!txtOut.includes('va-landings') && !txtOut.includes('image_px') && !txtOut.includes('court_xy_m'),
+                '.txt export leaked landing metadata');
+            var captured = {};
+            var origCreate = URL.createObjectURL;
+            var origClick = HTMLAnchorElement.prototype.click;
+            var lastName = '';
+            URL.createObjectURL = function (blob) {
+                var r = new FileReader();
+                r.onload = function () { captured[lastName] = String(r.result || ''); };
+                r.readAsText(blob);
+                return 'blob:test';
+            };
+            HTMLAnchorElement.prototype.click = function () { lastName = this.download || ''; };
+            el('review-export-landings').click();
+            await waitFor(function () { return !!captured['01_rival.landings.json']; }, 'landings blob');
+            URL.createObjectURL = origCreate;
+            HTMLAnchorElement.prototype.click = origClick;
+            var pre = document.createElement('pre');
+            pre.id = 'landings-export-json';
+            pre.textContent = captured['01_rival.landings.json'];
+            document.body.append(pre);
+            finish('PASS');
+            return;
+        }
+
+        el('home-new').click();
+        location.hash = '#setup';
+        input('#setup-dataset', 'test/test');
+        input('#setup-opponent', 'Rival');
+        input('#setup-order', '01');
+        input('.lg-set__score-v', '2');
+        input('.lg-set__score-r', '1');
+        el('setup-start').click();
+        analysisScreen();
+
+        var pass1 = '@set: 2-1\n@youtube: https://youtu.be/abcdefghijk\n@won @t:10-18\n@lost @t:25-32\n@won @t:40-48\n---\n@set: 1-1\n@youtube: https://youtu.be/abcdefghijk\n@won @t:10-16\n@lost @t:20-26';
+        var transfer = new DataTransfer();
+        transfer.items.add(new File([pass1], '01_rival.txt', {type: 'text/plain'}));
+        el('lg-import-file').files = transfer.files;
+        el('lg-import-file').dispatchEvent(new Event('change'));
+        await waitFor(function () { return document.querySelectorAll('#analysis-rallies .lg-rally').length === 3; }, 'landings pass1 import');
+
+        var fixtureText = await (await fetch('landings_fixture.json', {cache: 'no-store'})).text();
+        importJson(fixtureText, '01_rival.suggestions.json');
+        await waitFor(function () { return !el('analysis-va-strip').hidden && !el('analysis-landing-panel').hidden; }, 'landing panel visible');
+        // Resolve Set 1 rally 1's VA items? No — ignore suggestions for rally 1 only so advancing works cleanly!
+        document.querySelector('[data-va-action="ignore"]').click();
+
+        // Mount local <video> provider and verify 0.25x + ±1 frame stepping (buttons + keys).
+        var localVid = stubAndLoadLocalVideo('set1.mp4', 1920, 1080, 120);
+        assert(el('lg-local-video'), 'Local video did not stay mounted');
+        document.querySelector('[data-video-rate="0.25"]').click();
+        assert(Math.abs(localVid.el.playbackRate - 0.25) < 0.001, '0.25x playbackRate not applied');
+        localVid.setTime(15.0);
+        document.querySelector('[data-video-step="1"]').click();
+        assert(Math.abs(localVid.getTime() - (15.0 + 1 / 30)) < 0.001, 'Step +1 frame failed');
+        document.querySelector('[data-video-step="-1"]').click();
+        assert(Math.abs(localVid.getTime() - 15.0) < 0.001, 'Step -1 frame failed');
+        document.body.dispatchEvent(new KeyboardEvent('keydown', {key: '.', bubbles: true, cancelable: true}));
+        assert(Math.abs(localVid.getTime() - (15.0 + 1 / 30)) < 0.001, 'Key . step failed');
+        document.body.dispatchEvent(new KeyboardEvent('keydown', {key: ',', bubbles: true, cancelable: true}));
+        assert(Math.abs(localVid.getTime() - 15.0) < 0.001, 'Key , step failed');
+        checkLandingTouchTargets();
+
+        // Rally 1: accept suggestion (preserves suggestion, marks accepted: true, shows zone).
+        assert(el('analysis-landing-panel').textContent.includes('Sugerencia:'), 'Missing suggestion bar');
+        assert(el('analysis-landing-panel').textContent.includes('Zona'), 'Missing display-only zone');
+        document.querySelector('[data-landing-action="accept-suggestion"]').click();
+        assert(el('analysis-landing-panel').textContent.includes('aceptada'), 'Accept suggestion not reflected');
+        assert(document.querySelector('#analysis-video-overlay svg circle'), 'Accepted pin not rendered');
+
+        // Advance to rally 2 (local video active); click overlay at center of content box.
+        el('replay-next').click();
+        await waitFor(function () { return document.querySelector('.lg-replay__pos').textContent.includes('Rally 2 / 3'); }, 'landings rally 2');
+        document.querySelector('[data-va-action="ignore"]').click();
+        localVid.setTime(29.2);
+        document.querySelector('[data-landing-action="toggle-pick"]').click();
+        var overlay = el('analysis-video-overlay');
+        assert(overlay.classList.contains('is-picking'), 'Overlay did not enter picking mode');
+        var oRect = overlay.getBoundingClientRect();
+        overlay.dispatchEvent(new MouseEvent('click', {
+            bubbles: true,
+            clientX: oRect.left + oRect.width / 2,
+            clientY: oRect.top + oRect.height / 2
+        }));
+        assert(!overlay.classList.contains('is-picking'), 'Overlay stayed in picking mode after click');
+        assert(el('analysis-landing-panel').textContent.includes('Piso') &&
+            el('analysis-landing-panel').textContent.includes('cancha:'), 'Missing projected floor readout');
+
+        // Test YouTube-only fallback: remove local video, remount YT player, pick rally 2 again?
+        // Actually check YT fallback cleanly on rally 2 after toggling pick mode, leaving court_xy_m projected.
+        document.querySelector('[data-video-action="clear-local"]').click();
+        await waitFor(function () {
+            return !!el('lg-yt-player') &&
+                !document.querySelector('[data-landing-action="toggle-pick"]').disabled &&
+                document.querySelector('[data-landing-action="sync-time"]') &&
+                !document.querySelector('[data-landing-action="sync-time"]').disabled;
+        }, 'YT remount and ready after clearing local video');
+        ytTime = 28.5;
+        document.querySelector('[data-landing-action="toggle-pick"]').click();
+        assert(el('analysis-landing-panel').textContent.includes('Modo YouTube'), 'Missing YouTube overlay hint');
+        oRect = el('analysis-video-overlay').getBoundingClientRect();
+        el('analysis-video-overlay').dispatchEvent(new MouseEvent('click', {
+            bubbles: true,
+            clientX: oRect.left + oRect.width * 0.25,
+            clientY: oRect.top + oRect.height * 0.5
+        }));
+        assert(el('analysis-landing-panel').textContent.includes('t: 28.5 s'), 'YouTube overlay click did not capture YT time');
+
+        // Rally 3: mark net.
+        el('replay-next').click();
+        await waitFor(function () { return document.querySelector('.lg-replay__pos').textContent.includes('Rally 3 / 3'); }, 'landings rally 3');
+        document.querySelector('[data-va-action="ignore"]').click();
+        document.querySelector('[data-landing-kind="net"]').click();
+        assert(el('analysis-landing-panel').textContent.includes('Red'), 'Net landing not marked');
+
+        // Set 2 Rally 1: mark not_visible with note; leave Set 2 Rally 2 unlabeled.
+        document.querySelector('[data-set="1"]').click();
+        await waitFor(function () { return document.querySelectorAll('#analysis-rallies .lg-rally').length === 2; }, 'set 2');
+        el('replay-start').click();
+        await waitFor(function () { return document.querySelector('.lg-replay__pos').textContent.includes('Rally 1 / 2'); }, 'set 2 rally 1');
+        document.querySelector('[data-va-action="ignore"]').click();
+        document.querySelector('[data-landing-kind="not_visible"]').click();
+        var noteEl = el('landing-note');
+        noteEl.value = 'detrás de jugadoras';
+        noteEl.dispatchEvent(new Event('change', {bubbles: true}));
+
+        // Switch back to Set 1 for mobile/dark layout checks.
+        document.querySelector('[data-set="0"]').click();
+        await waitFor(function () { return document.querySelectorAll('#analysis-rallies .lg-rally').length === 3; }, 'back to set 1');
+        checkLandingTouchTargets();
+
+        if (query.get('layout') === '1' || window.parent !== window || query.get('theme') === 'dark') {
+            finish('PASS');
+            return;
+        }
+
+        // Wait for IndexedDB write before reload.
+        var persisted = false;
+        await waitFor(function () {
+            records().then(function (list) {
+                persisted = list.some(function (d) {
+                    return d.analysis &&
+                        d.analysis.sets[0].rallies[0].landing &&
+                        d.analysis.sets[0].rallies[0].landing.accepted === true &&
+                        d.analysis.sets[0].rallies[1].landing &&
+                        d.analysis.sets[0].rallies[1].landing.kind === 'floor' &&
+                        d.analysis.sets[0].rallies[2].landing &&
+                        d.analysis.sets[0].rallies[2].landing.kind === 'net' &&
+                        d.analysis.sets[1].rallies[0].landing &&
+                        d.analysis.sets[1].rallies[0].landing.note === 'detrás de jugadoras';
+                });
+            });
+            return persisted;
+        }, 'landings IndexedDB save');
+        sessionStorage.setItem('logger-landings-phase', 'reload');
+        location.reload();
+    }
     window.addEventListener('DOMContentLoaded', function () {
         var query = new URLSearchParams(location.search);
         if (query.has('theme')) document.documentElement.dataset.theme = query.get('theme');
         waitFor(function () { return document.querySelector('.lg-set__start-v'); }, 'initial render').then(async function () {
+            if (query.has('landings')) {
+                await runLandingsTests(query);
+                return;
+            }
             if (query.has('assisted')) {
                 await runAssistedTests(query);
                 return;
@@ -523,6 +769,6 @@
             }, 'IndexedDB save');
             sessionStorage.setItem('logger-start-phase', 'reload');
             location.reload();
-        }).catch(function (error) { finish('FAIL: ' + error.message); });
+        }).catch(function (error) { finish('FAIL: ' + (error.stack || error.message)); });
     });
 }());
