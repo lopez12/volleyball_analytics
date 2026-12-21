@@ -609,8 +609,8 @@ def validate_landings_sidecar(replay, landings_doc, expected_match_file=None):
                 if t_val is None:
                     warnings.append((f'rally {tag} floor landing requires t', tag))
                     entry_ok = False
-                else:
-                    _check_landing_time(t_val, rally_source, max_ts, tag, warnings)
+                elif not _check_landing_time(t_val, rally_source, max_ts, tag, warnings):
+                    entry_ok = False
                 if not _is_point2(image_px):
                     warnings.append((f'rally {tag} floor landing requires image_px [u, v]', tag))
                     entry_ok = False
@@ -622,14 +622,17 @@ def validate_landings_sidecar(replay, landings_doc, expected_match_file=None):
                             warnings.append(
                                 (f'rally {tag} image_px {image_px!r} outside image_size', tag)
                             )
+                            entry_ok = False
                     else:
                         if u < 0.0 or v < 0.0:
                             warnings.append(
                                 (f'rally {tag} image_px {image_px!r} has negative coordinate', tag)
                             )
+                            entry_ok = False
                         warnings.append((f'rally {tag} image_size missing for floor landing', tag))
                 if court_xy is not None and not _is_point2(court_xy):
                     warnings.append((f'rally {tag} court_xy_m must be [x, y] or null', tag))
+                    entry_ok = False
             else:
                 if image_px is not None:
                     warnings.append((f'rally {tag} {kind!r} landing must have image_px: null', tag))
@@ -639,8 +642,10 @@ def validate_landings_sidecar(replay, landings_doc, expected_match_file=None):
                         (f'rally {tag} {kind!r} landing must have court_xy_m: null', tag)
                     )
                     entry_ok = False
-                if t_val is not None:
-                    _check_landing_time(t_val, rally_source, max_ts, tag, warnings)
+                if t_val is not None and not _check_landing_time(
+                    t_val, rally_source, max_ts, tag, warnings
+                ):
+                    entry_ok = False
 
             suggestion = entry.get('suggestion')
             if suggestion is not None:
@@ -673,6 +678,29 @@ def validate_landings_sidecar(replay, landings_doc, expected_match_file=None):
                     warnings.append(
                         (f'rally {tag} accepted is true for non-floor kind {kind!r}', tag)
                     )
+                elif isinstance(suggestion, dict):
+                    sug_t = suggestion.get('t')
+                    if (
+                        _is_finite_number(t_val)
+                        and _is_finite_number(sug_t)
+                        and abs(float(t_val) - float(sug_t)) > 0.002
+                    ):
+                        warnings.append(
+                            (f'rally {tag} accepted is true but t differs from suggestion', tag)
+                        )
+                    sug_px = suggestion.get('image_px')
+                    if _is_point2(image_px) and _is_point2(sug_px):
+                        if (
+                            abs(float(image_px[0]) - float(sug_px[0])) > 0.2
+                            or abs(float(image_px[1]) - float(sug_px[1])) > 0.2
+                        ):
+                            warnings.append(
+                                (
+                                    f'rally {tag} accepted is true but image_px differs '
+                                    'from suggestion',
+                                    tag,
+                                )
+                            )
 
             note = entry.get('note')
             if note is not None and not isinstance(note, str):

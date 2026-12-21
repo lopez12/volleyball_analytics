@@ -670,6 +670,17 @@
   pointer-events: none;
 }
 
+.lg-pin--suggestion {
+  fill: none;
+  stroke: var(--warning);
+}
+
+.lg-pin--human {
+  fill: var(--success);
+  fill-opacity: 0.72;
+  stroke: var(--card-bg);
+}
+
 .lg-video-bar {
   display: flex;
   flex-wrap: wrap;

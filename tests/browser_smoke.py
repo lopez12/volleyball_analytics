@@ -797,6 +797,7 @@ window.addEventListener('load', function () {
             'court_xy_m': [4.5, 12.0],
         }
         land_sug['sets'][0]['rallies'][1]['landing_suggestion'] = None
+        land_sug['sets'][1]['t_offset_s'] = 2.0
         (root / 'logger' / 'landings_fixture.json').write_text(
             json.dumps(land_sug), encoding='utf-8'
         )

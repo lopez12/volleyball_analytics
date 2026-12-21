@@ -237,6 +237,66 @@ class LandingsValidationTests(unittest.TestCase):
         self.assertTrue(any('exceeds set video range' in m for m in msgs), msgs)
         self.assertTrue(any('without a suggestion' in m for m in msgs), msgs)
 
+    def test_warned_floor_entry_excluded_from_valid(self):
+        doc = _valid_doc()
+        doc['sets'][0]['landings'] = [
+            {
+                'rally_index': 1,
+                'kind': 'floor',
+                't': 500.0,
+                'image_px': [5000.0, 2000.0],
+                'court_xy_m': [1.0, 'a'],
+                'suggestion': None,
+                'accepted': False,
+                'note': '',
+            }
+        ]
+        valid, warnings = analytics.validate_landings_sidecar(
+            _pass1_replay(), doc, expected_match_file='01_rival'
+        )
+        self.assertEqual(len(warnings), 3, warnings)
+        self.assertEqual(valid, {})
+
+    def test_accepted_must_match_suggestion_within_rounding(self):
+        doc = _valid_doc()
+        doc['sets'][0]['landings'] = [
+            {
+                'rally_index': 1,
+                'kind': 'floor',
+                't': 15.101,
+                'image_px': [790.3, 648.0],
+                'court_xy_m': [4.5, 15.1],
+                'suggestion': {
+                    't': 15.1,
+                    'image_px': [790.2, 648.1],
+                    'court_xy_m': [4.5, 15.1],
+                },
+                'accepted': True,
+                'note': '',
+            },
+            {
+                'rally_index': 2,
+                'kind': 'floor',
+                't': 29.5,
+                'image_px': [810.0, 660.0],
+                'court_xy_m': [4.5, 15.1],
+                'suggestion': {
+                    't': 29.0,
+                    'image_px': [790.0, 648.0],
+                    'court_xy_m': [4.5, 15.1],
+                },
+                'accepted': True,
+                'note': '',
+            },
+        ]
+        _, warnings = analytics.validate_landings_sidecar(
+            _pass1_replay(), doc, expected_match_file='01_rival'
+        )
+        msgs = [m for m, _ in warnings]
+        self.assertEqual(len(msgs), 2, msgs)
+        self.assertTrue(any('t differs from suggestion' in m for m in msgs), msgs)
+        self.assertTrue(any('image_px differs from suggestion' in m for m in msgs), msgs)
+
     def test_validate_logs_r13_warn_only_budget_and_orphans(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

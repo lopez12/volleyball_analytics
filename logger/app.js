@@ -570,8 +570,9 @@
       if (!this.isReady()) return null;
       try {
         if (video.provider === 'local') {
-          var t = video.el.currentTime;
-          return (typeof t === 'number' && isFinite(t) && t >= 0) ? t : null;
+          var raw = video.el.currentTime;
+          if (typeof raw !== 'number' || !isFinite(raw) || raw < 0) return null;
+          return Math.max(0, raw - getSetTimeOffset(currentSet()));
         }
         return video.player.getCurrentTime();
       } catch (e) { return null; }
@@ -581,7 +582,9 @@
       try {
         if (video.provider === 'local') {
           var d = video.el.duration;
-          return (typeof d === 'number' && isFinite(d) && d > 0) ? d : null;
+          if (typeof d !== 'number' || !isFinite(d) || d <= 0) return null;
+          var adj = d - getSetTimeOffset(currentSet());
+          return adj > 0 ? adj : null;
         }
         if (typeof video.player.getDuration === 'function') {
           var yd = video.player.getDuration();
@@ -592,12 +595,20 @@
     },
     seekTo: function (seconds) {
       if (!this.isReady() || typeof seconds !== 'number' || !isFinite(seconds)) return;
-      var target = Math.max(0, seconds);
-      var dur = this.getDuration();
-      if (dur != null && target > dur) target = dur;
       try {
-        if (video.provider === 'local') video.el.currentTime = target;
-        else video.player.seekTo(target, true);
+        if (video.provider === 'local') {
+          var localTarget = Math.max(0, seconds + getSetTimeOffset(currentSet()));
+          var rawDur = video.el.duration;
+          if (typeof rawDur === 'number' && isFinite(rawDur) && rawDur > 0 && localTarget > rawDur) {
+            localTarget = rawDur;
+          }
+          video.el.currentTime = localTarget;
+        } else {
+          var target = Math.max(0, seconds);
+          var dur = this.getDuration();
+          if (dur != null && target > dur) target = dur;
+          video.player.seekTo(target, true);
+        }
       } catch (e) {}
       updateVideoReadout();
     },
@@ -650,10 +661,26 @@
     stepFrames: function (deltaFrames, fps) {
       if (!this.isReady()) return;
       this.pause();
+      var effFps = (typeof fps === 'number' && isFinite(fps) && fps > 0) ? fps : DEFAULT_VIDEO_FPS;
+      if (video.provider === 'local') {
+        var rawCur = video.el.currentTime;
+        if (typeof rawCur !== 'number' || !isFinite(rawCur)) return;
+        var lIdx = Math.floor(rawCur * effFps + 1e-6);
+        var lTargetIdx = lIdx + deltaFrames;
+        var localNext = lTargetIdx < 0 ? 0 : (lTargetIdx + 0.5) / effFps;
+        var rawDur = video.el.duration;
+        if (typeof rawDur === 'number' && isFinite(rawDur) && rawDur > 0 && localNext > rawDur) {
+          localNext = rawDur;
+        }
+        try { video.el.currentTime = localNext; } catch (e) {}
+        updateVideoReadout();
+        return;
+      }
       var cur = this.getCurrentTime();
       if (typeof cur !== 'number' || !isFinite(cur)) return;
-      var effFps = (typeof fps === 'number' && isFinite(fps) && fps > 0) ? fps : DEFAULT_VIDEO_FPS;
-      var next = Math.max(0, Math.round((cur + deltaFrames / effFps) * 10000) / 10000);
+      var idx = Math.floor(cur * effFps + 1e-6);
+      var targetIdx = idx + deltaFrames;
+      var next = targetIdx < 0 ? 0 : (targetIdx + 0.5) / effFps;
       var dur = this.getDuration();
       if (dur != null && next > dur) next = dur;
       this.seekTo(next);
@@ -1402,6 +1429,22 @@
     return (set && set.vaSet && isPosFinite(set.vaSet.fps)) ? set.vaSet.fps : DEFAULT_VIDEO_FPS;
   }
 
+  function getSetTimeOffset(set) {
+    return (set && set.vaSet && vaIsFiniteNum(set.vaSet.t_offset_s)) ? set.vaSet.t_offset_s : 0;
+  }
+
+  function getSetAspectMismatch(set, setIdx) {
+    var local = localVideos[setIdx];
+    var cal = set && set.vaSet && isValidImageSize(set.vaSet.image_size) ? set.vaSet.image_size : null;
+    if (!cal || !local || !(local.width > 0 && local.height > 0)) return null;
+    var calAspect = cal[0] / cal[1];
+    var localAspect = local.width / local.height;
+    if (Math.abs(localAspect - calAspect) / calAspect > 0.01) {
+      return { local: [local.width, local.height], cal: [cal[0], cal[1]] };
+    }
+    return null;
+  }
+
   function getSetImageSizeInfo(set, setIdx) {
     if (set && set.vaSet && isValidImageSize(set.vaSet.image_size)) {
       return { size: [set.vaSet.image_size[0], set.vaSet.image_size[1]], source: 'calibration' };
@@ -1457,22 +1500,25 @@
   }
 
   // Map a click event to [u, v] in image pixel coordinates respecting object-fit: contain.
-  function overlayClientToImagePx(overlayEl, clientX, clientY, imageSize) {
+  // When local video dimensions differ from calibration image_size, letterboxing follows
+  // displaySize while output pixels map into imageSize.
+  function overlayClientToImagePx(overlayEl, clientX, clientY, imageSize, displaySize) {
     if (!overlayEl || !isValidImageSize(imageSize)) return null;
     var rect = overlayEl.getBoundingClientRect();
     if (!rect || rect.width <= 0 || rect.height <= 0) return null;
     var imgW = imageSize[0], imgH = imageSize[1];
-    var imgAspect = imgW / imgH;
+    var disp = isValidImageSize(displaySize) ? displaySize : imageSize;
+    var dispAspect = disp[0] / disp[1];
     var boxAspect = rect.width / rect.height;
     var contentW, contentH, offsetX, offsetY;
-    if (boxAspect > imgAspect) {
+    if (boxAspect > dispAspect) {
       contentH = rect.height;
-      contentW = contentH * imgAspect;
+      contentW = contentH * dispAspect;
       offsetX = (rect.width - contentW) / 2;
       offsetY = 0;
     } else {
       contentW = rect.width;
-      contentH = contentW / imgAspect;
+      contentH = contentW / dispAspect;
       offsetX = 0;
       offsetY = (rect.height - contentH) / 2;
     }
@@ -1591,15 +1637,16 @@
     var sug = activeSuggestion();
     if (sug && isValidPoint2(sug.image_px)) {
       shapes.push(
-        '<circle cx="' + sug.image_px[0] + '" cy="' + sug.image_px[1] + '" r="' + (r + stroke) +
-        '" fill="none" stroke="#f59e0b" stroke-width="' + stroke + '" stroke-dasharray="' + (stroke * 2) + ' ' + stroke + '"/>'
+        '<circle class="lg-pin lg-pin--suggestion" cx="' + sug.image_px[0] +
+        '" cy="' + sug.image_px[1] + '" r="' + (r + stroke) +
+        '" stroke-width="' + stroke + '" stroke-dasharray="' + (stroke * 2) + ' ' + stroke + '"/>'
       );
     }
     var land = activeLanding();
     if (land && land.kind === 'floor' && isValidPoint2(land.image_px)) {
       shapes.push(
-        '<circle cx="' + land.image_px[0] + '" cy="' + land.image_px[1] + '" r="' + r +
-        '" fill="#22c55e" fill-opacity="0.7" stroke="#ffffff" stroke-width="' + stroke + '"/>'
+        '<circle class="lg-pin lg-pin--human" cx="' + land.image_px[0] +
+        '" cy="' + land.image_px[1] + '" r="' + r + '" stroke-width="' + stroke + '"/>'
       );
     }
     if (!shapes.length) {
@@ -1662,6 +1709,8 @@
         '</div>';
     }
 
+    var imgInfo = getSetImageSizeInfo(set, analysis.currentSet);
+    var canPick = videoActive() && imgInfo.source !== 'fallback';
     var pickActive = landingPickMode ? ' is-active' : '';
     var isYt = videoController.getProvider() === 'youtube';
     var hintHtml = '';
@@ -1672,6 +1721,17 @@
           : 'Haz clic en el punto del piso donde toca el balón.') +
         '</p>';
     }
+    var sizeWarnHtml = '';
+    if (videoActive() && imgInfo.source === 'fallback') {
+      sizeWarnHtml = '<p class="lg-landing-panel__warn">Carga un video local o importa sugerencias con image_size para marcar puntos en el video.</p>';
+    } else {
+      var mismatch = getSetAspectMismatch(set, analysis.currentSet);
+      if (mismatch) {
+        sizeWarnHtml = '<p class="lg-landing-panel__warn">Aviso: la proporción del video local (' +
+          mismatch.local[0] + '×' + mismatch.local[1] + ') difiere de la calibración (' +
+          mismatch.cal[0] + '×' + mismatch.cal[1] + ').</p>';
+      }
+    }
     var pauseYtBtn = (landingPickMode && isYt)
       ? '<button type="button" class="lg-btn-ghost lg-landing-btn" data-landing-action="pause-video">⏸ Pausar aquí</button>'
       : '';
@@ -1679,7 +1739,7 @@
     var kindBtns =
       '<button type="button" class="lg-btn-ghost lg-landing-btn' + pickActive +
         '" data-landing-action="toggle-pick" aria-pressed="' + (landingPickMode ? 'true' : 'false') +
-        '"' + (videoActive() ? '' : ' disabled') + '>📍 Marcar en video</button>' +
+        '"' + (canPick ? '' : ' disabled') + '>📍 Marcar en video</button>' +
       pauseYtBtn +
       '<button type="button" class="lg-btn-ghost lg-landing-btn' + ((land && land.kind === 'net') ? ' is-active' : '') +
         '" data-landing-kind="net">🕸 Red</button>' +
@@ -1732,7 +1792,7 @@
       '</div>' +
       sugHtml +
       '<div class="lg-landing-panel__controls">' + kindBtns + '</div>' +
-      hintHtml + detailHtml + errHtml;
+      sizeWarnHtml + hintHtml + detailHtml + errHtml;
   }
 
   function handleLocalVideoFile(file) {
@@ -1894,7 +1954,15 @@
     }
     var set = currentSet();
     var imgInfo = getSetImageSizeInfo(set, analysis.currentSet);
-    var px = overlayClientToImagePx(overlay, e.clientX, e.clientY, imgInfo.size);
+    if (imgInfo.source === 'fallback') {
+      landingError = 'Carga un video local o importa sugerencias con image_size antes de marcar en el video.';
+      landingPickMode = false;
+      renderVideoOverlay();
+      renderLandingPanel();
+      return;
+    }
+    var dispSize = videoController.getIntrinsicSize() || imgInfo.size;
+    var px = overlayClientToImagePx(overlay, e.clientX, e.clientY, imgInfo.size, dispSize);
     if (!px) {
       landingError = 'Haz clic dentro de la imagen del video (no en las barras laterales).';
       renderLandingPanel();
@@ -1931,11 +1999,9 @@
     var outSets = [];
     analysis.sets.forEach(function (set, si) {
       var landings = [];
-      var hasFloor = false;
       (set.rallies || []).forEach(function (r, ri) {
         if (!r || !r.landing || LANDING_KINDS.indexOf(r.landing.kind) === -1) return;
         var l = copyLanding(r.landing);
-        if (l.kind === 'floor') hasFloor = true;
         landings.push({
           rally_index: ri + 1,
           kind: l.kind,
@@ -1949,7 +2015,7 @@
       });
       if (!landings.length) return;
       var imgInfo = getSetImageSizeInfo(set, si);
-      var exportImgSize = (imgInfo.source !== 'fallback' || hasFloor) ? imgInfo.size : null;
+      var exportImgSize = imgInfo.source !== 'fallback' ? imgInfo.size : null;
       var calSha = (set.vaSet && typeof set.vaSet.calibration_sha256 === 'string' &&
                     set.vaSet.calibration_sha256) ? set.vaSet.calibration_sha256 : null;
       outSets.push({
@@ -2923,11 +2989,13 @@
           return;
         }
         var setCal = null;
-        if (isValidImageSize(sEntry.image_size) || isPosFinite(sEntry.fps) ||
+        if (vaIsFiniteNum(sEntry.t_offset_s) || isValidImageSize(sEntry.image_size) ||
+            isPosFinite(sEntry.fps) ||
             sEntry.own_side === 'near' || sEntry.own_side === 'far' ||
             (typeof sEntry.calibration_sha256 === 'string' && sEntry.calibration_sha256) ||
             isValidHomography(sEntry.floor_homography)) {
           setCal = {
+            t_offset_s: vaIsFiniteNum(sEntry.t_offset_s) ? sEntry.t_offset_s : 0,
             image_size: isValidImageSize(sEntry.image_size) ? sEntry.image_size.slice() : null,
             fps: isPosFinite(sEntry.fps) ? sEntry.fps : null,
             own_side: (sEntry.own_side === 'near' || sEntry.own_side === 'far') ? sEntry.own_side : null,

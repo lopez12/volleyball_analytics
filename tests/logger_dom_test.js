@@ -529,20 +529,23 @@
         // Resolve Set 1 rally 1's VA items? No — ignore suggestions for rally 1 only so advancing works cleanly!
         document.querySelector('[data-va-action="ignore"]').click();
 
-        // Mount local <video> provider and verify 0.25x + ±1 frame stepping (buttons + keys).
+        // Mount local <video> provider and verify 0.25x + frame-centre stepping (buttons + keys).
         var localVid = stubAndLoadLocalVideo('set1.mp4', 1920, 1080, 120);
         assert(el('lg-local-video'), 'Local video did not stay mounted');
         document.querySelector('[data-video-rate="0.25"]').click();
         assert(Math.abs(localVid.el.playbackRate - 0.25) < 0.001, '0.25x playbackRate not applied');
-        localVid.setTime(15.0);
+        localVid.setTime(0.0);
         document.querySelector('[data-video-step="1"]').click();
-        assert(Math.abs(localVid.getTime() - (15.0 + 1 / 30)) < 0.001, 'Step +1 frame failed');
+        assert(Math.abs(localVid.getTime() - (1.5 / 30)) < 1e-4, 'Step +1 frame from 0 failed: ' + localVid.getTime());
+        document.querySelector('[data-video-step="1"]').click();
+        assert(Math.abs(localVid.getTime() - (2.5 / 30)) < 1e-4, 'Step +1 frame (2nd) failed: ' + localVid.getTime());
         document.querySelector('[data-video-step="-1"]').click();
-        assert(Math.abs(localVid.getTime() - 15.0) < 0.001, 'Step -1 frame failed');
+        assert(Math.abs(localVid.getTime() - (1.5 / 30)) < 1e-4, 'Step -1 frame failed: ' + localVid.getTime());
+        localVid.setTime(15.0);
         document.body.dispatchEvent(new KeyboardEvent('keydown', {key: '.', bubbles: true, cancelable: true}));
-        assert(Math.abs(localVid.getTime() - (15.0 + 1 / 30)) < 0.001, 'Key . step failed');
+        assert(Math.abs(localVid.getTime() - (451.5 / 30)) < 1e-4, 'Key . step failed: ' + localVid.getTime());
         document.body.dispatchEvent(new KeyboardEvent('keydown', {key: ',', bubbles: true, cancelable: true}));
-        assert(Math.abs(localVid.getTime() - 15.0) < 0.001, 'Key , step failed');
+        assert(Math.abs(localVid.getTime() - (450.5 / 30)) < 1e-4, 'Key , step failed: ' + localVid.getTime());
         checkLandingTouchTargets();
 
         // Rally 1: accept suggestion (preserves suggestion, marks accepted: true, shows zone).
@@ -550,7 +553,7 @@
         assert(el('analysis-landing-panel').textContent.includes('Zona'), 'Missing display-only zone');
         document.querySelector('[data-landing-action="accept-suggestion"]').click();
         assert(el('analysis-landing-panel').textContent.includes('aceptada'), 'Accept suggestion not reflected');
-        assert(document.querySelector('#analysis-video-overlay svg circle'), 'Accepted pin not rendered');
+        assert(document.querySelector('#analysis-video-overlay svg circle.lg-pin--human'), 'Accepted themed pin not rendered');
 
         // Advance to rally 2 (local video active); click overlay at center of content box.
         el('replay-next').click();
@@ -597,12 +600,23 @@
         document.querySelector('[data-landing-kind="net"]').click();
         assert(el('analysis-landing-panel').textContent.includes('Red'), 'Net landing not marked');
 
-        // Set 2 Rally 1: mark not_visible with note; leave Set 2 Rally 2 unlabeled.
+        // Set 2 Rally 1: fallback image_size disables picking; check t_offset_s=2.0 on local video.
         document.querySelector('[data-set="1"]').click();
         await waitFor(function () { return document.querySelectorAll('#analysis-rallies .lg-rally').length === 2; }, 'set 2');
         el('replay-start').click();
         await waitFor(function () { return document.querySelector('.lg-replay__pos').textContent.includes('Rally 1 / 2'); }, 'set 2 rally 1');
         document.querySelector('[data-va-action="ignore"]').click();
+        assert(document.querySelector('[data-landing-action="toggle-pick"]').disabled,
+            'Marcar en video should be disabled on fallback image_size');
+        assert(el('analysis-landing-panel').textContent.includes('image_size'),
+            'Missing fallback image_size warning');
+        var set2Vid = stubAndLoadLocalVideo('set2.mp4', 1280, 720, 120);
+        // onReady seeks to rally 1 start (10.0) + t_offset_s (2.0) = 12.0 on raw local clock.
+        assert(Math.abs(set2Vid.getTime() - 12.0) < 0.01,
+            'Local seek did not apply t_offset_s=2.0: ' + set2Vid.getTime());
+        assert(el('video-time-readout').textContent.includes('0:10.00'),
+            'Local time readout did not subtract t_offset_s=2.0: ' + el('video-time-readout').textContent);
+        document.querySelector('[data-video-action="clear-local"]').click();
         document.querySelector('[data-landing-kind="not_visible"]').click();
         var noteEl = el('landing-note');
         noteEl.value = 'detrás de jugadoras';
