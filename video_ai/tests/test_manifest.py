@@ -1,14 +1,17 @@
 import copy
 import json
+import os
 
 import pytest
 
 from analytics import parse_log
 from video_ai.common import ERROR, VIDEOS_DIR_ENV, WARN, read_json, write_json
+from video_ai.court import NET_HEIGHT_M
 from video_ai.manifest import (
     deciding_set_switch,
     init_manifest,
     load_manifest,
+    net_height,
     own_side_at,
     resolve_video,
     validate_manifest,
@@ -65,6 +68,65 @@ def _errors(data, base_dir, teams_dir, check_video=True):
 
 def test_valid_manifest_passes(manifest, tmp_path, teams_dir):
     assert validate_manifest(manifest, tmp_path, True, teams_dir) == []
+
+
+def test_camera_focal_and_net_height(manifest, tmp_path, teams_dir):
+    manifest['camera'] = {'focal_px': 1080, 'description': 'phone on a tripod'}
+    assert validate_manifest(manifest, tmp_path, True, teams_dir) == []
+    assert net_height(manifest) == 2.24
+    manifest['net_height_m'] = None
+    assert net_height(manifest) == NET_HEIGHT_M
+    manifest['net_height_m'] = 2.43
+    assert net_height(manifest) == 2.43
+
+
+@pytest.mark.parametrize(
+    ('focal', 'valid'),
+    [
+        (100, True),
+        (20000.0, True),
+        (99.9, False),
+        (20000.5, False),
+        (-1080, False),
+        (True, False),
+        ('1080', False),
+        (float('nan'), False),
+        (float('inf'), False),
+    ],
+)
+def test_camera_focal_must_be_a_number_within_bounds(manifest, tmp_path, teams_dir, focal, valid):
+    manifest['camera'] = {'focal_px': focal}
+    errors = _errors(manifest, tmp_path, teams_dir)
+    if valid:
+        assert errors == []
+    else:
+        [(where, message)] = errors
+        assert where == 'camera.focal_px' and 'between 100 and 20000' in message
+
+
+def test_camera_description_and_duplicate_keys(manifest, tmp_path, teams_dir):
+    manifest['camera'] = {'focal_px': 1080, 'description': 7}
+    assert _errors(manifest, tmp_path, teams_dir) == [('camera.description', 'expected text')]
+    manifest['camera'] = {'focal_px': 1080}
+    text = json.dumps(manifest).replace('"focal_px": 1080', '"focal_px": 1080, "focal_px": 1100')
+    path = tmp_path / 'manifest.json'
+    path.write_text(text, encoding='utf-8')
+    _, issues = load_manifest(path, teams_dir=teams_dir)
+    assert (ERROR, 'camera', 'duplicate key "focal_px"') in issues
+
+
+def test_write_json_replaces_a_file_only_when_complete(tmp_path, monkeypatch):
+    path = tmp_path / 'manifest.json'
+    write_json(path, {'schema_version': 1})
+
+    def interrupted(src, dst):
+        raise OSError('disk full')
+
+    monkeypatch.setattr(os, 'replace', interrupted)
+    with pytest.raises(OSError, match='disk full'):
+        write_json(path, {'schema_version': 2})
+    assert read_json(path) == {'schema_version': 1}
+    assert [p.name for p in tmp_path.iterdir()] == ['manifest.json']
 
 
 def _lineup_not_in_roster(m):
@@ -141,6 +203,18 @@ def _collinear_points(m):
     }
 
 
+def _camera_not_object(m):
+    m['camera'] = 1080
+
+
+def _focal_out_of_range(m):
+    m['camera'] = {'focal_px': 5}
+
+
+def _camera_unknown_key(m):
+    m['camera'] = {'focal_px': 1080, 'fov': 60}
+
+
 def _time_offset(m):
     m['sets'][0]['t_offset_s'] = 1.5
 
@@ -165,6 +239,9 @@ def _time_offset(m):
         (_empty_video, 'sets[0].video_file', 'a file name or null'),
         (_three_points, 'sets[0].court_calibration.points', 'at least 4'),
         (_collinear_points, 'sets[0].court_calibration.points', 'degenerate'),
+        (_camera_not_object, 'camera', 'expected an object'),
+        (_focal_out_of_range, 'camera.focal_px', 'focal length in pixels'),
+        (_camera_unknown_key, 'camera.fov', 'unknown key'),
         (_time_offset, 'sets[0].t_offset_s', 'not supported yet'),
     ],
 )

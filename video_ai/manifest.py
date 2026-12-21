@@ -20,6 +20,7 @@ import re
 from pathlib import Path
 
 from analytics import parse_log, youtube_video_id
+from video_ai.camera_model import MAX_FOCAL_PX, MIN_FOCAL_PX
 from video_ai.common import (
     ERROR,
     MANIFESTS_DIR,
@@ -31,13 +32,14 @@ from video_ai.common import (
     read_json,
     videos_dir,
 )
-from video_ai.court import MIN_POINTS, Court
+from video_ai.court import MIN_POINTS, NET_HEIGHT_M, Court
 
 SCHEMA_VERSION = 1
 SIDES = ('near', 'far')
 COURT_POSITIONS = ('1', '2', '3', '4', '5', '6')
 DECIDING_SET_SWITCH = 8
 CALIBRATION_WARN_PX = 8.0
+CAMERA_KEYS = ('focal_px', 'description')
 MIN_NAME_LETTERS = 2
 _HEX_COLOR = re.compile(r'^#[0-9a-fA-F]{6}$')
 _SCORE = re.compile(r'^\d+-\d+$')
@@ -139,6 +141,32 @@ def _check_calibration(calibration, where, issues):
                 f'points disagree with one plane by up to {worst:.1f} px; recheck them',
             )
         )
+
+
+def _check_camera(camera, issues):
+    """Optional ``camera`` object: ``focal_px`` (one value for the match) and a description."""
+    if camera is None:
+        return
+    if not isinstance(camera, dict):
+        issues.append((ERROR, 'camera', 'expected an object such as {"focal_px": 1080}'))
+        return
+    _duplicate_keys(camera, 'camera', issues)
+    for key in camera:
+        if key not in CAMERA_KEYS:
+            issues.append((ERROR, f'camera.{key}', f'unknown key (expected {CAMERA_KEYS})'))
+    focal = camera.get('focal_px')
+    if focal is not None and not (is_number(focal) and MIN_FOCAL_PX <= focal <= MAX_FOCAL_PX):
+        issues.append(
+            (
+                ERROR,
+                'camera.focal_px',
+                f'expected a focal length in pixels between {MIN_FOCAL_PX:g} and '
+                f'{MAX_FOCAL_PX:g} such as 1080, got {focal!r}',
+            )
+        )
+    description = camera.get('description')
+    if description is not None and not isinstance(description, str):
+        issues.append((ERROR, 'camera.description', 'expected text'))
 
 
 def _check_set(entry, where, roster, base_dir, check_video, issues):
@@ -313,6 +341,7 @@ def validate_manifest(data, base_dir, check_video=True, teams_dir=None):
     height = data.get('net_height_m')
     if height is not None and not (is_number(height) and 1.0 < height < 3.0):
         issues.append((ERROR, 'net_height_m', f'expected meters such as 2.24, got {height!r}'))
+    _check_camera(data.get('camera'), issues)
 
     sets = data.get('sets')
     if not isinstance(sets, list) or not sets:
@@ -367,6 +396,12 @@ def get_set(manifest, index):
         if isinstance(entry, dict) and entry.get('index') == index:
             return entry
     return None
+
+
+def net_height(manifest):
+    """The match's net height (m): the manifest's ``net_height_m`` or the women's 2.24."""
+    height = manifest.get('net_height_m')
+    return float(height) if height else NET_HEIGHT_M
 
 
 def own_side_at(set_entry, t):

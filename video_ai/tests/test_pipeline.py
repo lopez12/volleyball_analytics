@@ -88,3 +88,12 @@ def test_run_rally_rejects_detections_of_another_resolution(monkeypatch):
     context = FakeContext('demo/cup', '01_alpha')
     with pytest.raises(ValueError, match=r'\[1920, 1080\] px but the court calibration'):
         pipeline.run_rally(context, rally, loader=None, params={}, log=lambda *_: None)
+
+
+def test_the_shared_set_tracker_follows_the_latest_correlation_threshold():
+    context = object.__new__(pipeline.MatchContext)  # no manifest or log needed
+    context._trackers = {}
+    first = context.drift_tracker(1, 'set1.mp4', CALIBRATION, 0.3)
+    again = context.drift_tracker(1, 'set1.mp4', CALIBRATION, 0.5)
+    assert again is first and again.min_correlation == 0.5
+    assert context.drift_tracker(2, 'set2.mp4', CALIBRATION, 0.5) is not first

@@ -37,6 +37,25 @@ def test_drift_tracker_needs_the_calibration_time():
         camera.DriftTracker('set1.mp4', {k: v for k, v in CALIBRATION.items() if k != 't'})
 
 
+def test_court_at_and_the_stored_record_gate_on_the_same_rounded_correlation(ecc):
+    # 0.44996 is stored as 0.45: trusted live and when the rally is rebuilt from its record.
+    ecc.correlation = 0.44996
+    tracker = camera.DriftTracker('set1.mp4', CALIBRATION, min_correlation=0.45)
+    court, info = tracker.court_at(100.0)
+    assert court.image_point(0, 0) == pytest.approx((320, 600))
+    record = camera.drift_record('01_alpha:s1-r4', 100.0, CALIBRATION, info, None, 0.45, 'set1.mp4')
+    rebuilt, _ = camera.court_from_record(CALIBRATION, record)
+    assert rebuilt.image_point(0, 0) == pytest.approx(court.image_point(0, 0))
+
+
+@pytest.mark.parametrize('t', [float('nan'), float('inf'), None, True, '100'])
+def test_court_at_rejects_a_time_that_is_not_a_finite_number(ecc, t):
+    tracker = camera.DriftTracker('set1.mp4', CALIBRATION)
+    with pytest.raises(ValueError, match='finite number'):
+        tracker.court_at(t)
+    assert ecc.calls == []
+
+
 def test_drift_tracker_moves_the_court_only_for_a_trusted_registration(ecc):
     tracker = camera.DriftTracker('set1.mp4', CALIBRATION, min_correlation=0.45)
     court, info = tracker.court_at(100.0)
