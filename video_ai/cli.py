@@ -498,6 +498,62 @@ def cmd_run_rallies(args):
     return 0
 
 
+def cmd_trajectories(args):
+    from video_ai.phase2 import run_sample
+    from video_ai.trajectories import params_with_overrides
+
+    try:
+        params = params_with_overrides(_parse_params(args.param))
+        results = run_sample(
+            args.sample,
+            params=params,
+            only=set(args.rally) if args.rally else None,
+            use_corrections=not args.no_corrections,
+            refresh_camera=args.refresh_camera,
+            svg=not args.no_svg,
+            work_dir=args.work_dir,
+        )
+    except (ImportError, FileNotFoundError, ValueError) as exc:
+        print(f'trajectories: {exc}', file=sys.stderr)
+        return 1
+    segments = sum(len(r['doc']['segments']) for r in results)
+    flagged = sum(s['needs_review'] for r in results for s in r['doc']['segments'])
+    print(f'{len(results)} rallies, {segments} segments, {flagged} flagged for review')
+    return 0
+
+
+def cmd_validate_trajectories(args):
+    from video_ai.contacts import corrections_path
+    from video_ai.trajectories import file_sha256, validate_trajectories
+
+    path = Path(args.trajectories)
+    try:
+        data = read_json(path)
+    except (OSError, ValueError) as exc:
+        print(f'{path}: cannot read trajectories: {exc}', file=sys.stderr)
+        return 1
+    contacts_doc = raw_sha = None
+    extra = {}
+    if args.contacts:
+        contacts_doc, contact_issues = _load_contacts_or_report(
+            args.contacts, not args.no_corrections
+        )
+        if contacts_doc is None or has_errors(contact_issues):
+            return 1
+        raw_sha = file_sha256(args.contacts)
+        corrections = corrections_path(Path(args.contacts))
+        used = not args.no_corrections and corrections.is_file()
+        extra['corrections_sha256'] = file_sha256(corrections) if used else None
+    issues = validate_trajectories(data, contacts_doc, raw_sha, **extra)
+    _print_issues(path, issues)
+    if has_errors(issues):
+        print('trajectories have errors')
+        return 1
+    flagged = sum(s['needs_review'] for s in data['segments'])
+    print(f'trajectories OK: {len(data["segments"])} segments, {flagged} need review')
+    return 0
+
+
 def cmd_export_suggestions(args):
     from video_ai.suggestions import export_suggestions
 
@@ -744,6 +800,35 @@ def build_parser():
     p.add_argument('--no-sheet', action='store_true', help='do not render review sheets')
     p.add_argument('--work-dir', default=str(WORK_DIR))
     p.set_defaults(func=cmd_run_rallies)
+
+    p = sub.add_parser(
+        'trajectories', help='Phase 2 ball flights for a rally sample (after run-rallies)'
+    )
+    p.add_argument('--sample', required=True, help='a sample written by sample-rallies')
+    p.add_argument('--rally', action='append', help='only this rally id (repeatable)')
+    p.add_argument(
+        '--param',
+        action='append',
+        metavar='KEY=VALUE',
+        help='trajectories parameter override, VALUE as JSON (repeatable), e.g. reach_m=1.5',
+    )
+    p.add_argument('--no-corrections', action='store_true', help='ignore *.corrections.json')
+    p.add_argument(
+        '--refresh-camera',
+        action='store_true',
+        help='re-measure a missing or stale camera sidecar (needs the video extras)',
+    )
+    p.add_argument('--no-svg', action='store_true', help='do not draw top-down SVGs')
+    p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.set_defaults(func=cmd_trajectories)
+
+    p = sub.add_parser('validate-trajectories', help='check a trajectories.json')
+    p.add_argument('trajectories', help='path to <sN-rM>.trajectories.json')
+    p.add_argument(
+        '--contacts', help='its contacts.json: check one segment per contact and the sha256'
+    )
+    p.add_argument('--no-corrections', action='store_true', help='ignore *.corrections.json')
+    p.set_defaults(func=cmd_validate_trajectories)
 
     p = sub.add_parser(
         'export-suggestions', help='export Phase 1 contacts as logger suggestions JSON (#77)'

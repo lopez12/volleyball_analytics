@@ -58,9 +58,13 @@ def write_json(path, data):
     The text goes to a temporary file in the target folder first and replaces ``path`` only
     when complete, so an interrupted run never leaves a truncated file behind.
     """
+    write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + '\n')
+
+
+def write_text(path, text):
+    """Write UTF-8 text with LF line endings atomically (see ``write_json``)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(data, indent=2, ensure_ascii=False) + '\n'
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.', suffix='.tmp')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
