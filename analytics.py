@@ -448,7 +448,9 @@ def validate_and_align_touches(replay, touches_doc):
             warnings.append((f'invalid set_index {set_index!r} in touches sidecar', ''))
             continue
         if set_index in seen_sets:
-            warnings.append((f'duplicate set_index {set_index} in touches sidecar', f's{set_index}'))
+            warnings.append(
+                (f'duplicate set_index {set_index} in touches sidecar', f's{set_index}')
+            )
             continue
         seen_sets.add(set_index)
         rallies = set_entry.get('rallies')
@@ -495,7 +497,9 @@ def validate_and_align_touches(replay, touches_doc):
                 warnings.append((f'rally {tag} tokens must be a list of strings', tag))
                 continue
             if not tokens:
-                warnings.append((f'rally {tag} has empty tokens list; falling back to rally end', tag))
+                warnings.append(
+                    (f'rally {tag} has empty tokens list; falling back to rally end', tag)
+                )
                 continue
             if tokens != rally['tokens']:
                 warnings.append(
@@ -616,7 +620,7 @@ def apply_touches_to_replay(replay, touches_doc, positions=None, delay_s=TOUCH_R
                 continue
 
             events = []
-            for k, (token, touch_t) in enumerate(zip(rally['tokens'], times)):
+            for k, (token, touch_t) in enumerate(zip(rally['tokens'], times, strict=True)):
                 num, action, grade = _RE_ANY.match(token).groups()
                 _record(team, action, grade)
                 if num:
