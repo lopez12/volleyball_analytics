@@ -655,6 +655,7 @@ def build_segment(
             'rmse_px': _r(fit.rmse_px, 2),
             'n_inliers': len(fit.inliers),
             'n_obs': fit.n_observations,
+            'last_inlier_t': _s(last_inlier.t),
             'p0_m': [_m(v) for v in fit.p0],
             'v0_mps': [_m(v) for v in fit.v0],
             't0': _s(fit.t0),
@@ -942,6 +943,34 @@ def _check_segment(segment, where, ids, issues, threshold=None):
                 issues.append((ERROR, f'{where}.floor_contact.t', 'expected seconds'))
             _check_xy(floor.get('court_xy_m'), f'{where}.floor_contact.court_xy_m', issues, True)
             _check_sigma(floor.get('sigma_xy_m'), f'{where}.floor_contact.sigma_xy_m', issues)
+
+    fit = segment.get('fit')
+    if fit is not None:
+        if not isinstance(fit, dict) or fit.get('ok') is not True or not is_number(fit.get('t0')):
+            issues.append(
+                (ERROR, f'{where}.fit', 'expected a successful ballistic fit with finite t0')
+            )
+        else:
+            for key in ('p0_m', 'v0_mps'):
+                vector = fit.get(key)
+                if not (
+                    isinstance(vector, list) and len(vector) == 3 and all(map(is_number, vector))
+                ):
+                    issues.append(
+                        (ERROR, f'{where}.fit.{key}', 'expected three finite coordinates')
+                    )
+            if 'last_inlier_t' in fit:
+                last_t = fit['last_inlier_t']
+                start, end = segment.get('t_start'), segment.get('t_end')
+                if not (
+                    is_number(last_t)
+                    and is_number(start)
+                    and is_number(end)
+                    and start <= last_t <= end
+                ):
+                    issues.append(
+                        (ERROR, f'{where}.fit.last_inlier_t', 'expected seconds within the segment')
+                    )
 
     if not is_confidence(segment.get('confidence')):
         issues.append((ERROR, f'{where}.confidence', 'expected a number in [0, 1]'))

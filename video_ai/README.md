@@ -274,10 +274,11 @@ contact, in time order, from the contact to the next one (the last is capped at 
 | `boundary_margin_m` | signed distance to the court boundary, positive inside (lines are in) |
 | `net_crossing` | the crossing within the segment's own time span (contact to next contact or landing): time, `x_m`, `height_above_tape_m` (ball bottom over the tape) and `between_antennae`; dropped when play continues after a crossing more than 0.6 m below the tape (the mesh is there) |
 | `floor_contact` | the predicted landing with its 1-sigma `sigma_xy_m` and `extrapolated` (more than 0.25 s past the last fitted observation); for the last segment also past the 3 s cap. Before a next contact it must come more than 0.15 s earlier (closer, it is a low dig or pickup). Dropped as `implausible_landing` when it is more than 5 m outside the court lines (unless the ball left the image), or when it is mid-rally and play later crosses the net over the tape at least twice (a floor contact ends the rally; one crossing can be a toss back after it) |
-| `fit` | apex height and time, pixel RMSE, inliers and the fitted initial state (`p0_m`, `v0_mps`, `t0`) |
+| `fit` | apex height and time, pixel RMSE, inliers, `last_inlier_t` (latest frame that supported the fit) and fitted initial state (`p0_m`, `v0_mps`, `t0`) |
 | `contact_check` | Phase 1 evidence: `ball_to_toucher_m` (horizontal distance from the feet to the ball's ray at 0.2–3.6 m), a `closer_track`, `after_floor_contact`, `net_crossings_since_previous` |
 
-`inputs` stores the SHA-256 of the raw `contacts.json` (and of the corrections and detections), so
+`inputs` stores the SHA-256 of the raw `contacts.json`, the corrections, detections and camera
+registration record, so
 `validate-trajectories --contacts …` reports a trajectories file that is older than its
 contacts or than the corrections merged into them. A segment needs review below `review_threshold` (confidence = inlier share ×
 exp(−(RMSE / 6 px)²)) or with a reason: `ball_lost`, `fit_failed`, `near_line` (closer to a
@@ -334,6 +335,37 @@ Phase 2 is checked on the rallies already used to tune Phase 1, so no new detect
    net crossings; final floor impacts are reviewed by a person in the Match Logger. Use
    `compare-landings` to measure landing suggestions on labeled development rallies before
    considering another tuning round.
+
+### Export a sampled court replay (#78 M2)
+
+After running Phase 1 and Phase 2 on a development rally sample:
+
+```shell
+python -m video_ai export-court --dataset nova/atlas-chapalita-cup-2026 --match 03_arcano
+```
+
+The command uses the cached detections, camera registration, corrected contacts and trajectories.
+It does not load a model or access video. By default it writes `<match>.court.json` in the
+match's cache directory; `--work-dir` locates another cache and `--out` sets the output path.
+Check the warnings for skipped rallies, and use `--force` to replace an earlier export.
+
+- `va-court` v1 is sparse: only cached rallies in watch-eligible sets are exported. Each set
+  identifies its YouTube video and has a `hz: 5` sample rate. Each rally names its source
+  `rally_id`, and `t0` is its recorded `@t:` start. A touch before that start is not moved
+  into the replay.
+- The court uses metres with our team at the bottom, including after side switches. Player
+  `xy_dm` entries are integer decimetres at `t0 + i / hz`; `null` and omitted trailing samples
+  are gaps. Own jerseys require a confirmed contact that agrees with the rebuilt track.
+- Ball pieces include `from_t`, `to_t` and `fit: {p0_m, v0_mps, t0, g_mps2}`. They end at
+  supported evidence, not the last-segment time cap. Legacy caches without `last_inlier_t`
+  omit unresolved final flights; rerun `trajectories` on that sample to recover supported
+  portions. `--min-flight-confidence` can require more evidence for displayed flights.
+- A human mark in `video/<match>.landings.json` takes precedence over a model landing and is
+  reprojected from its raw image click. Explicit `net`, `not_visible` and `none` labels
+  suppress model landings. No grades, outcomes, image pixels, or cache paths are exported.
+
+The offline export can be inspected now; the watch-page loader and court panel are separate
+M2 work. Check 10 seeded random rallies against the footage before exporting a whole match.
 
 ## How Phase 1 works
 

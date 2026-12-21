@@ -17,6 +17,7 @@ from video_ai.common import (
     load_roster,
     read_json,
     write_json,
+    write_text,
 )
 
 
@@ -623,6 +624,38 @@ def cmd_export_suggestions(args):
     return 0
 
 
+def cmd_export_court(args):
+    from video_ai.export_court import MAX_SET_BYTES, export_court
+
+    out = (
+        Path(args.out)
+        if args.out
+        else Path(args.work_dir, *args.dataset.split('/'), args.match, f'{args.match}.court.json')
+    )
+    if _refuse_overwrite(out, args.force):
+        return 1
+    try:
+        doc = export_court(
+            args.dataset,
+            args.match,
+            work_dir=args.work_dir,
+            min_flight_confidence=args.min_flight_confidence,
+        )
+        for entry in doc['sets']:
+            size = len(json.dumps(entry, separators=(',', ':'), allow_nan=False).encode('utf-8'))
+            if size > MAX_SET_BYTES:
+                print(
+                    f'[WARN] set {entry["set"]}: {size} bytes exceeds {MAX_SET_BYTES} byte budget'
+                )
+        write_text(out, json.dumps(doc, separators=(',', ':'), allow_nan=False) + '\n')
+    except (OSError, ValueError) as exc:
+        print(f'export-court: {exc}', file=sys.stderr)
+        return 1
+    count = sum(len(entry['rallies']) for entry in doc['sets'])
+    print(f'wrote {out} ({len(doc["sets"])} set(s), {count} rally/rallies)')
+    return 0
+
+
 def cmd_import_feedback(args):
     from video_ai.feedback import format_feedback_summary, import_feedback, read_feedback
 
@@ -964,6 +997,17 @@ def build_parser():
     p.add_argument('--out', help='default: <work>/<dataset>/<match>/<match>.suggestions.json')
     p.add_argument('--force', action='store_true', help='overwrite an existing output file')
     p.set_defaults(func=cmd_export_suggestions)
+
+    p = sub.add_parser(
+        'export-court', help='export a 2D court reconstruction from cached rallies (#78)'
+    )
+    p.add_argument('--dataset', required=True)
+    p.add_argument('--match', required=True)
+    p.add_argument('--work-dir', default=str(WORK_DIR), help='cached Phase 1/2 outputs')
+    p.add_argument('--out', help='default: <work>/<dataset>/<match>/<match>.court.json')
+    p.add_argument('--force', action='store_true', help='overwrite an existing output file')
+    p.add_argument('--min-flight-confidence', type=float, default=0.0, metavar='0..1')
+    p.set_defaults(func=cmd_export_court)
 
     p = sub.add_parser(
         'import-feedback', help='turn logger feedback.json into corrections and labels (#77)'

@@ -172,6 +172,7 @@ def test_synthetic_rally_maps_every_contact_to_its_destination(doc):
         'number': 6,
     }
     assert spike['floor_contact']['extrapolated'] is False
+    assert spike['t_start'] < spike['fit']['last_inlier_t'] <= spike['floor_contact']['t']
     for segment in data['segments']:
         assert segment['contact_check']['ball_to_toucher_m'] < 0.6
         assert segment['contact_check']['closer_track'] is None
