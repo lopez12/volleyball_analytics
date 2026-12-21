@@ -281,6 +281,36 @@ def test_formation_players_never_count_a_clipped_near_box_for_the_far_team():
     assert [tid for tid, _ in formation_players(frames, 0, grounded, 'near', None, P)] == [1]
 
 
+def test_identify_widens_to_bench_at_low_prior_and_handles_empty_lineup():
+    bench = ['18', '22']
+    # Without reads, bench jerseys never outrank on-court players.
+    ranked = identify({'touch_index': 1}, None, ON_COURT, [], '12', P, bench=bench)
+    assert ranked[0][0] in ON_COURT
+    assert dict(ranked)['22'] < dict(ranked)['2']
+    # With a clear OCR read, a bench jersey wins.
+    ranked_read = identify(
+        {'touch_index': 1}, None, ON_COURT, [], '12', P, reads={'22': 0.95}, bench=bench
+    )
+    assert ranked_read[0][0] == '22'
+    # Empty on_court falls back to bench/full roster with uniform prior + reads.
+    ranked_empty = identify(
+        {'touch_index': 1}, None, [], [], '12', P, reads={'18': 0.9}, bench=bench
+    )
+    assert ranked_empty[0][0] == '18'
+
+
+def test_decode_rally_flags_lineup_unknown_when_positions_are_missing():
+    detections = _scene([(4.5, 4.0, 140, [1.0])])
+    rally = {'start': 0.5, 'end': 3.0, 'run_window': [0.0, 3.0]}
+    priors = {'serving': 'own', 'server': None, 'positions': {}, 'lineup_unknown': True}
+    decoded = decode_rally(
+        detections, COURT, rally, priors, 'near', {'7': 'OH', '12': 'S'}, None, P, None
+    )
+    own = [c for c in decoded['contacts'] if c['team'] == 'own']
+    assert own
+    assert 'lineup_unknown' in own[0]['review_reasons']
+
+
 def test_assisted_priors_take_the_server_from_the_previous_outcome():
     positions = {'1': '13', '2': '2'}
     rows = [

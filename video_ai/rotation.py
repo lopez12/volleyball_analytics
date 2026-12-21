@@ -52,21 +52,40 @@ def _lineup_list(start_lineup):
     return [start_lineup.get(p) for p in COURT_POSITIONS]
 
 
-def analyze_set(source_rallies, start_score=(0, 0), start_lineup=None, set_number=1):
+def analyze_set(
+    source_rallies,
+    start_score=(0, 0),
+    start_lineup=None,
+    set_number=1,
+    first_serving=None,
+    start_rotation=None,
+):
     """Resolve serving team, server, rotation and on-court players for every rally of a set.
+
+    Works on full logs and on segmentation-only pass-1 logs (``@t:`` + outcomes, no play
+    tokens). On pass-1 logs, rally 1 uses ``@won:se`` or optional ``first_serving``, and a
+    late start uses optional ``start_rotation`` (an ``r0`` override: side-outs since
+    ``start_lineup`` at the first recorded rally). Token votes still win when serves exist.
 
     Args:
         source_rallies (list[dict]): ``replay_set['source']['rallies']`` from ``parse_log``
             (``tokens``, ``outcomes``, ``timestamps``).
         start_score (tuple[int, int]): Score when the recording starts (``@start:``).
-        start_lineup (dict | None): Court position ('1'..'6') -> jersey at 0-0.
+        start_lineup (dict | None): Court position ('1'..'6') -> jersey at 0-0 (or at
+            recording start when ``start_rotation`` is 0).
         set_number (int): For messages only.
+        first_serving (str | None): Optional ``'own'`` or ``'opponent'`` for rally 1 when
+            tokens do not identify the first server.
+        start_rotation (int | None): Optional ``r0`` override (0..5) when no serve tokens
+            are available to vote for the starting rotation.
 
     Returns:
-        dict: ``{'set', 'lineup', 'lineup_source', 'r0', 'votes', 'rallies', 'issues'}``.
+        dict: ``{'set', 'lineup', 'lineup_source', 'r0', 'votes', 'substitutions',
+            'segmentation_only', 'rotation_status', 'rallies', 'issues'}``.
     """
     issues = []
     where = f'set {set_number}'
+    segmentation_only = bool(source_rallies) and all(not r['tokens'] for r in source_rallies)
     rows = []
     previous = None
     side_outs = 0
@@ -78,20 +97,32 @@ def analyze_set(source_rallies, start_score=(0, 0), start_lineup=None, set_numbe
         rule_serving = None
         if previous is not None:
             rule_serving = 'own' if previous == 'won' else 'opponent'
+        elif first_serving in ('own', 'opponent'):
+            rule_serving = first_serving
         serving = tok_serving or rule_serving
         if serving is None and rally['tokens']:
             # Our serve is always logged as our first touch, so a rally that opens with any
             # other action (e.g. a set's first rally starting with a dig) was their serve.
             serving = 'opponent'
         if tok_serving and rule_serving and tok_serving != rule_serving:
-            issues.append(
-                (
-                    WARN,
-                    f'{where} rally {number}',
-                    f'first touch says {tok_serving} served, but the previous rally was '
-                    f'{previous}; check the outcome or the first token',
+            if previous is not None:
+                issues.append(
+                    (
+                        WARN,
+                        f'{where} rally {number}',
+                        f'first touch says {tok_serving} served, but the previous rally was '
+                        f'{previous}; check the outcome or the first token',
+                    )
                 )
-            )
+            else:
+                issues.append(
+                    (
+                        WARN,
+                        f'{where} rally {number}',
+                        f'first touch says {tok_serving} served, but manifest first_serving is '
+                        f'{first_serving}',
+                    )
+                )
         rows.append(
             {
                 'number': number,
@@ -126,7 +157,19 @@ def analyze_set(source_rallies, start_score=(0, 0), start_lineup=None, set_numbe
                 votes[(lineup.index(row['server']) - row['side_outs']) % SLOTS] += 1
         r0 = votes.most_common(1)[0][0] if votes else None
         if r0 is None:
-            r0 = 0 if tuple(start_score) == (0, 0) else None
+            if start_rotation is not None:
+                r0 = start_rotation
+            elif tuple(start_score) == (0, 0):
+                r0 = 0
+        elif start_rotation is not None and r0 != start_rotation:
+            issues.append(
+                (
+                    WARN,
+                    where,
+                    f'serve votes give rotation r0={r0}, overriding manifest '
+                    f'start_rotation={start_rotation}',
+                )
+            )
         if tuple(start_score) == (0, 0) and r0 not in (0, None):
             issues.append(
                 (
@@ -167,6 +210,14 @@ def analyze_set(source_rallies, start_score=(0, 0), start_lineup=None, set_numbe
             issues.append((WARN, where, 'no own serve matches the lineup; rotation unknown'))
         else:
             issues.append((WARN, where, f'lineup only partly known: {lineup}'))
+    if None in lineup:
+        rotation_status = 'lineup_unknown'
+    elif r0 is None:
+        rotation_status = 'unknown_start_rotation'
+    elif rows and rows[0]['serving'] is None:
+        rotation_status = 'unknown_first_server'
+    else:
+        rotation_status = 'known'
     return {
         'set': set_number,
         'lineup': lineup,
@@ -174,6 +225,8 @@ def analyze_set(source_rallies, start_score=(0, 0), start_lineup=None, set_numbe
         'r0': r0,
         'votes': dict(sorted(votes.items())),
         'substitutions': substitutions,
+        'segmentation_only': segmentation_only,
+        'rotation_status': rotation_status,
         'rallies': rows,
         'issues': issues,
     }
@@ -283,6 +336,8 @@ def analyze_match(log_text, manifest=None):
                 replay_set['start_score'],
                 entry.get('start_lineup') if entry else None,
                 number,
+                first_serving=entry.get('first_serving') if entry else None,
+                start_rotation=entry.get('start_rotation') if entry else None,
             )
         )
     return sets

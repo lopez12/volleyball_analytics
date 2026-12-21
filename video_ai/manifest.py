@@ -233,6 +233,28 @@ def _check_set(entry, where, roster, base_dir, check_video, issues):
             issues.append(
                 (ERROR, f'{where}.{key}', f'expected "V-R" such as "25-18", got {value!r}')
             )
+    first_serving = entry.get('first_serving')
+    if first_serving is not None and first_serving not in ('own', 'opponent'):
+        issues.append(
+            (
+                ERROR,
+                f'{where}.first_serving',
+                f'expected "own", "opponent" or null, got {first_serving!r}',
+            )
+        )
+    # Optional r0 override for segmentation-only pass-1 logs: rotations (side-outs since
+    # start_lineup) already played at the first recorded rally (0 = order at recording start).
+    start_rotation = entry.get('start_rotation')
+    if start_rotation is not None and (
+        type(start_rotation) is not int or not 0 <= start_rotation < len(COURT_POSITIONS)
+    ):
+        issues.append(
+            (
+                ERROR,
+                f'{where}.start_rotation',
+                f'expected an integer 0-{len(COURT_POSITIONS) - 1} or null, got {start_rotation!r}',
+            )
+        )
     _check_calibration(entry.get('court_calibration'), f'{where}.court_calibration', issues)
 
 

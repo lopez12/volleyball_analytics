@@ -148,8 +148,19 @@ class MatchContext:
     def priors(self, set_index, rally_number):
         for result in self.rotation:
             if result['set'] == set_index:
-                return assisted_priors(result['rallies'], rally_number)
-        return {'serving': None, 'server': None, 'positions': {}}
+                priors = assisted_priors(result['rallies'], rally_number)
+                positions = priors.get('positions') or {}
+                incomplete = len([j for j in positions.values() if j]) < 6
+                priors['lineup_unknown'] = incomplete
+                priors['allow_bench'] = bool(result.get('segmentation_only')) or incomplete
+                return priors
+        return {
+            'serving': None,
+            'server': None,
+            'positions': {},
+            'lineup_unknown': True,
+            'allow_bench': True,
+        }
 
 
 def _model_loader(profile_name):

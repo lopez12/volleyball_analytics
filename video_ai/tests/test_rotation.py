@@ -102,3 +102,94 @@ def test_a_first_rally_opening_with_a_dig_was_their_serve():
     assert result['r0'] == 0
     assert result['rallies'][1]['rotation'] == 1
     assert result['issues'] == []
+
+
+def test_segmentation_only_uses_first_serving_won_se_and_start_rotation():
+    rallies, start = _set(['@won', '@lost', '@won', '@won'])
+    result = analyze_set(rallies, start, LINEUP, first_serving='own')
+    assert result['segmentation_only'] is True
+    assert result['rotation_status'] == 'known'
+    assert [r['serving'] for r in result['rallies']] == ['own', 'own', 'opponent', 'own']
+    assert [r['rotation'] for r in result['rallies']] == [0, 0, 0, 1]
+
+    # Without first_serving, @won:se identifies opponent serving on rally 1.
+    rallies_se, start_se = _set(['@won:se', '@won'])
+    result_se = analyze_set(rallies_se, start_se, LINEUP)
+    assert result_se['rotation_status'] == 'known'
+    assert [r['serving'] for r in result_se['rallies']] == ['opponent', 'own']
+    assert [r['rotation'] for r in result_se['rallies']] == [0, 1]
+
+    # Without first_serving or @won:se, status is unknown_first_server.
+    unknown = analyze_set(rallies, start, LINEUP)
+    assert unknown['rotation_status'] == 'unknown_first_server'
+
+    # Late start without start_rotation leaves r0 unknown; with start_rotation uses override.
+    late_rallies, late_start = _set(['@won', '@lost'], start='4-6')
+    no_r0 = analyze_set(late_rallies, late_start, LINEUP, first_serving='opponent')
+    assert no_r0['r0'] is None
+    assert no_r0['rotation_status'] == 'unknown_start_rotation'
+    with_r0 = analyze_set(
+        late_rallies, late_start, LINEUP, first_serving='opponent', start_rotation=0
+    )
+    assert with_r0['r0'] == 0
+    assert with_r0['rotation_status'] == 'known'
+    assert with_r0['rallies'][0]['positions']['1'] == LINEUP['1']
+
+
+def test_segmentation_only_serving_parity_on_committed_nova_dev_logs():
+    from video_ai.common import match_log_path
+    from video_ai.manifest import default_manifest_path, load_manifest
+    from video_ai.rotation import analyze_match
+
+    dataset = 'nova/atlas-chapalita-cup-2026'
+    # Known full-log inconsistencies documented on #77 (kept as explicit exceptions).
+    known_exceptions = {
+        ('03_arcano', 2, 27),
+        ('04_cuervas', 2, 13),
+        *(('05_atlas_b', 2, r) for r in range(23, 29)),
+        *(('05_atlas_b', 2, r) for r in range(35, 43)),
+    }
+    for match_file in ('01_atlas_a', '03_arcano', '04_cuervas', '05_atlas_b'):
+        log_text = match_log_path(dataset, match_file).read_text(encoding='utf-8')
+        manifest, _ = load_manifest(default_manifest_path(dataset, match_file), check_video=False)
+        full_sets = analyze_match(log_text, manifest)
+        patched = {
+            **manifest,
+            'sets': [
+                {
+                    **entry,
+                    'first_serving': full_sets[i]['rallies'][0]['serving'],
+                    'start_rotation': full_sets[i]['r0'],
+                }
+                for i, entry in enumerate(manifest['sets'])
+            ],
+        }
+        stripped_sets = []
+        for s_entry in full_sets:
+            stripped_rallies = [
+                {
+                    'tokens': [],
+                    'outcomes': [r['outcome']] if r['outcome'] else [],
+                    'timestamps': (
+                        [{'start': r['start'], 'end': r['end']}] if r['start'] is not None else []
+                    ),
+                }
+                for r in s_entry['rallies']
+            ]
+            m_entry = patched['sets'][s_entry['set'] - 1]
+            stripped_sets.append(
+                analyze_set(
+                    stripped_rallies,
+                    (0, 0) if m_entry.get('start_score') in (None, '0-0') else (1, 1),
+                    m_entry.get('start_lineup'),
+                    s_entry['set'],
+                    first_serving=m_entry['first_serving'],
+                    start_rotation=m_entry['start_rotation'],
+                )
+            )
+        for full_set, seg_set in zip(full_sets, stripped_sets, strict=True):
+            assert seg_set['segmentation_only'] is True
+            for fr, sr in zip(full_set['rallies'], seg_set['rallies'], strict=True):
+                if (match_file, full_set['set'], fr['number']) in known_exceptions:
+                    continue
+                assert sr['serving'] == fr['serving'], (match_file, full_set['set'], fr['number'])
