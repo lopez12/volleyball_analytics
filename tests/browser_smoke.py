@@ -470,17 +470,239 @@ window.addEventListener('load', function () {
                         'tournament_slug': 'test',
                         'team': 'Test',
                         'tournament': 'Test',
-                        'roster': {'7': {'name': 'Test'}},
+                        'roster': {
+                            '2': {'name': 'Ana'},
+                            '5': {'name': 'Bea'},
+                            '7': {'name': 'Test'},
+                            '8': {'name': 'Luz'},
+                            '12': {'name': 'Sol'},
+                        },
                     }
                 ]
             )
             + ';',
             encoding='utf-8',
         )
+        va_teams = root / 'va_teams'
+        va_ds = va_teams / 'test' / 'test'
+        (va_ds / 'matches').mkdir(parents=True)
+        (va_ds / 'team.json').write_text(
+            json.dumps(
+                {
+                    'team': 'Test',
+                    'tournament': 'Test',
+                    'type': 'tournament',
+                    'roster': {
+                        '2': {'name': 'Ana', 'position': 'S'},
+                        '5': {'name': 'Bea', 'position': 'OH'},
+                        '7': {'name': 'Test', 'position': 'OH'},
+                        '8': {'name': 'Luz', 'position': 'MB'},
+                        '12': {'name': 'Sol', 'position': 'OPP'},
+                    },
+                }
+            ),
+            encoding='utf-8',
+        )
+        (va_ds / 'matches' / '01_rival.txt').write_text(
+            '@set: 2-1\n@youtube: https://youtu.be/abcdefghijk\n'
+            '@won @t:10-18\n@lost @t:25-32\n@won @t:40-48\n',
+            encoding='utf-8',
+        )
+        va_rallies = root / 'va_rallies'
+        va_rallies.mkdir()
+
+        def _va_doc(ridx, rw, contacts):
+            return {
+                'schema_version': 1,
+                'dataset': 'test/test',
+                'match_file': '01_rival',
+                'set_index': 1,
+                'video': {'file': 'set1.mp4', 'fps': 30.0, 'width': 1280, 'height': 720},
+                'generator': {'name': 'video_ai.phase1', 'version': '0.4.0', 'config_sha': 'cfg1'},
+                'review_threshold': 0.6,
+                'rally': {'rally_id': f'01_rival:s1-r{ridx}', 'run_window': rw},
+                'contacts': contacts,
+            }
+
+        (va_rallies / 's1-r1.contacts.json').write_text(
+            json.dumps(
+                _va_doc(
+                    1,
+                    [6.0, 20.0],
+                    [
+                        {
+                            'id': 1,
+                            't': 10.5,
+                            'frame': 315,
+                            'team': 'own',
+                            'jersey': '2',
+                            'confidence': 0.92,
+                            'contact_confidence': 0.92,
+                            'id_confidence': 0.92,
+                            'track_id': 1,
+                            'source': 'model',
+                            'needs_review': False,
+                            'review_reasons': [],
+                        },
+                        {
+                            'id': 2,
+                            't': 12.0,
+                            'frame': 360,
+                            'team': 'own',
+                            'jersey': None,
+                            'confidence': 0.85,
+                            'contact_confidence': 0.85,
+                            'id_confidence': None,
+                            'track_id': 2,
+                            'source': 'model',
+                            'candidates': [
+                                {'jersey': '5', 'score': 0.42},
+                                {'jersey': '7', 'score': 0.25},
+                            ],
+                            'needs_review': True,
+                            'review_reasons': ['occluded_number'],
+                        },
+                        {
+                            'id': 5,
+                            't': 13.1,
+                            'frame': 393,
+                            'team': 'opponent',
+                            'jersey': None,
+                            'confidence': 0.9,
+                            'contact_confidence': 0.9,
+                            'id_confidence': None,
+                            'track_id': 5,
+                            'source': 'model',
+                            'needs_review': False,
+                            'review_reasons': [],
+                        },
+                        {
+                            'id': 3,
+                            't': 14.2,
+                            'frame': 426,
+                            'team': 'own',
+                            'jersey': '8',
+                            'confidence': 0.48,
+                            'contact_confidence': 0.88,
+                            'id_confidence': 0.48,
+                            'track_id': 3,
+                            'source': 'model',
+                            'candidates': [
+                                {'jersey': '8', 'score': 0.48},
+                                {'jersey': '12', 'score': 0.31},
+                            ],
+                            'needs_review': True,
+                            'review_reasons': ['low_id_confidence'],
+                        },
+                        {
+                            'id': 4,
+                            't': 17.8,
+                            'frame': 534,
+                            'team': 'own',
+                            'jersey': '7',
+                            'confidence': 0.55,
+                            'contact_confidence': 0.55,
+                            'id_confidence': 0.8,
+                            'track_id': 4,
+                            'source': 'model',
+                            'needs_review': True,
+                            'review_reasons': ['low_contact_confidence'],
+                        },
+                    ],
+                )
+            ),
+            encoding='utf-8',
+        )
+        (va_rallies / 's1-r2.contacts.json').write_text(
+            json.dumps(
+                _va_doc(
+                    2,
+                    [22.0, 34.0],
+                    [
+                        {
+                            'id': 1,
+                            't': 27.0,
+                            'frame': 810,
+                            'team': 'own',
+                            'jersey': '7',
+                            'confidence': 0.5,
+                            'contact_confidence': 0.9,
+                            'id_confidence': 0.5,
+                            'track_id': 1,
+                            'source': 'model',
+                            'needs_review': True,
+                            'review_reasons': ['low_id_confidence'],
+                        }
+                    ],
+                )
+            ),
+            encoding='utf-8',
+        )
+        (va_rallies / 's1-r3.contacts.json').write_text(
+            json.dumps(
+                _va_doc(
+                    3,
+                    [38.0, 50.0],
+                    [
+                        {
+                            'id': 1,
+                            't': 42.0,
+                            'frame': 1260,
+                            'team': 'own',
+                            'jersey': '12',
+                            'confidence': 0.9,
+                            'contact_confidence': 0.9,
+                            'id_confidence': 0.9,
+                            'track_id': 1,
+                            'source': 'model',
+                            'needs_review': False,
+                            'review_reasons': [],
+                        }
+                    ],
+                )
+            ),
+            encoding='utf-8',
+        )
+        # Run video_ai in a subprocess so browser_smoke.py stays free of direct video_ai imports
+        # (enforced by tests/test_video_ai_layering.py).
+        va_export_code = (
+            'import json, sys\n'
+            'from pathlib import Path\n'
+            'from video_ai.suggestions import export_suggestions\n'
+            'doc = export_suggestions("test/test", "01_rival", '
+            'rallies_dir=Path(sys.argv[1]), teams_dir=Path(sys.argv[2]), '
+            'manifests_dir=Path(sys.argv[3]))\n'
+            'Path(sys.argv[4]).write_text(json.dumps(doc), encoding="utf-8")\n'
+        )
+        va_sug_path = root / 'logger' / 'assisted_fixture.json'
+        subprocess.run(
+            [
+                sys.executable,
+                '-c',
+                va_export_code,
+                str(va_rallies),
+                str(va_teams),
+                str(root / 'no_manifests'),
+                str(va_sug_path),
+            ],
+            cwd=str(repo),
+            check=True,
+        )
+        va_sug = json.loads(va_sug_path.read_text(encoding='utf-8'))
+        # Shift rally 1 start by 1.5s (warning) and rally 3 outside overlap (unmatched).
+        va_sug['sets'][0]['rallies'][0]['window'] = [11.5, 18.0]
+        va_sug['sets'][0]['rallies'][2]['window'] = [80.0, 90.0]
+        va_sug_path.write_text(json.dumps(va_sug), encoding='utf-8')
         (root / 'logger-mobile.html').write_text(
             (root / 'mobile.html')
             .read_text(encoding='utf-8')
             .replace('src="watch.html"', 'src="logger/index.html"'),
+            encoding='utf-8',
+        )
+        (root / 'logger-assisted-mobile.html').write_text(
+            (root / 'mobile.html')
+            .read_text(encoding='utf-8')
+            .replace('src="watch.html"', 'src="logger/index.html?assisted=1"'),
             encoding='utf-8',
         )
         (root / 'layout-matrix.html').write_text(
@@ -870,6 +1092,13 @@ next();
                 ('chart-test.html', 412, 'id="chart-browser-result"'),
                 ('logger/index.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
                 ('logger-mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                ('logger/index.html?assisted=1', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                (
+                    'logger/index.html?assisted=1&theme=dark',
+                    1440,
+                    '<p id="browser-smoke-result">PASS</p>',
+                ),
+                ('logger-assisted-mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
                 ('layout-matrix.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
             ):
                 url = f'http://127.0.0.1:{server.server_port}/{path}'
@@ -920,6 +1149,77 @@ next();
                         raise SystemExit(f'Chart.js touch browser test failed: {chart_message}')
                     else:
                         print(f'PASS: actual Chart.js touch test: {chart_message}')
+                if path == 'logger/index.html?assisted=1':
+                    import html as _html
+
+                    fb_match = re.search(
+                        r'<pre id="assisted-export-feedback">(.*?)</pre>', result.stdout, re.S
+                    )
+                    t_match = re.search(
+                        r'<pre id="assisted-export-touches">(.*?)</pre>', result.stdout, re.S
+                    )
+                    if not fb_match or not t_match:
+                        raise SystemExit('Assisted logger test did not dump JSON exports.')
+                    fb_json_path = root / 'browser_feedback.json'
+                    t_json_path = root / 'browser_touches.json'
+                    fb_json_path.write_text(_html.unescape(fb_match.group(1)), encoding='utf-8')
+                    t_json_path.write_text(_html.unescape(t_match.group(1)), encoding='utf-8')
+                    # Validate browser-exported JSON via video_ai in a subprocess to preserve
+                    # the tests/test_video_ai_layering.py boundary.
+                    va_check_code = (
+                        'import json, sys\n'
+                        'from pathlib import Path\n'
+                        'from video_ai.common import has_errors\n'
+                        'from video_ai.contacts import load_contacts\n'
+                        'from video_ai.feedback import (\n'
+                        '    import_feedback,\n'
+                        '    validate_feedback,\n'
+                        '    validate_touches,\n'
+                        ')\n'
+                        't_doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))\n'
+                        'fb_doc = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))\n'
+                        'rallies, teams = Path(sys.argv[3]), Path(sys.argv[4])\n'
+                        'labels, manifests = Path(sys.argv[5]), Path(sys.argv[6])\n'
+                        't_issues = validate_touches(t_doc)\n'
+                        'assert not has_errors(t_issues), f"touches: {t_issues}"\n'
+                        'r1 = t_doc["sets"][0]["rallies"][0]\n'
+                        'assert r1["tokens"] == ["2S+", "5R!", "12E#", "7A#"], r1\n'
+                        'assert r1["t"] == [10.5, 12.1, 14.5, 16.0], r1\n'
+                        'fb_issues = validate_feedback(fb_doc, teams_dir=teams)\n'
+                        'assert not has_errors(fb_issues), f"feedback: {fb_issues}"\n'
+                        's = import_feedback(\n'
+                        '    fb_doc, rallies_dir=rallies, labels_path=labels,\n'
+                        '    teams_dir=teams, manifests_dir=manifests,\n'
+                        ')\n'
+                        'assert (\n'
+                        '    s["rallies_reviewed"], s["rallies_ignored"], s["confirmed"],\n'
+                        '    s["edited"], s["deleted"], s["added"],\n'
+                        ') == (1, 1, 2, 1, 1, 1), s\n'
+                        'merged, mi = load_contacts(\n'
+                        '    rallies / "s1-r1.contacts.json",\n'
+                        '    use_corrections=True, teams_dir=teams,\n'
+                        ')\n'
+                        'assert merged is not None and not has_errors(mi), mi\n'
+                        'seq = [(c["jersey"], c["t"]) for c in merged["contacts"] '
+                        'if c["team"] == "own"]\n'
+                        'assert seq == [("2", 10.5), ("5", 12.1), ("12", 14.5), ("7", 16.0)], seq\n'
+                    )
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            '-c',
+                            va_check_code,
+                            str(t_json_path),
+                            str(fb_json_path),
+                            str(va_rallies),
+                            str(va_teams),
+                            str(root / 'va_labels.json'),
+                            str(root / 'no_manifests'),
+                        ],
+                        cwd=str(repo),
+                        check=True,
+                    )
+                    print('PASS: assisted browser JS -> Python feedback/touches round-trip.')
                 if path == 'layout-matrix.html':
                     print('PASS: responsive matrix, 170 view/viewport/theme combinations.')
                 actual = re.search(r'data-test-viewport="(\d+)"', result.stdout)

@@ -123,10 +123,234 @@
         }, location.origin);
     }
     window.addEventListener('error', function (event) { finish('FAIL: ' + event.message); });
+    async function runAssistedTests(query) {
+        var seekCalls = [];
+        var currentVideoTime = 12.0;
+        // Mock YouTube IFrame API over http(s) so videoController is active.
+        var origAppend = document.head.appendChild.bind(document.head);
+        document.head.appendChild = function (node) {
+            if (node && node.src === 'https://www.youtube.com/iframe_api') {
+                setTimeout(function () { if (window.onYouTubeIframeAPIReady) window.onYouTubeIframeAPIReady(); }, 0);
+                return node;
+            }
+            return origAppend(node);
+        };
+        window.YT = {
+            Player: function (id, opts) {
+                var api = {
+                    seekTo: function (s) { seekCalls.push(Math.round(s * 1000) / 1000); },
+                    playVideo: function () {},
+                    pauseVideo: function () {},
+                    getCurrentTime: function () { return currentVideoTime; },
+                    destroy: function () {}
+                };
+                setTimeout(function () { opts.events.onReady(); }, 0);
+                return api;
+            }
+        };
+        function importJson(text, name) {
+            var transfer = new DataTransfer();
+            transfer.items.add(new File([text], name || 'sug.json', {type: 'application/json'}));
+            var node = el('lg-import-suggestions');
+            node.files = transfer.files;
+            node.dispatchEvent(new Event('change'));
+        }
+        function checkVaTouchTargets() {
+            assert(document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1,
+                'Assisted mode overflows viewport (' + document.documentElement.scrollWidth +
+                ' > ' + document.documentElement.clientWidth + ')');
+            document.querySelectorAll('#analysis-va-toolbar button, #analysis-va-strip button').forEach(function (btn) {
+                if (btn.hidden || btn.offsetParent === null) return;
+                var box = btn.getBoundingClientRect();
+                assert(box.width >= 44 && box.height >= 44,
+                    'Assisted button below 44x44: ' + btn.textContent + ' ' + box.width + 'x' + box.height);
+            });
+        }
+        if (sessionStorage.getItem('logger-assisted-phase') === 'reload') {
+            sessionStorage.removeItem('logger-assisted-phase');
+            await waitFor(function () {
+                return review().includes('2S+ 5R! 12E# 7A#');
+            }, 'assisted reload restore');
+            location.hash = '#review';
+            window.dispatchEvent(new Event('hashchange'));
+            assert(!el('review-export-feedback').hidden, 'feedback export hidden after reload');
+            assert(!el('review-export-touches').hidden, 'touches export hidden after reload');
+            var logText = el('review-log').textContent;
+            assert(!logText.includes('"va"') && !logText.includes('contacts_sha256'),
+                '.txt export leaked va metadata');
+            var captured = {};
+            var origCreate = URL.createObjectURL;
+            var origClick = HTMLAnchorElement.prototype.click;
+            var lastName = '';
+            URL.createObjectURL = function (blob) {
+                var r = new FileReader();
+                r.onload = function () { captured[lastName] = String(r.result || ''); };
+                r.readAsText(blob);
+                return 'blob:test';
+            };
+            HTMLAnchorElement.prototype.click = function () { lastName = this.download || ''; };
+            el('review-export-feedback').click();
+            await waitFor(function () { return !!captured['01_rival.feedback.json']; }, 'feedback blob');
+            el('review-export-touches').click();
+            await waitFor(function () { return !!captured['01_rival.touches.json']; }, 'touches blob');
+            URL.createObjectURL = origCreate;
+            HTMLAnchorElement.prototype.click = origClick;
+            var fbPre = document.createElement('pre');
+            fbPre.id = 'assisted-export-feedback';
+            fbPre.textContent = captured['01_rival.feedback.json'];
+            document.body.append(fbPre);
+            var tPre = document.createElement('pre');
+            tPre.id = 'assisted-export-touches';
+            tPre.textContent = captured['01_rival.touches.json'];
+            document.body.append(tPre);
+            finish('PASS');
+            return;
+        }
+        el('home-new').click();
+        location.hash = '#setup';
+        input('#setup-dataset', 'test/test');
+        input('#setup-opponent', 'Rival');
+        input('#setup-order', '01');
+        input('.lg-set__score-v', '2');
+        input('.lg-set__score-r', '1');
+        el('setup-start').click();
+        analysisScreen();
+        assert(el('analysis-va-strip').hidden, 'VA strip visible before import');
+        location.hash = '#review';
+        window.dispatchEvent(new Event('hashchange'));
+        assert(el('review-export-feedback').hidden, 'feedback btn visible before import');
+        assert(el('review-export-touches').hidden, 'touches btn visible before import');
+
+        var pass1 = '@set: 2-1\n@youtube: https://youtu.be/abcdefghijk\n@won @t:10-18\n@lost @t:25-32\n@won @t:40-48';
+        var transfer = new DataTransfer();
+        transfer.items.add(new File([pass1], '01_rival.txt', {type: 'text/plain'}));
+        el('lg-import-file').files = transfer.files;
+        el('lg-import-file').dispatchEvent(new Event('change'));
+        await waitFor(function () { return document.querySelectorAll('#analysis-rallies .lg-rally').length === 3; }, 'pass1 import');
+
+        var fixtureText = await (await fetch('assisted_fixture.json', {cache: 'no-store'})).text();
+        var fixture = JSON.parse(fixtureText);
+
+        // Hard rejects leave draft untouched and show Spanish error.
+        importJson('{not-json', 'bad.json');
+        await waitFor(function () { return !el('analysis-va-banner').hidden && el('analysis-va-banner').textContent.includes('JSON válido'); }, 'bad json');
+        var wrongDs = JSON.parse(fixtureText); wrongDs.dataset = 'other/team';
+        importJson(JSON.stringify(wrongDs), 'ds.json');
+        await waitFor(function () { return el('analysis-va-banner').textContent.includes('dataset no coincide'); }, 'bad dataset');
+        var wrongMatch = JSON.parse(fixtureText); wrongMatch.match_file = '99_other';
+        importJson(JSON.stringify(wrongMatch), 'm.json');
+        await waitFor(function () { return el('analysis-va-banner').textContent.includes('partido no coincide'); }, 'bad match');
+        var forbidden = JSON.parse(fixtureText); forbidden.sets[0].rallies[0].contacts[0].grade = '#';
+        importJson(JSON.stringify(forbidden), 'f.json');
+        await waitFor(function () { return el('analysis-va-banner').textContent.includes('campo prohibido'); }, 'forbidden field');
+        assert(el('analysis-va-strip').hidden, 'Rejected import mutated state');
+
+        // Valid import with shifted-start warning and unmatched rally 3.
+        importJson(JSON.stringify(fixture), '01_rival.suggestions.json');
+        await waitFor(function () { return !el('analysis-va-strip').hidden; }, 'valid import');
+        assert(!el('analysis-va-banner').hidden && el('analysis-va-banner').textContent.includes('difiere'), 'Missing shifted-start warning');
+        assert(el('analysis-va-banner').textContent.includes('sin solapamiento'), 'Missing unmatched warning');
+        checkVaTouchTargets();
+
+        // Flagged chip pre-selects top candidate #5 and shows Revisar + Spanish reason.
+        var chip2 = document.querySelector('[data-va-select="c:2"]');
+        assert(chip2 && chip2.textContent.includes('#5') && chip2.textContent.includes('Revisar') &&
+            chip2.textContent.includes('Número oculto'), 'Flagged chip missing pre-selection or reason');
+
+        // Clicking chip seeks mocked player to t - 1.0s (12.0 - 1.0 = 11.0).
+        seekCalls = [];
+        chip2.click();
+        await waitFor(function () { return !!document.querySelector('.lg-va-editor'); }, 'editor open');
+        assert(seekCalls.some(function (v) { return Math.abs(v - 11.0) < 0.01; }),
+            'Chip click did not seek to t - 1.0: ' + JSON.stringify(seekCalls));
+        checkVaTouchTargets();
+
+        // Time-only nudge on flagged chip keeps it flagged (does NOT confirm).
+        document.querySelector('[data-va-nudge="0.1"]').click();
+        assert(document.querySelector('[data-va-select="c:2"]').textContent.includes('Revisar'),
+            'Time-only nudge wrongly confirmed flagged touch');
+        assert(document.querySelector('.lg-va-editor__hint').textContent.includes('no confirma'),
+            'Missing nudge hint');
+
+        // Accept reliable confirms ONLY unflagged id 1.
+        document.querySelector('[data-va-action="accept-reliable"]').click();
+        assert(document.querySelector('[data-va-select="c:1"]').textContent.includes('Confirmado'), 'Reliable not confirmed');
+        assert(document.querySelector('[data-va-select="c:2"]').textContent.includes('Revisar'), 'Accept reliable touched flagged 2');
+        assert(document.querySelector('[data-va-select="c:3"]').textContent.includes('Revisar'), 'Accept reliable touched flagged 3');
+        assert(document.querySelector('[data-va-select="c:4"]').textContent.includes('Revisar'), 'Accept reliable touched flagged 4');
+
+        // Confirm flagged id 2 explicitly (time is now 12.1, within 0.15s of 12.0).
+        document.querySelector('[data-va-select="c:2"]').click();
+        document.querySelector('[data-va-action="confirm-item"]').click();
+        assert(document.querySelector('[data-va-select="c:2"]').textContent.includes('Confirmado'), 'Flagged 2 not confirmed');
+
+        // Edit id 3: jersey 8 -> 12 and time 14.2 -> 14.5.
+        document.querySelector('[data-va-select="c:3"]').click();
+        document.querySelector('[data-va-jersey="12"]').click();
+        input('#va-edit-time', '14.5');
+        el('va-edit-time').dispatchEvent(new Event('change', {bubbles: true}));
+        assert(document.querySelector('[data-va-select="c:3"]').textContent.includes('Editado'), 'id 3 not edited');
+
+        // Delete id 4 with reason pickup.
+        document.querySelector('[data-va-select="c:4"]').click();
+        el('va-delete-reason').value = 'pickup';
+        el('va-delete-reason').dispatchEvent(new Event('change', {bubbles: true}));
+        document.querySelector('[data-va-action="delete-item"]').click();
+        assert(document.querySelector('[data-va-select="c:4"]').textContent.includes('Eliminado'), 'id 4 not deleted');
+
+        // Add missed touch: reject out-of-window first, then accept 16.0 with #7.
+        document.querySelector('[data-va-action="open-add"]').click();
+        document.querySelector('[data-va-add-jersey="7"]').click();
+        input('#va-add-time', '25.0');
+        document.querySelector('[data-va-action="save-add"]').click();
+        assert(el('va-add-error').textContent.includes('run_window'), 'Out-of-window add not rejected');
+        input('#va-add-time', '16.0');
+        document.querySelector('[data-va-action="save-add"]').click();
+        assert(document.querySelector('[data-va-select="a:1"]').textContent.includes('Añadido'), 'Added touch missing');
+        checkVaTouchTargets();
+
+        // Grade matching tokens for rally 1: 2S+ 5R! 12E# 7A#
+        [['2', 'S', '+'], ['5', 'R', '!'], ['12', 'E', '#'], ['7', 'A', '#']].forEach(function (t) {
+            document.querySelector('[data-player="' + t[0] + '"]').click();
+            document.querySelector('[data-action="' + t[1] + '"]').click();
+            document.querySelector('[data-grade="' + t[2] + '"]').click();
+        });
+        // Advance to rally 2 (saves rally 1) and ignore suggestions.
+        el('replay-next').click();
+        await waitFor(function () { return el('analysis-va-strip').textContent.includes('1 por revisar'); }, 'rally 2');
+        document.querySelector('[data-va-action="ignore"]').click();
+        assert(el('analysis-va-strip').textContent.includes('ignoradas'), 'Ignore not reflected');
+
+        if (query.get('layout') === '1' || window.parent !== window || query.get('theme') === 'dark') {
+            checkVaTouchTargets();
+            finish('PASS');
+            return;
+        }
+
+        // Wait for IndexedDB write before reload.
+        var persisted = false;
+        await waitFor(function () {
+            records().then(function (list) {
+                persisted = list.some(function (d) {
+                    return d.analysis && d.analysis.vaMeta &&
+                        d.analysis.sets[0].rallies[0].tokens.join(' ') === '2S+ 5R! 12E# 7A#' &&
+                        d.analysis.sets[0].rallies[1].va &&
+                        d.analysis.sets[0].rallies[1].va.status === 'ignored';
+                });
+            });
+            return persisted;
+        }, 'assisted IndexedDB save');
+        sessionStorage.setItem('logger-assisted-phase', 'reload');
+        location.reload();
+    }
     window.addEventListener('DOMContentLoaded', function () {
         var query = new URLSearchParams(location.search);
         if (query.has('theme')) document.documentElement.dataset.theme = query.get('theme');
         waitFor(function () { return document.querySelector('.lg-set__start-v'); }, 'initial render').then(async function () {
+            if (query.has('assisted')) {
+                await runAssistedTests(query);
+                return;
+            }
             if (sessionStorage.getItem('logger-start-phase') === 'legacy') {
                 assert(document.querySelector('.lg-set__start-v').value === '', 'Old draft has team offset');
                 assert(document.querySelector('.lg-set__start-r').value === '', 'Old draft has rival offset');

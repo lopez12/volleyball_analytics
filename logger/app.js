@@ -35,6 +35,34 @@
   var RECENT_RALLY_LIMIT = 10;   // rallies shown before older ones collapse
   // Seconds subtracted from an auto-captured reception start; tune against representative videos.
   var RECEPTION_LEAD_IN_SECS = 4;
+  // Phase 1 assisted review constants (#77 v1, mirror video_ai/contacts.py & feedback.py).
+  var VA_SCHEMA_VERSION = 1;
+  var VA_SUGGESTIONS_KIND = 'va-suggestions';
+  var VA_FEEDBACK_KIND = 'va-feedback';
+  var VA_TOUCHES_KIND = 'va-touch-times';
+  var VA_TIMING_TOLERANCE_S = 0.15;
+  var VA_HEX64 = /^[0-9a-f]{64}$/;
+  var VA_FORBIDDEN_KEYS = ['grade', 'action', 'outcome', 'zone', 'coordinates', 'quality'];
+  var VA_DELETE_REASONS = [
+    ['pickup', 'Recogida'],
+    ['opponent', 'Rival'],
+    ['duplicate', 'Duplicado'],
+    ['other', 'Otro']
+  ];
+  var VA_REASON_LABELS = {
+    low_contact_confidence: 'Contacto dudoso',
+    low_id_confidence: 'Confianza baja',
+    occluded_number: 'Número oculto',
+    simultaneous_contact: 'Contacto simultáneo',
+    team_unknown: 'Equipo desconocido',
+    lineup_unknown: 'Alineación desconocida',
+    inferred: 'Inferido'
+  };
+  var VA_ROTATION_LABELS = {
+    unknown: 'Rotación desconocida',
+    unknown_first_server: 'Primer saque desconocido',
+    unknown_start_rotation: 'Rotación inicial desconocida'
+  };
 
   // ---------------------------------------------------------------
   // Module state
@@ -47,6 +75,11 @@
   var numBuf = '';         // keyboard digit accumulator for player numbers
   var saveTimer = null;
   var ralliesExpanded = false;   // transient: reveal collapsed older rallies
+  var vaSelectedKey = null;      // transient: selected assisted touch key
+  var vaAddOpen = false;         // transient: inline add-touch form open
+  var vaAddDraft = null;         // transient: { jersey, t, note, error }
+  var vaNotice = null;           // transient: { kind: 'error'|'warn'|'info', lines: [] }
+  var vaEditorError = '';        // transient: inline error inside chip editor
 
   // YouTube IFrame Player API state (Brief 4/6). The plain <iframe> is upgraded
   // to a controllable player so rally timestamps can be captured (getCurrentTime)
@@ -396,7 +429,7 @@
   // straight to the canonical .txt grammar, so the log stays valid at
   // all times (validate_logs.py roster/@set/@youtube/outcome rules).
   // ---------------------------------------------------------------
-  function emptyEntry() { return { tokens: [], outcome: null, start: null, end: null, startAuto: false }; }
+  function emptyEntry() { return { tokens: [], outcome: null, start: null, end: null, startAuto: false, va: null }; }
 
   function newAnalysis(s) {
     var sets = (s.sets || []).map(function (st) {
@@ -822,6 +855,8 @@
     if (titleEl) titleEl.textContent = (session && session.title) || 'Análisis del partido';
     if (!analysis) return;
     renderSetTabs();
+    renderVaToolbar();
+    renderVaBanner();
     renderVideo();
     renderCapture();
     renderRoster();
@@ -830,6 +865,7 @@
     renderOutcomes();
     renderRallies();
     renderReplay();
+    renderVaStrip();
     updateSendState();
   }
 
@@ -850,11 +886,14 @@
     if (!gradingActive()) return;
     var set = currentSet();
     if (!set || analysis.cursor >= set.rallies.length) return;
+    var prev = set.rallies[analysis.cursor] || {};
     var e = analysis.entry;
-    set.rallies[analysis.cursor] = {
+    var saved = {
       tokens: e.tokens.slice(), outcome: e.outcome,
       start: resolveStart(e, set, analysis.cursor), end: e.end
     };
+    if (e.va || prev.va) saved.va = e.va || prev.va;
+    set.rallies[analysis.cursor] = saved;
   }
 
   // Load rally `idx` into the entry and seek the video to its start.
@@ -865,8 +904,10 @@
     var r = set.rallies[idx];
     analysis.entry = {
       tokens: r.tokens.slice(), outcome: r.outcome,
-      start: (r.start != null ? r.start : null), end: (r.end != null ? r.end : null), startAuto: false
+      start: (r.start != null ? r.start : null), end: (r.end != null ? r.end : null),
+      startAuto: false, va: r.va || null
     };
+    vaResetTransient();
     resetSelection();
     renderAnalysis();
     if (r.start != null) { videoController.seekTo(r.start); videoController.play(); }
@@ -972,14 +1013,17 @@
     var end = (e.end != null) ? e.end : nowVideoTime();   // keep an explicitly marked end
     e.end = end;
     var set = currentSet();
-    set.rallies.push({
+    var pushed = {
       tokens: e.tokens.slice(), outcome: e.outcome,
       start: resolveStart(e, set, -1), end: end
-    });
+    };
+    if (e.va) pushed.va = e.va;
+    set.rallies.push(pushed);
     analysis.entry = emptyEntry();
+    vaResetTransient();
     resetSelection();
     renderRoster(); renderActions(); renderChain(); renderOutcomes();
-    renderRallies(); updateSendState(); renderCapture();
+    renderRallies(); renderVaStrip(); renderVaToolbar(); updateSendState(); renderCapture();
     saveDraftNow();
   }
 
@@ -998,15 +1042,19 @@
     var r = set.rallies.splice(idx, 1)[0];
     // Don't lose an in-progress rally: commit it before loading the edited one.
     if (analysis.entry.tokens.length || analysis.entry.outcome) {
-      set.rallies.push({
+      var prev = {
         tokens: analysis.entry.tokens.slice(), outcome: analysis.entry.outcome,
         start: resolveStart(analysis.entry, set, -1), end: analysis.entry.end
-      });
+      };
+      if (analysis.entry.va) prev.va = analysis.entry.va;
+      set.rallies.push(prev);
     }
     analysis.entry = {
       tokens: r.tokens.slice(), outcome: r.outcome,
-      start: (r.start != null ? r.start : null), end: (r.end != null ? r.end : null), startAuto: false
+      start: (r.start != null ? r.start : null), end: (r.end != null ? r.end : null),
+      startAuto: false, va: r.va || null
     };
+    vaResetTransient();
     resetSelection();
     renderAnalysis();
     saveDraftNow();
@@ -1027,6 +1075,7 @@
     ralliesExpanded = false;   // each set view starts compact
     analysis.cursor = -1;
     analysis.entry = emptyEntry();
+    vaResetTransient();
     resetSelection();
     renderAnalysis();
     saveDraftNow();
@@ -1044,6 +1093,1091 @@
     if (analysis.currentSet >= analysis.sets.length) analysis.currentSet = analysis.sets.length - 1;
     renderAnalysis();
     saveDraftNow();
+  }
+
+  // ---------------------------------------------------------------
+  // Phase 1 assisted review (#77 v1) — pure client-side sidecar over
+  // analysis.sets[].rallies[].va. Never alters buildLog() .txt output.
+  // ---------------------------------------------------------------
+  function vaResetTransient() {
+    vaSelectedKey = null;
+    vaAddOpen = false;
+    vaAddDraft = null;
+    vaEditorError = '';
+  }
+
+  function vaIsFiniteNum(v) { return typeof v === 'number' && isFinite(v); }
+  function vaRound3(v) { return Math.round(v * 1000) / 1000; }
+
+  function fmtClockDec(sec) {
+    if (!vaIsFiniteNum(sec)) return '—';
+    var clamped = Math.max(0, sec);
+    var m = Math.floor(clamped / 60);
+    var r = Math.round((clamped - m * 60) * 10) / 10;
+    if (r >= 60) { m += 1; r -= 60; }
+    var whole = Math.floor(r);
+    var dec = Math.round((r - whole) * 10);
+    return m + ':' + (whole < 10 ? '0' : '') + whole + '.' + dec;
+  }
+
+  function vaFindForbiddenKey(obj, path) {
+    if (!obj || typeof obj !== 'object') return null;
+    if (Array.isArray(obj)) {
+      for (var i = 0; i < obj.length; i++) {
+        var f = vaFindForbiddenKey(obj[i], path + '[' + i + ']');
+        if (f) return f;
+      }
+      return null;
+    }
+    var keys = Object.keys(obj);
+    for (var j = 0; j < keys.length; j++) {
+      var k = keys[j];
+      if (VA_FORBIDDEN_KEYS.indexOf(k) !== -1) return path + '.' + k;
+      var nested = vaFindForbiddenKey(obj[k], path + '.' + k);
+      if (nested) return nested;
+    }
+    return null;
+  }
+
+  function vaValidWindow(win) {
+    return Array.isArray(win) && win.length === 2 &&
+      vaIsFiniteNum(win[0]) && vaIsFiniteNum(win[1]) && win[0] <= win[1];
+  }
+
+  function vaSessionDataset() {
+    if (!session || !session.team_slug || !session.tournament_slug) return '';
+    return session.team_slug + '/' + session.tournament_slug;
+  }
+
+  function vaSessionMatchFile() {
+    if (!session || !session.filename) return '';
+    return String(session.filename).replace(/\.txt$/i, '');
+  }
+
+  function vaReasonLabel(reason) {
+    return VA_REASON_LABELS[reason] || reason;
+  }
+
+  function vaDeleteReasonLabel(code) {
+    for (var i = 0; i < VA_DELETE_REASONS.length; i++) {
+      if (VA_DELETE_REASONS[i][0] === code) return VA_DELETE_REASONS[i][1];
+    }
+    return code || 'Otro';
+  }
+
+  function vaActiveVa() {
+    if (!analysis) return null;
+    if (gradingActive()) {
+      var set = currentSet();
+      var r = set && set.rallies[analysis.cursor];
+      return (r && r.va) ? r.va : null;
+    }
+    return (analysis.entry && analysis.entry.va) ? analysis.entry.va : null;
+  }
+
+  function vaCopyOriginal(orig) {
+    return {
+      t: orig.t,
+      team: orig.team,
+      jersey: orig.jersey == null ? null : String(orig.jersey),
+      needs_review: !!orig.needs_review
+    };
+  }
+
+  function vaFindItem(va, key) {
+    if (!va || !key) return null;
+    for (var i = 0; i < va.items.length; i++) {
+      if (va.items[i].local_key === key) return va.items[i];
+    }
+    return null;
+  }
+
+  function vaNextAddedKey(va) {
+    va.next_add_seq = (va.next_add_seq || 0) + 1;
+    return 'a:' + va.next_add_seq;
+  }
+
+  function vaCountSummary() {
+    var out = { rallies: 0, ignored: 0, pendingFlagged: 0, decided: 0, hasTouches: false };
+    if (!analysis) return out;
+    analysis.sets.forEach(function (set) {
+      set.rallies.forEach(function (r) {
+        if (!r.va) return;
+        out.rallies += 1;
+        if (r.va.status === 'ignored') { out.ignored += 1; return; }
+        r.va.items.forEach(function (item) {
+          if (item.decision !== null) out.decided += 1;
+          else if (item.needs_review) out.pendingFlagged += 1;
+        });
+      });
+    });
+    var tDoc = buildTouchesExport();
+    out.hasTouches = !!(tDoc && tDoc.sets.length);
+    return out;
+  }
+
+  function vaNoticeHtml(kind, lines) {
+    var cls = kind === 'error' ? 'lg-va-banner--error'
+      : (kind === 'warn' ? 'lg-va-banner--warn' : 'lg-va-banner--info');
+    var items = (lines || []).map(function (ln) { return '<li>' + esc(ln) + '</li>'; }).join('');
+    return { cls: cls, html: '<ul class="lg-va-banner__list">' + items + '</ul>' };
+  }
+
+  function renderVaBanner() {
+    var el = byId('analysis-va-banner');
+    if (!el) return;
+    var lines = [];
+    var kind = 'warn';
+    if (vaNotice && vaNotice.lines && vaNotice.lines.length) {
+      kind = vaNotice.kind;
+      lines = lines.concat(vaNotice.lines);
+    }
+    var va = vaActiveVa();
+    if (va && va.rotation_status && va.rotation_status !== 'known' && va.status !== 'ignored') {
+      var rLabel = VA_ROTATION_LABELS[va.rotation_status] || va.rotation_status;
+      lines.push('Aviso de rotación en este rally: ' + rLabel + '.');
+    }
+    if (!lines.length) {
+      el.hidden = true;
+      el.innerHTML = '';
+      el.className = 'lg-notice lg-va-banner';
+      return;
+    }
+    var rendered = vaNoticeHtml(kind, lines);
+    el.hidden = false;
+    el.className = 'lg-notice lg-va-banner ' + rendered.cls;
+    el.innerHTML = rendered.html;
+  }
+
+  function renderVaToolbar() {
+    var status = byId('analysis-va-status');
+    if (!status) return;
+    var meta = analysis && analysis.vaMeta;
+    if (!meta) {
+      status.hidden = true;
+      status.textContent = '';
+      return;
+    }
+    var stats = vaCountSummary();
+    status.hidden = false;
+    status.textContent = stats.rallies + ' rally(s) con sugerencias · ' +
+      stats.decided + ' decisión(es) · ' + stats.pendingFlagged + ' por revisar';
+  }
+
+  function vaItemStateInfo(item) {
+    if (item.decision === 'delete') {
+      return {
+        cls: 'lg-va-chip--deleted',
+        badge: '✕ Eliminado · ' + vaDeleteReasonLabel(item.delete_reason)
+      };
+    }
+    if (item.decision === 'add') return { cls: 'lg-va-chip--added', badge: '+ Añadido' };
+    if (item.decision === 'edit') return { cls: 'lg-va-chip--edited', badge: '✎ Editado' };
+    if (item.decision === 'confirm') return { cls: 'lg-va-chip--confirmed', badge: '✓ Confirmado' };
+    if (item.needs_review) {
+      var why = (item.review_reasons || []).map(vaReasonLabel).join(', ');
+      return { cls: 'lg-va-chip--flagged', badge: '⚠ Revisar' + (why ? ' · ' + why : '') };
+    }
+    return { cls: '', badge: 'Confiable' };
+  }
+
+  function vaRenderEditor(va, item) {
+    var orig = item.original;
+    var origText = orig
+      ? ('Predicción original: #' + (orig.jersey || '?') + ' · ' + orig.team + ' · ' +
+         fmtClockDec(orig.t) + (orig.needs_review ? ' (marcada)' : ''))
+      : 'Toque añadido manualmente';
+    var reasons = (item.review_reasons || []).map(vaReasonLabel);
+    var reasonHtml = reasons.length
+      ? '<p class="lg-va-editor__reasons">Motivo: ' + esc(reasons.join(', ')) + '</p>'
+      : '';
+    var nudgeHint = (item.needs_review && item.decision === null && item.nudged_only)
+      ? '<p class="lg-va-editor__hint">Ajustar el tiempo no confirma un toque marcado; confirma o elige jugadora.</p>'
+      : '';
+    var errHtml = vaEditorError
+      ? '<p class="lg-error lg-va-editor__error" role="alert" style="display:block">' + esc(vaEditorError) + '</p>'
+      : '';
+
+    var seen = {};
+    var jerseyBtns = [];
+    (item.candidates || []).forEach(function (cand) {
+      var j = cand && cand.jersey != null ? String(cand.jersey) : '';
+      if (!j || seen[j] || !isRosterNumber(j)) return;
+      seen[j] = true;
+      var pct = vaIsFiniteNum(cand.score) ? (' ' + Math.round(cand.score * 100) + '%') : '';
+      var active = (item.team === 'own' && item.jersey === j) ? ' is-selected' : '';
+      jerseyBtns.push(
+        '<button type="button" class="lg-btn-ghost lg-va-jbtn lg-va-jbtn--cand' + active +
+        '" data-va-jersey="' + esc(j) + '">#' + esc(j) + esc(pct) + '</button>'
+      );
+    });
+    rosterNums().sort(function (a, b) { return (+a) - (+b); }).forEach(function (j) {
+      if (seen[j]) return;
+      var active = (item.team === 'own' && item.jersey === j) ? ' is-selected' : '';
+      jerseyBtns.push(
+        '<button type="button" class="lg-btn-ghost lg-va-jbtn' + active +
+        '" data-va-jersey="' + esc(j) + '">#' + esc(j) + '</button>'
+      );
+    });
+
+    var canConfirm = item.team === 'own' && !!item.jersey && isRosterNumber(item.jersey);
+    var reasonOpts = VA_DELETE_REASONS.map(function (pair) {
+      var selAttr = (item.delete_reason || 'pickup') === pair[0] ? ' selected' : '';
+      return '<option value="' + esc(pair[0]) + '"' + selAttr + '>' + esc(pair[1]) + '</option>';
+    }).join('');
+    var videoBtnDisabled = videoController.isReady() ? '' : ' disabled';
+    var winText = vaValidWindow(va.run_window)
+      ? ('Rango válido: ' + fmtClockDec(va.run_window[0]) + '–' + fmtClockDec(va.run_window[1]) +
+         ' (' + vaRound3(va.run_window[0]) + '–' + vaRound3(va.run_window[1]) + ' s)')
+      : '';
+
+    var actionsHtml = (item.decision === 'delete')
+      ? '<button type="button" class="lg-btn-ghost lg-va-btn" data-va-action="restore-item">↩ Restaurar toque</button>'
+      : '<button type="button" class="btn-success lg-va-btn" data-va-action="confirm-item"' +
+        (canConfirm ? '' : ' disabled') + '>✓ Confirmar</button>';
+
+    var deleteBlock = (item.decision === 'delete') ? '' : (
+      '<div class="lg-va-delete-row">' +
+        '<select id="va-delete-reason" aria-label="Motivo de eliminación">' + reasonOpts + '</select>' +
+        '<button type="button" class="lg-btn-ghost lg-va-btn lg-va-btn--danger" data-va-action="delete-item">🗑 Eliminar toque</button>' +
+      '</div>'
+    );
+
+    return '<div class="lg-va-editor" role="region" aria-label="Editor de toque">' +
+      '<div class="lg-va-editor__head">' +
+        '<span class="lg-va-editor__orig">' + esc(origText) + '</span>' +
+        '<button type="button" class="lg-btn-ghost lg-va-btn" data-va-action="close-editor">Cerrar</button>' +
+      '</div>' +
+      reasonHtml + nudgeHint +
+      '<div class="lg-va-editor__section">' +
+        '<span class="lg-field__label">Jugadora</span>' +
+        '<div class="lg-va-jerseys">' + jerseyBtns.join('') + '</div>' +
+      '</div>' +
+      '<div class="lg-va-editor__section">' +
+        '<label for="va-edit-time" class="lg-field__label">Tiempo (s) ' + esc(winText) + '</label>' +
+        '<div class="lg-va-time-row">' +
+          '<button type="button" class="lg-btn-ghost lg-va-btn" data-va-nudge="-0.1">−0.1 s</button>' +
+          '<input type="number" id="va-edit-time" step="0.05" value="' + esc(vaRound3(item.t)) + '">' +
+          '<button type="button" class="lg-btn-ghost lg-va-btn" data-va-nudge="0.1">+0.1 s</button>' +
+          '<button type="button" class="lg-btn-ghost lg-va-btn" data-va-action="use-video-time"' + videoBtnDisabled + '>⏱ Tiempo actual</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="lg-va-editor__section">' +
+        '<label for="va-edit-note" class="lg-field__label">Nota (opcional)</label>' +
+        '<input type="text" id="va-edit-note" class="lg-va-note-input" placeholder="Nota opcional…" value="' + esc(item.note || '') + '">' +
+      '</div>' +
+      errHtml +
+      '<div class="lg-va-editor__actions">' + actionsHtml + '</div>' +
+      deleteBlock +
+    '</div>';
+  }
+
+  function vaRenderAddForm(va) {
+    if (!vaAddDraft) {
+      var defT = vaValidWindow(va.run_window) ? vaRound3(va.run_window[0]) : 0;
+      vaAddDraft = { jersey: '', t: String(defT), note: '', error: '' };
+    }
+    var jerseyBtns = rosterNums().sort(function (a, b) { return (+a) - (+b); }).map(function (j) {
+      var active = vaAddDraft.jersey === j ? ' is-selected' : '';
+      return '<button type="button" class="lg-btn-ghost lg-va-jbtn' + active +
+        '" data-va-add-jersey="' + esc(j) + '">#' + esc(j) + '</button>';
+    }).join('');
+    var videoBtnDisabled = videoController.isReady() ? '' : ' disabled';
+    var winText = vaValidWindow(va.run_window)
+      ? ('Rango válido: ' + vaRound3(va.run_window[0]) + '–' + vaRound3(va.run_window[1]) + ' s')
+      : '';
+    var errHtml = vaAddDraft.error
+      ? '<p id="va-add-error" class="lg-error lg-va-editor__error" role="alert" style="display:block">' +
+        esc(vaAddDraft.error) + '</p>'
+      : '<p id="va-add-error" class="lg-error lg-va-editor__error" role="alert"></p>';
+    return '<div class="lg-va-editor" role="region" aria-label="Añadir toque">' +
+      '<div class="lg-va-editor__head">' +
+        '<span class="lg-va-editor__orig">Añadir toque perdido</span>' +
+        '<button type="button" class="lg-btn-ghost lg-va-btn" data-va-action="cancel-add">Cancelar</button>' +
+      '</div>' +
+      '<div class="lg-va-editor__section">' +
+        '<span class="lg-field__label">Jugadora</span>' +
+        '<div class="lg-va-jerseys">' + jerseyBtns + '</div>' +
+      '</div>' +
+      '<div class="lg-va-editor__section">' +
+        '<label for="va-add-time" class="lg-field__label">Tiempo (s) ' + esc(winText) + '</label>' +
+        '<div class="lg-va-time-row">' +
+          '<input type="number" id="va-add-time" step="0.05" value="' + esc(vaAddDraft.t) + '">' +
+          '<button type="button" class="lg-btn-ghost lg-va-btn" data-va-action="add-use-video-time"' + videoBtnDisabled + '>⏱ Tiempo actual</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="lg-va-editor__section">' +
+        '<label for="va-add-note" class="lg-field__label">Nota (opcional)</label>' +
+        '<input type="text" id="va-add-note" class="lg-va-note-input" placeholder="Nota opcional…" value="' + esc(vaAddDraft.note) + '">' +
+      '</div>' +
+      errHtml +
+      '<div class="lg-va-editor__actions">' +
+        '<button type="button" class="btn-success lg-va-btn" data-va-action="save-add">✓ Guardar toque</button>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function renderVaStrip() {
+    var host = byId('analysis-va-strip');
+    if (!host) return;
+    var va = vaActiveVa();
+    if (!va) {
+      host.hidden = true;
+      host.innerHTML = '';
+      return;
+    }
+    host.hidden = false;
+    var isIgnored = va.status === 'ignored';
+    var confirmed = 0, edited = 0, added = 0, pendingFlag = 0;
+    va.items.forEach(function (it) {
+      if (it.decision === 'confirm') confirmed += 1;
+      else if (it.decision === 'edit') edited += 1;
+      else if (it.decision === 'add') added += 1;
+      else if (it.decision === null && it.needs_review) pendingFlag += 1;
+    });
+
+    var rotBadge = (va.rotation_status && va.rotation_status !== 'known' && !isIgnored)
+      ? '<span class="lg-va-rot-badge">⚠ ' + esc(VA_ROTATION_LABELS[va.rotation_status] || va.rotation_status) + '</span>'
+      : '';
+    var summary = isIgnored
+      ? 'Sugerencias ignoradas para este rally'
+      : (confirmed + edited + added) + ' listo(s) · ' + pendingFlag + ' por revisar';
+
+    var headerBtns = isIgnored
+      ? '<button type="button" class="lg-btn-ghost lg-va-btn" data-va-action="unignore">Restaurar sugerencias</button>'
+      : '<button type="button" class="lg-btn-ghost lg-va-btn" data-va-action="accept-reliable">✓ Aceptar confiables</button>' +
+        '<button type="button" class="lg-btn-ghost lg-va-btn" data-va-action="open-add">➕ Añadir toque</button>' +
+        '<button type="button" class="lg-btn-ghost lg-va-btn" data-va-action="ignore">Ignorar sugerencias</button>';
+
+    var body = '';
+    if (!isIgnored) {
+      var entries = [];
+      va.items.forEach(function (it) {
+        entries.push({ kind: 'own', t: it.t, item: it });
+      });
+      (va.opponent_contacts || []).forEach(function (op) {
+        entries.push({ kind: 'opp', t: op.t, opp: op });
+      });
+      entries.sort(function (a, b) { return a.t - b.t; });
+      var chips = entries.map(function (entry) {
+        if (entry.kind === 'opp') {
+          return '<button type="button" class="lg-va-opp" data-va-seek="' + esc(entry.t) +
+            '" title="Contacto rival (solo contexto)">Rival · ' + esc(fmtClockDec(entry.t)) + '</button>';
+        }
+        var it = entry.item;
+        var info = vaItemStateInfo(it);
+        var selected = vaSelectedKey === it.local_key;
+        var label = '#' + (it.jersey || '?') + ' · ' + fmtClockDec(it.t);
+        return '<button type="button" class="lg-va-chip ' + info.cls +
+          (selected ? ' is-selected' : '') + '" data-va-select="' + esc(it.local_key) +
+          '" aria-pressed="' + (selected ? 'true' : 'false') + '">' +
+          '<span class="lg-va-chip__main">' + esc(label) + '</span>' +
+          '<span class="lg-va-chip__badge">' + esc(info.badge) + '</span></button>';
+      }).join('');
+      body += '<div class="lg-va-chips">' + (chips || '<span class="lg-chips__empty">Sin sugerencias para este rally.</span>') + '</div>';
+      var activeItem = vaFindItem(va, vaSelectedKey);
+      if (activeItem) body += vaRenderEditor(va, activeItem);
+      if (vaAddOpen) body += vaRenderAddForm(va);
+    }
+
+    host.innerHTML =
+      '<div class="lg-va-strip__head">' +
+        '<div class="lg-va-strip__meta">' +
+          '<span class="lg-va-strip__title">Sugerencias Fase 1</span>' +
+          '<span class="lg-va-strip__summary">' + esc(summary) + '</span>' +
+          rotBadge +
+        '</div>' +
+        '<div class="lg-va-strip__actions">' + headerBtns + '</div>' +
+      '</div>' + body;
+  }
+
+  function vaRenderReview() {
+    var summaryEl = byId('review-va-summary');
+    var bannerEl = byId('review-va-banner');
+    var touchesBtn = byId('review-export-touches');
+    var feedbackBtn = byId('review-export-feedback');
+    var stats = vaCountSummary();
+    var hasMeta = !!(analysis && analysis.vaMeta && stats.rallies > 0);
+    if (touchesBtn) touchesBtn.hidden = !stats.hasTouches;
+    if (feedbackBtn) feedbackBtn.hidden = !hasMeta;
+    if (summaryEl) {
+      if (hasMeta) {
+        summaryEl.hidden = false;
+        summaryEl.textContent = 'Asistido: ' + stats.rallies + ' rally(s) · ' +
+          stats.decided + ' decisión(es) · ' + stats.ignored + ' ignorado(s) · ' +
+          stats.pendingFlagged + ' por revisar' +
+          (stats.hasTouches ? ' · touches.json listo' : ' · touches.json pendiente (requiere línea de tiempo completa)');
+      } else {
+        summaryEl.hidden = true;
+        summaryEl.textContent = '';
+      }
+    }
+    if (bannerEl) {
+      if (vaNotice && vaNotice.lines && vaNotice.lines.length) {
+        var r = vaNoticeHtml(vaNotice.kind, vaNotice.lines);
+        bannerEl.hidden = false;
+        bannerEl.className = 'lg-notice lg-va-banner ' + r.cls;
+        bannerEl.innerHTML = r.html;
+      } else {
+        bannerEl.hidden = true;
+        bannerEl.innerHTML = '';
+      }
+    }
+  }
+
+  function vaValidateAndSetTime(va, item, rawVal) {
+    var num = parseFloat(rawVal);
+    if (!vaIsFiniteNum(num) || num < 0) {
+      vaEditorError = 'Introduce un tiempo válido en segundos (>= 0).';
+      return false;
+    }
+    if (vaValidWindow(va.run_window) && (num < va.run_window[0] || num > va.run_window[1])) {
+      vaEditorError = 'El tiempo ' + vaRound3(num) + ' s está fuera de run_window [' +
+        vaRound3(va.run_window[0]) + ', ' + vaRound3(va.run_window[1]) + '].';
+      return false;
+    }
+    vaEditorError = '';
+    item.t = vaRound3(num);
+    if (item.decision !== 'add' && item.needs_review && item.decision === null) {
+      // Time-only nudge on a flagged touch never confirms identity.
+      item.nudged_only = true;
+    } else if (item.decision !== 'add' && item.original) {
+      var orig = item.original;
+      var changed = item.team !== orig.team ||
+        (orig.jersey != null && item.jersey !== orig.jersey) ||
+        Math.abs(item.t - orig.t) > VA_TIMING_TOLERANCE_S;
+      if (changed) item.decision = 'edit';
+      else if (item.decision === 'edit') item.decision = 'confirm';
+    }
+    return true;
+  }
+
+  function vaHandleAction(action, el) {
+    var va = vaActiveVa();
+    if (!va) return;
+    if (action === 'ignore') {
+      va.status = 'ignored';
+      vaResetTransient();
+      saveDraftNow();
+      renderAnalysis();
+      return;
+    }
+    if (action === 'unignore') {
+      va.status = 'reviewed';
+      saveDraftNow();
+      renderAnalysis();
+      return;
+    }
+    if (action === 'accept-reliable') {
+      va.items.forEach(function (it) {
+        if (!it.needs_review && it.decision === null && it.team === 'own' &&
+            it.jersey && isRosterNumber(it.jersey)) {
+          it.decision = 'confirm';
+          it.nudged_only = false;
+        }
+      });
+      saveDraftNow();
+      renderAnalysis();
+      return;
+    }
+    if (action === 'open-add') {
+      vaSelectedKey = null;
+      vaEditorError = '';
+      vaAddOpen = true;
+      var curT = nowVideoTime();
+      var defT = (curT != null && vaValidWindow(va.run_window) &&
+        curT >= va.run_window[0] && curT <= va.run_window[1])
+        ? vaRound3(curT)
+        : (vaValidWindow(va.run_window) ? vaRound3(va.run_window[0]) : 0);
+      vaAddDraft = { jersey: '', t: String(defT), note: '', error: '' };
+      renderVaStrip();
+      return;
+    }
+    if (action === 'cancel-add') {
+      vaAddOpen = false;
+      vaAddDraft = null;
+      renderVaStrip();
+      return;
+    }
+    if (action === 'add-use-video-time') {
+      var vt = nowVideoTime();
+      if (vt != null && vaAddDraft) {
+        vaAddDraft.t = String(vaRound3(vt));
+        vaAddDraft.error = '';
+        renderVaStrip();
+      }
+      return;
+    }
+    if (action === 'save-add') {
+      if (!vaAddDraft) return;
+      var tInput = byId('va-add-time');
+      var nInput = byId('va-add-note');
+      if (tInput) vaAddDraft.t = tInput.value;
+      if (nInput) vaAddDraft.note = nInput.value;
+      if (!vaAddDraft.jersey || !isRosterNumber(vaAddDraft.jersey)) {
+        vaAddDraft.error = 'Selecciona una jugadora del roster.';
+        renderVaStrip();
+        return;
+      }
+      var addT = parseFloat(vaAddDraft.t);
+      if (!vaIsFiniteNum(addT) || addT < 0) {
+        vaAddDraft.error = 'Introduce un tiempo válido en segundos (>= 0).';
+        renderVaStrip();
+        return;
+      }
+      if (vaValidWindow(va.run_window) && (addT < va.run_window[0] || addT > va.run_window[1])) {
+        vaAddDraft.error = 'El tiempo ' + vaRound3(addT) + ' s está fuera de run_window [' +
+          vaRound3(va.run_window[0]) + ', ' + vaRound3(va.run_window[1]) + '].';
+        renderVaStrip();
+        return;
+      }
+      va.items.push({
+        local_key: vaNextAddedKey(va),
+        contact_id: null,
+        t: vaRound3(addT),
+        team: 'own',
+        jersey: vaAddDraft.jersey,
+        needs_review: false,
+        review_reasons: [],
+        candidates: [],
+        source: 'human',
+        original: null,
+        decision: 'add',
+        delete_reason: null,
+        note: (vaAddDraft.note || '').trim(),
+        nudged_only: false
+      });
+      vaAddOpen = false;
+      vaAddDraft = null;
+      saveDraftNow();
+      renderAnalysis();
+      return;
+    }
+    if (action === 'close-editor') {
+      vaSelectedKey = null;
+      vaEditorError = '';
+      renderVaStrip();
+      return;
+    }
+
+    var item = vaFindItem(va, vaSelectedKey);
+    if (!item) return;
+
+    if (action === 'use-video-time') {
+      var cur = nowVideoTime();
+      if (cur != null) {
+        vaValidateAndSetTime(va, item, cur);
+        saveDraftNow();
+        renderAnalysis();
+      }
+      return;
+    }
+    if (action === 'confirm-item') {
+      if (item.team !== 'own' || !item.jersey || !isRosterNumber(item.jersey)) {
+        vaEditorError = 'Elige una jugadora del roster antes de confirmar.';
+        renderVaStrip();
+        return;
+      }
+      var orig = item.original;
+      item.nudged_only = false;
+      vaEditorError = '';
+      if (item.decision === 'add') {
+        item.decision = 'add';
+      } else if (orig && (orig.team !== 'own' ||
+          (orig.jersey != null && item.jersey !== orig.jersey) ||
+          Math.abs(item.t - orig.t) > VA_TIMING_TOLERANCE_S)) {
+        item.decision = 'edit';
+      } else {
+        item.decision = 'confirm';
+      }
+      saveDraftNow();
+      renderAnalysis();
+      return;
+    }
+    if (action === 'delete-item') {
+      if (item.decision === 'add') {
+        va.items = va.items.filter(function (x) { return x.local_key !== item.local_key; });
+        vaSelectedKey = null;
+        vaEditorError = '';
+      } else {
+        var selReason = byId('va-delete-reason');
+        var noteEl = byId('va-edit-note');
+        item.delete_reason = (selReason && selReason.value) || 'pickup';
+        if (noteEl) item.note = noteEl.value.trim();
+        item.decision = 'delete';
+        item.nudged_only = false;
+        vaEditorError = '';
+      }
+      saveDraftNow();
+      renderAnalysis();
+      return;
+    }
+    if (action === 'restore-item') {
+      item.decision = null;
+      item.delete_reason = null;
+      item.nudged_only = false;
+      vaEditorError = '';
+      saveDraftNow();
+      renderAnalysis();
+      return;
+    }
+  }
+
+  function vaHandleSelectChip(key) {
+    var va = vaActiveVa();
+    if (!va) return;
+    var item = vaFindItem(va, key);
+    if (!item) return;
+    vaSelectedKey = key;
+    vaAddOpen = false;
+    vaEditorError = '';
+    videoController.seekTo(Math.max(0, item.t - 1.0));
+    if (item.team === 'own' && item.jersey && isRosterNumber(item.jersey)) {
+      selectPlayer(item.jersey);
+    }
+    renderVaStrip();
+  }
+
+  function vaHandlePickJersey(jersey) {
+    var va = vaActiveVa();
+    if (!va) return;
+    var item = vaFindItem(va, vaSelectedKey);
+    if (!item || !isRosterNumber(jersey)) return;
+    item.team = 'own';
+    item.jersey = jersey;
+    item.nudged_only = false;
+    vaEditorError = '';
+    if (item.decision === 'add') {
+      item.decision = 'add';
+    } else if (item.original && (item.original.team !== 'own' ||
+        (item.original.jersey != null && item.original.jersey !== jersey) ||
+        Math.abs(item.t - item.original.t) > VA_TIMING_TOLERANCE_S)) {
+      item.decision = 'edit';
+    } else {
+      item.decision = 'confirm';
+    }
+    saveDraftNow();
+    renderAnalysis();
+  }
+
+  function vaHandleNudge(delta) {
+    var va = vaActiveVa();
+    if (!va) return;
+    var item = vaFindItem(va, vaSelectedKey);
+    if (!item || !vaIsFiniteNum(delta)) return;
+    vaValidateAndSetTime(va, item, item.t + delta);
+    saveDraftNow();
+    renderAnalysis();
+  }
+
+  function onAnalysisChange(e) {
+    var t = e.target;
+    if (!t || !t.id) return;
+    var va = vaActiveVa();
+    if (!va) return;
+    if (t.id === 'va-edit-time') {
+      var item = vaFindItem(va, vaSelectedKey);
+      if (!item) return;
+      vaValidateAndSetTime(va, item, t.value);
+      saveDraftNow();
+      renderAnalysis();
+      return;
+    }
+    if (t.id === 'va-delete-reason') {
+      var ditem = vaFindItem(va, vaSelectedKey);
+      if (ditem) { ditem.delete_reason = t.value; saveDraftSoon(); }
+      return;
+    }
+    if (t.id === 'va-edit-note') {
+      var nitem = vaFindItem(va, vaSelectedKey);
+      if (nitem) { nitem.note = t.value.trim(); saveDraftSoon(); }
+      return;
+    }
+    if (t.id === 'va-add-time' && vaAddDraft) { vaAddDraft.t = t.value; return; }
+    if (t.id === 'va-add-note' && vaAddDraft) { vaAddDraft.note = t.value; return; }
+  }
+
+  function buildVaRallyData(sr) {
+    var originals = [];
+    var items = [];
+    (sr.contacts || []).forEach(function (c) {
+      var orig = {
+        t: c.t,
+        team: c.team,
+        jersey: c.jersey == null ? null : String(c.jersey),
+        needs_review: !!c.needs_review
+      };
+      originals.push(orig);
+      var preJersey = c.jersey != null ? String(c.jersey) : null;
+      var preTeam = c.team;
+      if (c.needs_review && preJersey === null && c.team === 'own' &&
+          Array.isArray(c.candidates) && c.candidates.length &&
+          c.candidates[0] && c.candidates[0].jersey != null) {
+        preJersey = String(c.candidates[0].jersey);
+      }
+      items.push({
+        local_key: 'c:' + c.id,
+        contact_id: c.id,
+        t: c.t,
+        team: preTeam,
+        jersey: preJersey,
+        needs_review: !!c.needs_review,
+        review_reasons: Array.isArray(c.review_reasons) ? c.review_reasons.slice() : [],
+        candidates: Array.isArray(c.candidates)
+          ? c.candidates.map(function (cd) { return { jersey: String(cd.jersey), score: cd.score }; })
+          : [],
+        source: c.source || 'model',
+        original: vaCopyOriginal(orig),
+        decision: null,
+        delete_reason: null,
+        note: '',
+        nudged_only: false
+      });
+    });
+    return {
+      rally_id: sr.rally_id,
+      rally_index: sr.rally_index,
+      window: Array.isArray(sr.window) ? sr.window.slice() : null,
+      run_window: sr.run_window.slice(),
+      own_side: sr.own_side || null,
+      serving: sr.serving || null,
+      rotation_status: sr.rotation_status || 'unknown',
+      config_sha: sr.config_sha || null,
+      contacts_sha256: sr.contacts_sha256,
+      corrections_sha256: sr.corrections_sha256 === undefined ? null : sr.corrections_sha256,
+      status: 'reviewed',
+      originals: originals,
+      items: items,
+      opponent_contacts: Array.isArray(sr.opponent_contacts)
+        ? sr.opponent_contacts.map(function (o) {
+            return { id: o.id, t: o.t, needs_review: !!o.needs_review };
+          })
+        : [],
+      next_add_seq: 0
+    };
+  }
+
+  function showVaError(msg) {
+    vaNotice = { kind: 'error', lines: [msg] };
+    renderVaBanner();
+    vaRenderReview();
+  }
+
+  function handleImportSuggestions(file) {
+    if (!file) return;
+    if (!session) {
+      window.alert('Primero configura el equipo y el partido en Configuración.');
+      window.location.hash = '#setup';
+      return;
+    }
+    var reader = new FileReader();
+    reader.onload = function () {
+      var data;
+      try {
+        data = JSON.parse(String(reader.result || ''));
+      } catch (err) {
+        showVaError('El archivo de sugerencias no es JSON válido.');
+        return;
+      }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        showVaError('El archivo de sugerencias debe ser un objeto JSON.');
+        return;
+      }
+      if (data.schema_version !== VA_SCHEMA_VERSION ||
+          data.kind !== VA_SUGGESTIONS_KIND || data.phase !== 1) {
+        showVaError('Formato no soportado: se espera va-suggestions v1 de Fase 1.');
+        return;
+      }
+      var forbidden = vaFindForbiddenKey(data, '$');
+      if (forbidden) {
+        showVaError('Archivo rechazado: contiene campo prohibido de Fase 2/3 (' + forbidden + ').');
+        return;
+      }
+      if (!VA_HEX64.test(String(data.source_log_sha256 || '')) || !Array.isArray(data.sets)) {
+        showVaError('Archivo inválido: falta source_log_sha256 válido o la lista sets.');
+        return;
+      }
+      var curDataset = vaSessionDataset();
+      if (data.dataset !== curDataset) {
+        showVaError('El dataset no coincide (archivo: ' + (data.dataset || '—') +
+          ', sesión actual: ' + (curDataset || '—') + ').');
+        return;
+      }
+      var curMatch = vaSessionMatchFile();
+      if (data.match_file !== curMatch) {
+        showVaError('El partido no coincide (archivo: ' + (data.match_file || '—') +
+          ', sesión actual: ' + (curMatch || '—') + ').');
+        return;
+      }
+
+      var targetSets = (analysis && Array.isArray(analysis.sets))
+        ? analysis.sets
+        : [];
+      var warnings = [];
+      var matched = [];
+
+      data.sets.forEach(function (sEntry) {
+        if (!sEntry || typeof sEntry.set_index !== 'number' || !Array.isArray(sEntry.rallies)) {
+          warnings.push('Entrada de set inválida en sugerencias.');
+          return;
+        }
+        var localSet = targetSets[sEntry.set_index - 1];
+        if (!localSet) {
+          warnings.push('Set ' + sEntry.set_index + ' no existe en el registro actual.');
+          return;
+        }
+        var localVid = localSet.video_url ? extractYouTubeId(localSet.video_url) : null;
+        if (sEntry.video_id && localVid && sEntry.video_id !== localVid) {
+          warnings.push('Set ' + sEntry.set_index + ': el video_id de YouTube no coincide.');
+        }
+        sEntry.rallies.forEach(function (sr) {
+          if (!sr || typeof sr.rally_index !== 'number' || sr.rally_index < 1 ||
+              !VA_HEX64.test(String(sr.contacts_sha256 || '')) ||
+              (sr.corrections_sha256 != null && !VA_HEX64.test(String(sr.corrections_sha256))) ||
+              !vaValidWindow(sr.run_window)) {
+            warnings.push('Set ' + sEntry.set_index + ' rally ' + (sr && sr.rally_index) +
+              ': datos de rally inválidos.');
+            return;
+          }
+          var localRally = localSet.rallies[sr.rally_index - 1];
+          if (!localRally) {
+            warnings.push('Set ' + sEntry.set_index + ' rally ' + sr.rally_index +
+              ': no existe en el registro actual.');
+            return;
+          }
+          var sugWin = vaValidWindow(sr.window) ? sr.window : sr.run_window;
+          if (localRally.start != null) {
+            var lStart = localRally.start;
+            var lEnd = localRally.end != null ? localRally.end : lStart;
+            if (lEnd < sugWin[0] || sugWin[1] < lStart) {
+              warnings.push('Set ' + sEntry.set_index + ' rally ' + sr.rally_index +
+                ': sin solapamiento de ventana temporal (omitido).');
+              return;
+            }
+            var diff = Math.abs(lStart - sugWin[0]);
+            if (diff > 1.0) {
+              warnings.push('Set ' + sEntry.set_index + ' rally ' + sr.rally_index +
+                ': el inicio difiere en ' + (Math.round(diff * 10) / 10) + ' s.');
+            }
+          }
+          matched.push({ setIdx: sEntry.set_index - 1, rallyIdx: sr.rally_index - 1, sr: sr });
+        });
+      });
+
+      if (!matched.length) {
+        showVaError('Ningún rally coincidió con el registro actual.' +
+          (warnings.length ? ' ' + warnings.join(' ') : ''));
+        return;
+      }
+
+      ensureAnalysis();
+      matched.forEach(function (m) {
+        analysis.sets[m.setIdx].rallies[m.rallyIdx].va = buildVaRallyData(m.sr);
+      });
+      analysis.vaMeta = {
+        schema_version: data.schema_version,
+        dataset: data.dataset,
+        match_file: data.match_file,
+        source_log_sha256: data.source_log_sha256,
+        config_sha: (data.generator && data.generator.config_sha) || null,
+        review_threshold: data.review_threshold,
+        roster: Array.isArray(data.roster) ? data.roster.slice() : [],
+        warnings: warnings.slice()
+      };
+      vaNotice = warnings.length
+        ? { kind: 'warn', lines: ['Se importaron ' + matched.length + ' rally(s) con avisos:'].concat(warnings) }
+        : { kind: 'info', lines: ['Se importaron sugerencias para ' + matched.length + ' rally(s).'] };
+      vaResetTransient();
+      saveDraftNow();
+      window.location.hash = '#analysis';
+      var curMatched = matched.filter(function (m) { return m.setIdx === analysis.currentSet; });
+      if (curMatched.length && !gradingActive()) {
+        loadCursor(curMatched[0].rallyIdx);
+      } else {
+        if (gradingActive()) {
+          var activeSet = currentSet();
+          var activeR = activeSet && activeSet.rallies[analysis.cursor];
+          if (activeR) analysis.entry.va = activeR.va || null;
+        }
+        renderAnalysis();
+      }
+      vaRenderReview();
+    };
+    reader.readAsText(file);
+  }
+
+  function buildFeedbackExport() {
+    if (!analysis || !analysis.vaMeta) return null;
+    var meta = analysis.vaMeta;
+    var outSets = [];
+    analysis.sets.forEach(function (set, si) {
+      var outRallies = [];
+      set.rallies.forEach(function (r) {
+        var va = r.va;
+        if (!va) return;
+        if (va.status === 'ignored') {
+          outRallies.push({
+            rally_id: va.rally_id,
+            rally_index: va.rally_index,
+            window: va.window,
+            run_window: va.run_window,
+            contacts_sha256: va.contacts_sha256,
+            corrections_sha256: va.corrections_sha256,
+            config_sha: va.config_sha,
+            status: 'ignored',
+            decisions: []
+          });
+          return;
+        }
+        var decisions = [];
+        va.items.forEach(function (it) {
+          if (it.decision === null) return;
+          if (it.decision === 'delete') {
+            var dObj = {
+              op: 'delete',
+              contact_id: it.contact_id,
+              delete_reason: it.delete_reason || 'other',
+              original: vaCopyOriginal(it.original)
+            };
+            if (it.note) dObj.note = it.note;
+            decisions.push(dObj);
+            return;
+          }
+          if (it.decision === 'add') {
+            var aObj = {
+              op: 'add',
+              contact_id: null,
+              final: { t: vaRound3(it.t), team: it.team, jersey: it.jersey }
+            };
+            if (it.note) aObj.note = it.note;
+            decisions.push(aObj);
+            return;
+          }
+          var orig = it.original;
+          var isEdit = it.decision === 'edit' ||
+            it.team !== orig.team ||
+            (orig.jersey != null && it.jersey !== orig.jersey) ||
+            Math.abs(it.t - orig.t) > VA_TIMING_TOLERANCE_S;
+          var obj = {
+            op: isEdit ? 'edit' : 'confirm',
+            contact_id: it.contact_id,
+            original: vaCopyOriginal(orig),
+            final: { t: vaRound3(it.t), team: it.team, jersey: it.jersey }
+          };
+          if (it.note) obj.note = it.note;
+          decisions.push(obj);
+        });
+        if (decisions.length) {
+          outRallies.push({
+            rally_id: va.rally_id,
+            rally_index: va.rally_index,
+            window: va.window,
+            run_window: va.run_window,
+            contacts_sha256: va.contacts_sha256,
+            corrections_sha256: va.corrections_sha256,
+            config_sha: va.config_sha,
+            status: 'reviewed',
+            decisions: decisions
+          });
+        }
+      });
+      if (outRallies.length) outSets.push({ set_index: si + 1, rallies: outRallies });
+    });
+    if (!outSets.length) return null;
+    return {
+      schema_version: VA_SCHEMA_VERSION,
+      kind: VA_FEEDBACK_KIND,
+      dataset: meta.dataset,
+      match_file: meta.match_file,
+      exported_at: new Date().toISOString(),
+      suggestions_ref: {
+        schema_version: meta.schema_version || VA_SCHEMA_VERSION,
+        config_sha: meta.config_sha || null,
+        source_log_sha256: meta.source_log_sha256
+      },
+      sets: outSets
+    };
+  }
+
+  function buildTouchesExport() {
+    if (!analysis || !session) return null;
+    var dataset = (analysis.vaMeta && analysis.vaMeta.dataset) || vaSessionDataset();
+    var matchFile = (analysis.vaMeta && analysis.vaMeta.match_file) || vaSessionMatchFile();
+    if (!dataset || !matchFile) return null;
+    var outSets = [];
+    analysis.sets.forEach(function (set, si) {
+      var outRallies = [];
+      set.rallies.forEach(function (r) {
+        var va = r.va;
+        if (!va || va.status === 'ignored') return;
+        var own = va.items.filter(function (it) {
+          return it.decision !== 'delete' && it.team === 'own';
+        });
+        if (!own.length || !r.tokens || !r.tokens.length || r.tokens.length !== own.length) return;
+        var allReady = own.every(function (it) {
+          return (it.decision === 'confirm' || it.decision === 'edit' || it.decision === 'add') &&
+            it.jersey && isRosterNumber(it.jersey) && vaIsFiniteNum(it.t) && it.t >= 0 &&
+            (!vaValidWindow(va.run_window) || (it.t >= va.run_window[0] && it.t <= va.run_window[1]));
+        });
+        if (!allReady) return;
+        own = own.slice().sort(function (a, b) { return a.t - b.t; });
+        var aligned = true;
+        var times = [];
+        for (var i = 0; i < own.length; i++) {
+          var mt = RE_PLAY.exec(r.tokens[i]);
+          if (mt && mt[1] && mt[1] !== own[i].jersey) { aligned = false; break; }
+          var tv = vaRound3(own[i].t);
+          if (i > 0 && tv < times[i - 1]) { aligned = false; break; }
+          times.push(tv);
+        }
+        if (!aligned) return;
+        outRallies.push({
+          rally_index: va.rally_index,
+          window: va.window,
+          run_window: va.run_window,
+          tokens: r.tokens.slice(),
+          t: times
+        });
+      });
+      if (outRallies.length) outSets.push({ set_index: si + 1, rallies: outRallies });
+    });
+    return {
+      schema_version: VA_SCHEMA_VERSION,
+      kind: VA_TOUCHES_KIND,
+      dataset: dataset,
+      match_file: matchFile,
+      sets: outSets
+    };
+  }
+
+  function downloadJson(filename, payload) {
+    var blob = new Blob([JSON.stringify(payload, null, 2) + '\n'], { type: 'application/json;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 0);
+  }
+
+  function exportFeedbackFile() {
+    var doc = buildFeedbackExport();
+    if (!doc) {
+      showVaError('No hay decisiones de revisión para exportar todavía.');
+      return;
+    }
+    downloadJson(doc.match_file + '.feedback.json', doc);
+  }
+
+  function exportTouchesFile() {
+    var doc = buildTouchesExport();
+    if (!doc || !doc.sets.length) {
+      showVaError('No hay rallies con línea de tiempo completa confirmada para exportar.');
+      return;
+    }
+    downloadJson(doc.match_file + '.touches.json', doc);
   }
 
   // ---------------------------------------------------------------
@@ -1074,6 +2208,7 @@
     if (!pre) return;
     var text = analysis ? buildLog(analysis) : '';
     pre.textContent = text || 'El registro aparecerá aquí cuando etiquetes rallies.';
+    vaRenderReview();
   }
 
   function downloadLog() {
@@ -1151,6 +2286,9 @@
       analysis.currentSet = 0;
       analysis.entry = emptyEntry();
       analysis.cursor = -1;
+      analysis.vaMeta = null;
+      vaResetTransient();
+      vaNotice = null;
       resetSelection();
       if (draft) {
         draft.analysis = analysis;
@@ -1178,6 +2316,24 @@
   function onAnalysisClick(e) {
     var t = e.target, el;
     if (!t || !t.closest) return;
+    if (t.closest('#analysis-import-suggestions')) {
+      var sugIn = byId('lg-import-suggestions');
+      if (sugIn) sugIn.click();
+      return;
+    }
+    if ((el = t.closest('[data-va-select]'))) { vaHandleSelectChip(el.getAttribute('data-va-select')); return; }
+    if ((el = t.closest('[data-va-seek]'))) {
+      var seekT = parseFloat(el.getAttribute('data-va-seek'));
+      if (vaIsFiniteNum(seekT)) videoController.seekTo(Math.max(0, seekT - 1.0));
+      return;
+    }
+    if ((el = t.closest('[data-va-jersey]'))) { vaHandlePickJersey(el.getAttribute('data-va-jersey')); return; }
+    if ((el = t.closest('[data-va-add-jersey]'))) {
+      if (vaAddDraft) { vaAddDraft.jersey = el.getAttribute('data-va-add-jersey'); vaAddDraft.error = ''; renderVaStrip(); }
+      return;
+    }
+    if ((el = t.closest('[data-va-nudge]'))) { vaHandleNudge(parseFloat(el.getAttribute('data-va-nudge'))); return; }
+    if ((el = t.closest('[data-va-action]'))) { vaHandleAction(el.getAttribute('data-va-action'), el); return; }
     if ((el = t.closest('[data-player]'))) { selectPlayer(el.getAttribute('data-player')); return; }
     if ((el = t.closest('[data-action]'))) { selectAction(el.getAttribute('data-action')); return; }
     if ((el = t.closest('[data-grade]'))) { selectGrade(el.getAttribute('data-grade')); return; }
@@ -1517,14 +2673,21 @@
       });
     }
 
-    // Analysis screen: one delegated click handler + keyboard accelerators.
+    // Analysis screen: one delegated click handler + change handler + keyboard accelerators.
     var analysisScreen = byId('screen-analysis');
-    if (analysisScreen) analysisScreen.addEventListener('click', onAnalysisClick);
+    if (analysisScreen) {
+      analysisScreen.addEventListener('click', onAnalysisClick);
+      analysisScreen.addEventListener('change', onAnalysisChange);
+    }
     document.addEventListener('keydown', onAnalysisKey);
 
     // Review export + Import (Home / Review share one hidden file input).
     var exportBtn = byId('review-export');
     if (exportBtn) exportBtn.addEventListener('click', downloadLog);
+    var exportTouchesBtn = byId('review-export-touches');
+    if (exportTouchesBtn) exportTouchesBtn.addEventListener('click', exportTouchesFile);
+    var exportFeedbackBtn = byId('review-export-feedback');
+    if (exportFeedbackBtn) exportFeedbackBtn.addEventListener('click', exportFeedbackFile);
     var importFile = byId('lg-import-file');
     function pickImport() { if (importFile) importFile.click(); }
     var homeImport = byId('home-import');
@@ -1536,6 +2699,18 @@
         var f = importFile.files && importFile.files[0];
         importFile.value = '';
         handleImportFile(f);
+      });
+    }
+    var importSug = byId('lg-import-suggestions');
+    var reviewImportSug = byId('review-import-suggestions');
+    if (reviewImportSug) {
+      reviewImportSug.addEventListener('click', function () { if (importSug) importSug.click(); });
+    }
+    if (importSug) {
+      importSug.addEventListener('change', function () {
+        var f = importSug.files && importSug.files[0];
+        importSug.value = '';
+        handleImportSuggestions(f);
       });
     }
 
