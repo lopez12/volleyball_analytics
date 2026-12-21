@@ -1,10 +1,16 @@
+import pytest
+
 from video_ai.common import ERROR, write_json
 from video_ai.compare import (
+    _target_auto,
     align,
     compare_rally,
     compare_sample,
+    expected_end,
     format_sheet_block,
+    model_end,
     rally_contacts_path,
+    rally_trajectories_path,
     review_csv,
 )
 
@@ -131,4 +137,84 @@ def test_compare_sample_loads_per_rally_files(tmp_path, teams_dir):
     write_json(path, _doc('01_alpha:s1-r4'))
     _, rows, issues = compare_sample(SAMPLE, work_dir=work, teams_dir=teams_dir)
     assert [severity for severity, _, _ in issues] == [ERROR]
+    assert rows[0]['auto'] == 'no_output'
+
+
+@pytest.mark.parametrize(
+    ('tokens', 'outcome', 'allowed'),
+    [
+        (['5A#'], ('won', None), {'floor_opp', 'out'}),
+        (['2R+', '5A+'], ('won', 're'), {'floor_opp', 'net', 'out'}),
+        ([], ('won', 'se'), {'net', 'out'}),
+        (['5A+'], ('won', None), None),
+        (['5A-'], ('lost', None), {'floor_own', 'net', 'out'}),
+        (['5B!'], ('lost', None), {'floor_own', 'net', 'out'}),
+        (['2R-'], ('lost', None), {'floor_own', 'net', 'out'}),
+        (['2R+', '5A+'], ('lost', None), {'floor_own'}),
+        (['5A+'], (None, None), None),
+    ],
+)
+def test_expected_end_follows_the_consistency_reference(tokens, outcome, allowed):
+    rally = {'human_tokens': tokens, 'outcome': {'result': outcome[0], 'cause': outcome[1]}}
+    found, _ = expected_end(rally)
+    assert found == (None if allowed is None else frozenset(allowed))
+
+
+def _target(cid, code, destination='floor', extrapolated=False, kind='landing', defending=None):
+    return {
+        'kind': kind,
+        'contact_id': cid,
+        'code': code,
+        'margin': None,
+        'defending': defending,
+        'destination': destination,
+        'extrapolated': extrapolated,
+        'segment': {'needs_review': False, 'review_reasons': []},
+    }
+
+
+def test_model_end_skips_landings_predicted_before_the_next_touch():
+    contacts = {'contacts': [{'id': 1, 'team': 'own'}, {'id': 4, 'team': 'opponent'}]}
+    targets = [
+        _target(1, 'f3', 'next_contact', extrapolated=True, defending='opponent'),
+        _target(2, 'x4.5', kind='crossing'),
+        _target(4, 'nout'),
+    ]
+    end = model_end(targets, contacts)
+    assert (end['state'], end['contact_id'], end['team']) == ('out', 4, 'opponent')
+    targets[0]['extrapolated'] = False
+    assert model_end(targets, contacts)['state'] == 'floor_opp'
+    targets[0]['defending'] = 'own'
+    assert model_end(targets, contacts)['state'] == 'floor_own'
+    # Unknown team sides never default to a half.
+    targets[0]['defending'] = None
+    assert model_end(targets, contacts)['state'] == 'floor_unknown'
+    assert model_end([], contacts)['state'] == 'none'
+
+
+def test_landing_auto_uses_the_distance_to_the_boundary_on_both_sides():
+    far_out = dict(_target(3, 'fout'), margin=-2.5)
+    just_out = dict(_target(3, 'fout'), margin=-0.1)
+    inside = dict(_target(3, 'f5'), margin=1.2)
+    assert [_target_auto(t) for t in (far_out, just_out, inside)] == ['clear', 'close', 'clear']
+
+
+def test_phase2_compare_sample_reports_missing_and_bad_trajectories(tmp_path, teams_dir):
+    work = tmp_path / 'work'
+    sample = dict(SAMPLE, phase=2)
+    write_json(rally_contacts_path('demo/cup', RALLY['rally_id'], work), _doc())
+    sheet, rows, issues = compare_sample(sample, work_dir=work, teams_dir=teams_dir)
+    assert issues == []
+    assert [(r['item'], r['auto']) for r in rows] == [('end_state', 'no_output')]
+    assert 'no trajectories' in sheet
+
+    path = rally_trajectories_path('demo/cup', RALLY['rally_id'], work)
+    path.write_text('{not json', encoding='utf-8')
+    _, rows, issues = compare_sample(sample, work_dir=work, teams_dir=teams_dir)
+    assert [(sev, where) for sev, where, _ in issues] == [(ERROR, path.name)]
+    assert rows[0]['auto'] == 'no_output'
+
+    write_json(path, {'schema_version': 99})
+    _, rows, issues = compare_sample(sample, work_dir=work, teams_dir=teams_dir)
+    assert issues and all(sev == ERROR for sev, _, _ in issues)
     assert rows[0]['auto'] == 'no_output'

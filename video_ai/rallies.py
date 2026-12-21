@@ -5,9 +5,12 @@ matches is run and compared with the human log before anything is run on a whole
 come from ``analytics.parse_log(...)['replay']``, so only certified sets (complete outcomes,
 valid ``@t:`` windows, reconciled score) are eligible; skipped sets are listed with the
 engine's own diagnostics. Held-out and excluded matches are never sampled, and a rally drawn
-once for a phase is not drawn again for that phase (memory in the git-ignored work folder).
+once for a phase is not drawn again for that phase (memory in the git-ignored work folder); a
+``check`` sample also skips every rally drawn for an earlier phase. ``reuse_sample`` builds a
+later phase's sample from earlier samples (e.g. Phase 2 tunes on the Phase 1 tune rallies).
 """
 
+import copy
 import random
 from pathlib import Path
 
@@ -305,7 +308,12 @@ def sample_rallies(
             )
         pool_matches = [m for m in pool_matches if m in matches]
     pool, skipped = build_pool(dataset, pool_matches, teams_dir, manifests_dir)
-    already = (drawn or {}).get(phase, set())
+    drawn = drawn or {}
+    if purpose == 'check':
+        # A check needs rallies never seen while tuning this phase or an earlier one.
+        already = set().union(*(ids for p, ids in drawn.items() if p <= phase))
+    else:
+        already = drawn.get(phase, set())
     candidates = [r for r in pool if r['rally_id'] not in already]
     if count > len(candidates):
         raise ValueError(
@@ -327,4 +335,65 @@ def sample_rallies(
         'pool_size': len(candidates),
         'rallies': picked,
         'skipped_sets': skipped,
+    }
+
+
+def reuse_sample(split, samples, phase, purpose):
+    """A tune sample for ``phase`` made of the rallies of earlier samples (e.g. Phase 1 tune).
+
+    Rally entries are copied unchanged, so their ``run_window`` (and the cached detections
+    keyed on it) stay valid. Duplicates keep their first occurrence. Only tune samples can
+    reuse rallies: a check sample must be fresh.
+
+    Args:
+        split (dict): The validated development / held-out split; every reused rally must
+            come from one of its (not excluded) development matches.
+        samples (list[dict]): Sample documents written by ``sample-rallies``.
+
+    Returns:
+        dict: The sample document; ``seed`` is None and ``reused_from`` lists the sources.
+
+    Raises:
+        ValueError: Bad arguments, a malformed source sample, a source sample from another
+            dataset or a rally outside the development matches.
+    """
+    if phase not in PHASES:
+        raise ValueError(f'phase must be one of {PHASES}')
+    if purpose != 'tune':
+        raise ValueError('only a tune sample can reuse rallies; a check sample must be fresh')
+    if not samples:
+        raise ValueError('give at least one sample to reuse')
+    dataset = split['dataset']
+    allowed = set(development_matches(split))
+    rallies, seen, sources = [], set(), []
+    for sample in samples:
+        try:
+            if sample.get('dataset') != dataset:
+                raise ValueError(f'a reused sample is for {sample.get("dataset")}, not {dataset}')
+            sources.append(
+                {'phase': sample['phase'], 'purpose': sample['purpose'], 'seed': sample['seed']}
+            )
+            for rally in sample['rallies']:
+                if rally['match_file'] not in allowed:
+                    raise ValueError(
+                        f'{rally["rally_id"]} is not from a development match ({rally["match_file"]})'
+                    )
+                if rally['rally_id'] not in seen:
+                    seen.add(rally['rally_id'])
+                    rallies.append(copy.deepcopy(rally))
+        except (AttributeError, KeyError, TypeError) as exc:
+            raise ValueError(f'not a rally sample: missing or bad {exc}') from exc
+    rallies.sort(key=lambda r: (r['match_file'], r['set'], r['rally']))
+    return {
+        'schema_version': SCHEMA_VERSION,
+        'seed': None,
+        'purpose': purpose,
+        'phase': phase,
+        'dataset': dataset,
+        'pre_roll_s': samples[0].get('pre_roll_s', PRE_ROLL_S),
+        'tail_s': samples[0].get('tail_s', TAIL_S),
+        'pool_size': len(rallies),
+        'rallies': rallies,
+        'skipped_sets': [],
+        'reused_from': sources,
     }

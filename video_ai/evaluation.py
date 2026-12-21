@@ -7,6 +7,9 @@ of matches and then minimizes the total time error.
 
 The weak-label check needs no gold clips: it compares predicted own-team contacts with the
 tokens of each ``@t:``-stamped rally in the human log, and per-player touch totals per set.
+
+Phase 2 (M4): ``summarize_trajectory_review`` scores a filled-in Phase 2 ``rally_review.csv``
+(``compare-rallies`` on a phase 2 sample) against the provisional #73 development-check bars.
 """
 
 import csv
@@ -19,6 +22,7 @@ from video_ai.common import (
     match_log_path,
     token_jersey,
 )
+from video_ai.compare import CLEAR_MARGIN_M as COMPARE_CLEAR_MARGIN_M
 
 GOLD_HEADER = ['set', 't', 'team', 'jersey']
 TOLERANCES = (0.05, 0.15, 0.30)
@@ -390,3 +394,158 @@ def format_weak_label_report(report):
 
 def _fmt(value):
     return '-' if value is None else f'{value:.3f}' if isinstance(value, float) else str(value)
+
+
+# --- Phase 2 review summary (M4 development checks) -----------------------------------------
+
+CLEAR_MARGIN_M = COMPARE_CLEAR_MARGIN_M
+NOT_SEEN = ('?', 'invisible')
+
+
+def _landing_model(model):
+    parts = (model or '').split()
+    code = parts[0].lower() if parts else '?'
+    try:
+        margin = float(parts[1]) if len(parts) > 1 else None
+    except ValueError:
+        margin = None
+    return code, margin
+
+
+def _half(code):
+    code = code.lower()
+    if code == 'net':
+        return 'net'
+    return {'n': 'near', 'f': 'far'}.get(code[:1], 'unknown')
+
+
+def _cell(row, key):
+    return str(row.get(key) or '').strip()
+
+
+def summarize_trajectory_review(rows):
+    """Score a filled-in Phase 2 ``rally_review.csv`` against the #73 development-check bars.
+
+    Landing rows: ``verdict`` ``ok`` (the overlay shows the model's zone), a zone code (what
+    the overlay shows instead), ``none`` (no landing there) or ``?`` (not visible). Crossing
+    rows: ``ok`` or ``none``. ``end_state`` rows: empty or ``ok`` accepts the automatic
+    consistency check, ``invisible`` or ``?`` means the rally's landing cannot be seen; rallies
+    without model output (``no_output``) are counted apart from ``unverifiable`` ones. Rows with
+    ``error_category`` ``upstream`` (a Phase 1 error) are excluded and counted separately.
+    Unreviewed rows (empty verdict on landings and crossings) are counted, not scored.
+
+    Returns:
+        dict: ``landings`` (overall, per half, clear and close), ``near_line`` (wrong close
+            calls and how many carried ``near_line``), ``unflagged_errors``, ``crossings``,
+            ``end_state`` and ``upstream`` counts.
+    """
+    landing = {
+        key: {'n': 0, 'correct': 0}
+        for key in ('all', 'clear', 'close', 'near', 'far', 'net', 'clear_near', 'clear_far')
+    }
+    near_line = {'wrong_close': 0, 'carried': 0}
+    unflagged = {'errors': 0, 'scored': 0}
+    crossings = {'n': 0, 'true': 0}
+    end = {'n': 0, 'consistent': 0, 'unverifiable': 0, 'invisible': 0, 'no_output': 0}
+    counts = {'upstream': 0, 'unreviewed': 0, 'not_seen': 0}
+    for row in rows:
+        if _cell(row, 'phase') != '2':
+            continue
+        verdict = _cell(row, 'verdict').lower()
+        if _cell(row, 'error_category').lower() == 'upstream':
+            counts['upstream'] += 1
+            continue
+        item, auto = _cell(row, 'item'), _cell(row, 'auto')
+        if item == 'end_state':
+            if auto == 'no_output':
+                end['no_output'] += 1
+            elif auto.startswith('unverifiable'):
+                end['unverifiable'] += 1
+            elif verdict in NOT_SEEN:
+                end['invisible'] += 1
+            else:
+                end['n'] += 1
+                end['consistent'] += auto == 'consistent'
+            continue
+        if not verdict:
+            counts['unreviewed'] += 1
+            continue
+        if verdict in NOT_SEEN:
+            counts['not_seen'] += 1
+            continue
+        if item.endswith('_crossing'):
+            crossings['n'] += 1
+            crossings['true'] += verdict == 'ok'
+            continue
+        if not item.endswith('_landing'):
+            continue
+        code, margin = _landing_model(row.get('model'))
+        correct = verdict in ('ok', code)
+        keys = ['all', _half(code)]
+        if margin is not None:
+            clear = abs(margin) > CLEAR_MARGIN_M
+            keys.append('clear' if clear else 'close')
+            if clear and _half(code) in ('near', 'far'):
+                keys.append(f'clear_{_half(code)}')
+            if not clear and not correct:
+                near_line['wrong_close'] += 1
+                near_line['carried'] += 'near_line' in auto
+        for key in keys:
+            if key in landing:
+                landing[key]['n'] += 1
+                landing[key]['correct'] += correct
+        unflagged['scored'] += 1
+        unflagged['errors'] += not correct and 'flagged' not in auto and 'near_line' not in auto
+    for value in landing.values():
+        value['accuracy'] = _ratio(value['correct'], value['n'])
+    crossings['precision'] = _ratio(crossings['true'], crossings['n'])
+    end['rate'] = _ratio(end['consistent'], end['n'])
+    return {
+        'landings': landing,
+        'near_line': near_line,
+        'unflagged_errors': unflagged,
+        'crossings': crossings,
+        'end_state': end,
+        **counts,
+    }
+
+
+def format_trajectory_review(summary):
+    """Plain-text report of ``summarize_trajectory_review`` with the provisional #73 bars."""
+    land = summary['landings']
+
+    def acc(key):
+        value = land[key]
+        return f'{value["correct"]}/{value["n"]} ({_pct(value["accuracy"])})'
+
+    nl, end, cross = summary['near_line'], summary['end_state'], summary['crossings']
+    clear_ok = land['clear']['accuracy'] is not None and land['clear']['accuracy'] >= 0.80
+    end_ok = end['rate'] is not None and end['rate'] >= 0.90
+    if not land['close']['n']:
+        near_line_bar = 'n/a (no close call reviewed)'
+    else:
+        near_line_bar = 'met' if nl['carried'] == nl['wrong_close'] else 'NOT met'
+    return '\n'.join(
+        [
+            f'landings      : {acc("all")}  near {acc("near")} · far {acc("far")} · '
+            f'net {acc("net")}',
+            f'clear (> {CLEAR_MARGIN_M:.2f} m): {acc("clear")}  near {acc("clear_near")} · '
+            f'far {acc("clear_far")}   bar >= 80% -> {"met" if clear_ok else "NOT met"}',
+            f'close         : {acc("close")}; wrong close calls carrying near_line '
+            f'{nl["carried"]}/{nl["wrong_close"]}   bar all -> '
+            f'{near_line_bar}',
+            f'unflagged     : {summary["unflagged_errors"]["errors"]} wrong landings without '
+            f'a flag, of {summary["unflagged_errors"]["scored"]}',
+            f'crossings     : {cross["true"]}/{cross["n"]} real ({_pct(cross["precision"])})',
+            f'end state     : {end["consistent"]}/{end["n"]} consistent ({_pct(end["rate"])})'
+            f'   bar >= 90% -> {"met" if end_ok else "NOT met"}; '
+            f'{end["unverifiable"]} unverifiable, {end["invisible"]} invisible, '
+            f'{end["no_output"]} without output',
+            f'excluded      : {summary["upstream"]} upstream, {summary["not_seen"]} not seen, '
+            f'{summary["unreviewed"]} unreviewed',
+        ]
+    )
+
+
+def _pct(value):
+    return '-' if value is None else f'{100 * value:.0f}%'

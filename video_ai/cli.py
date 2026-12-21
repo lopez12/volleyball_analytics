@@ -1,6 +1,7 @@
 """Command-line interface: ``python -m video_ai <command> ...`` (run from the repo root)."""
 
 import argparse
+import csv
 import json
 import sys
 from pathlib import Path
@@ -138,6 +139,7 @@ def cmd_sample_rallies(args):
         load_drawn,
         load_split,
         record_drawn,
+        reuse_sample,
         sample_rallies,
     )
 
@@ -148,35 +150,46 @@ def cmd_sample_rallies(args):
     dataset = split['dataset']
     drawn_file = drawn_path(dataset, args.work_dir)
     try:
-        sample = sample_rallies(
-            dataset,
-            split,
-            args.phase,
-            args.purpose,
-            count=args.count,
-            seed=args.seed,
-            pre_roll_s=args.pre_roll,
-            tail_s=args.tail,
-            drawn=load_drawn(drawn_file),
-            matches=args.match,
-            manifests_dir=args.manifests_dir,
-        )
-    except ValueError as exc:
+        if args.reuse:
+            if args.count is not None or args.seed is not None or args.match:
+                raise ValueError('--reuse takes no --count, --seed or --match')
+            sample = reuse_sample(
+                split, [read_json(p) for p in args.reuse], args.phase, args.purpose
+            )
+        else:
+            sample = sample_rallies(
+                dataset,
+                split,
+                args.phase,
+                args.purpose,
+                count=args.count,
+                seed=args.seed,
+                pre_roll_s=args.pre_roll,
+                tail_s=args.tail,
+                drawn=load_drawn(drawn_file),
+                matches=args.match,
+                manifests_dir=args.manifests_dir,
+            )
+    except (OSError, ValueError) as exc:
         print(f'sample-rallies: {exc}', file=sys.stderr)
         return 1
+    seed_label = 'reuse' if args.reuse else sample['seed']
     out = (
         Path(args.out)
         if args.out
-        else default_sample_path(dataset, args.phase, args.purpose, sample['seed'], args.work_dir)
+        else default_sample_path(dataset, args.phase, args.purpose, seed_label, args.work_dir)
     )
     text = json.dumps(sample, indent=2, ensure_ascii=False) + '\n'
     if not _write_text(out, text, args.force):
         return 1
     if not args.no_record:
         record_drawn(drawn_file, dataset, sample)
-    print(
-        f'seed {sample["seed"]}: {len(sample["rallies"])} of {sample["pool_size"]} undrawn rallies'
-    )
+    if args.reuse:
+        print(f'reused {len(sample["rallies"])} rallies from {len(args.reuse)} sample(s)')
+    else:
+        print(
+            f'seed {seed_label}: {len(sample["rallies"])} of {sample["pool_size"]} undrawn rallies'
+        )
     for rally in sample['rallies']:
         tokens = ' '.join(rally['human_tokens']) or '(no own touches)'
         lo, hi = rally['run_window']
@@ -250,6 +263,28 @@ def cmd_compare_rallies(args):
         return 1
     print(f'wrote {out} ({len(rows)} rows to review)')
     return 1 if any(severity == ERROR for severity, _, _ in issues) else 0
+
+
+def cmd_review_summary(args):
+    from video_ai.evaluation import format_trajectory_review, summarize_trajectory_review
+
+    try:
+        with open(args.review, encoding='utf-8-sig', newline='') as handle:
+            rows = list(csv.DictReader(handle))
+    except (OSError, UnicodeError, csv.Error) as exc:
+        print(f'review-summary: {exc}', file=sys.stderr)
+        return 1
+    if not any(str(row.get('phase')) == '2' for row in rows):
+        print(f'review-summary: {args.review} has no phase 2 rows', file=sys.stderr)
+        return 1
+    if _refuse_overwrite(args.json, args.force):
+        return 1
+    summary = summarize_trajectory_review(rows)
+    print(format_trajectory_review(summary))
+    if args.json:
+        write_json(args.json, summary)
+        print(f'wrote {args.json}')
+    return 0
 
 
 def cmd_rotations(args):
@@ -512,6 +547,7 @@ def cmd_trajectories(args):
             refresh_camera=args.refresh_camera,
             svg=not args.no_svg,
             work_dir=args.work_dir,
+            strip=args.strips,
         )
     except (ImportError, FileNotFoundError, ValueError) as exc:
         print(f'trajectories: {exc}', file=sys.stderr)
@@ -704,15 +740,33 @@ def build_parser():
     p.add_argument('--work-dir', default=str(WORK_DIR))
     p.add_argument('--manifests-dir', default=str(MANIFESTS_DIR))
     p.add_argument('--no-record', action='store_true', help='do not remember the drawn rallies')
+    p.add_argument(
+        '--reuse',
+        action='append',
+        metavar='SAMPLE',
+        help='build the sample from these earlier samples instead of drawing (repeatable), '
+        'e.g. Phase 2 tuning on the Phase 1 tune rallies',
+    )
     p.add_argument('--force', action='store_true')
     p.set_defaults(func=cmd_sample_rallies)
 
-    p = sub.add_parser('compare-rallies', help='human log vs model contacts for a rally sample')
+    p = sub.add_parser(
+        'compare-rallies',
+        help='human log vs model output (contacts or trajectories) for a rally sample',
+    )
     p.add_argument('--sample', required=True, help='a sample written by sample-rallies')
     p.add_argument('--out', help='review CSV (default: beside the sample)')
     p.add_argument('--work-dir', default=str(WORK_DIR))
     p.add_argument('--force', action='store_true')
     p.set_defaults(func=cmd_compare_rallies)
+
+    p = sub.add_parser(
+        'review-summary', help='score a filled-in Phase 2 rally_review.csv (M4 checks)'
+    )
+    p.add_argument('--review', required=True, help='rally_review.csv from compare-rallies')
+    p.add_argument('--json', help='also write the summary as JSON')
+    p.add_argument('--force', action='store_true')
+    p.set_defaults(func=cmd_review_summary)
 
     p = sub.add_parser('eval-contacts', help='score contacts against a gold CSV')
     p.add_argument('--gold', required=True)
@@ -819,6 +873,11 @@ def build_parser():
         help='re-measure a missing or stale camera sidecar (needs the video extras)',
     )
     p.add_argument('--no-svg', action='store_true', help='do not draw top-down SVGs')
+    p.add_argument(
+        '--strips',
+        action='store_true',
+        help='also draw <sN-rM>.landing.jpg overlay strips (needs the video and video extras)',
+    )
     p.add_argument('--work-dir', default=str(WORK_DIR))
     p.set_defaults(func=cmd_trajectories)
 

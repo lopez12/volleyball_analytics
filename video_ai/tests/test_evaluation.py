@@ -1,7 +1,14 @@
 import pytest
 
 from video_ai.common import ERROR
-from video_ai.evaluation import evaluate_contacts, load_gold, match_events, weak_label_report
+from video_ai.evaluation import (
+    evaluate_contacts,
+    format_trajectory_review,
+    load_gold,
+    match_events,
+    summarize_trajectory_review,
+    weak_label_report,
+)
 
 ROSTER = {'2', '5', '7', '8', '11', '12', '13', '22'}
 
@@ -187,3 +194,68 @@ def test_weak_labels_on_an_uncertified_set_still_report_player_totals(teams_dir,
     assert report['certified'] is False
     assert report['rallies'] == []
     assert [(p['jersey'], p['human']) for p in report['players']] == [('2', 2), ('12', 1)]
+
+
+def _review_row(item, model, auto, verdict='', category=''):
+    return {
+        'rally_id': '01_alpha:s1-r1',
+        'phase': '2',
+        'item': item,
+        'model': model,
+        'auto': auto,
+        'verdict': verdict,
+        'error_category': category,
+    }
+
+
+def test_trajectory_review_summary_scores_the_m4_bars():
+    rows = [
+        _review_row('c1_landing', 'n5 1.20', 'clear', 'ok'),
+        _review_row('c2_landing', 'f6 0.90', 'clear,flagged', 'f5'),
+        _review_row('c3_landing', 'f1 2.10', 'clear', 'F1'),
+        _review_row('c4_landing', 'fout -0.10', 'near_line', 'f5'),
+        _review_row('c5_landing', 'n2 0.20', 'close', 'nout'),
+        _review_row('c6_landing', 'n4 3.00', 'clear', ''),
+        _review_row('c7_landing', 'n4 3.00', 'clear', 'f4', 'upstream'),
+        _review_row('c8_landing', 'net', 'net', '?'),
+        _review_row('c9_crossing', 'x4.2 +0.50', 'crossing', 'ok'),
+        _review_row('c10_crossing', 'x1.0 -2.00', 'crossing', 'none'),
+        _review_row('end_state', 'floor_own n5', 'consistent'),
+        _review_row('end_state', 'floor_opp f2', 'inconsistent', 'ok'),
+        _review_row('end_state', 'none -', 'no_landing', 'invisible'),
+        _review_row('end_state', 'net net', 'unverifiable'),
+        {**_review_row('c1_landing', 'n5 1.00', 'clear', 'f5'), 'phase': '1'},
+    ]
+    summary = summarize_trajectory_review(rows)
+    land = summary['landings']
+    assert (land['clear']['correct'], land['clear']['n']) == (2, 3)
+    assert (land['clear_near']['n'], land['clear_far']['n']) == (1, 2)
+    assert (land['close']['correct'], land['close']['n']) == (0, 2)
+    assert summary['near_line'] == {'wrong_close': 2, 'carried': 1}
+    assert summary['unflagged_errors'] == {'errors': 1, 'scored': 5}
+    assert (summary['crossings']['true'], summary['crossings']['n']) == (1, 2)
+    end = summary['end_state']
+    assert (end['consistent'], end['n'], end['invisible'], end['unverifiable']) == (1, 2, 1, 1)
+    assert (summary['upstream'], summary['not_seen'], summary['unreviewed']) == (1, 1, 1)
+    text = format_trajectory_review(summary)
+    assert 'bar >= 80% -> NOT met' in text and 'carrying near_line 1/2' in text
+
+
+def test_trajectory_review_summary_edge_cases():
+    rows = [
+        _review_row('c1_landing', 'fout -2.50', 'clear', 'f5'),
+        _review_row('c2_landing', 'NOUT -1.00', 'clear', 'nout'),
+        _review_row('end_state', 'floor_own n5', 'consistent', '?'),
+        _review_row('end_state', '', 'no_output'),
+        {**_review_row('c3_landing', 'n4 x', 'clear', 'ok', 'Upstream'), 'phase': ' 2 '},
+        {'rally_id': 'r', 'phase': '2', 'item': None, 'model': None, 'auto': None},
+    ]
+    summary = summarize_trajectory_review(rows)
+    land = summary['landings']
+    # A landing 2.5 m out is a clear call, not a close one.
+    assert (land['clear']['correct'], land['clear']['n'], land['close']['n']) == (1, 2, 0)
+    assert summary['near_line'] == {'wrong_close': 0, 'carried': 0}
+    end = summary['end_state']
+    assert (end['n'], end['invisible'], end['no_output'], end['unverifiable']) == (0, 1, 1, 0)
+    assert summary['upstream'] == 1
+    assert 'bar all -> n/a' in format_trajectory_review(summary)

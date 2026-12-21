@@ -7,6 +7,7 @@ from video_ai.rallies import (
     load_drawn,
     load_split,
     record_drawn,
+    reuse_sample,
     sample_rallies,
 )
 
@@ -143,3 +144,47 @@ def test_committed_split_is_valid():
     assert issues == []
     assert data['dataset'] == 'nova/atlas-chapalita-cup-2026'
     assert {item['match'] for item in data['excluded']} == {'02_tacs', '06_teletubbies'}
+
+
+def test_check_sample_skips_rallies_drawn_for_earlier_phases(split, teams_dir, tmp_path):
+    tuned = _sample(split, teams_dir, tmp_path, count=8, seed=2)
+    drawn = {1: {r['rally_id'] for r in tuned['rallies']}}
+    check = _sample(split, teams_dir, tmp_path, phase=2, purpose='check', count=2, drawn=drawn)
+    assert not {r['rally_id'] for r in check['rallies']} & drawn[1]
+    with pytest.raises(ValueError, match='only 2 undrawn'):
+        _sample(split, teams_dir, tmp_path, phase=2, purpose='check', count=3, drawn=drawn)
+    # Tuning a later phase may reuse them.
+    assert len(_sample(split, teams_dir, tmp_path, phase=2, count=10, drawn=drawn)['rallies']) == 10
+
+
+def test_reuse_sample_keeps_run_windows_and_drops_duplicates(split, teams_dir, tmp_path):
+    first = _sample(split, teams_dir, tmp_path, count=4, seed=1, tail_s=3.0)
+    second = _sample(split, teams_dir, tmp_path, count=4, seed=5)
+    reused = reuse_sample(split, [first, second], 2, 'tune')
+    ids = [r['rally_id'] for r in reused['rallies']]
+    assert len(ids) == len(set(ids)) == len({*ids, *(r['rally_id'] for r in first['rallies'])})
+    windows = {r['rally_id']: r['run_window'] for r in first['rallies']}
+    assert all(
+        r['run_window'] == windows[r['rally_id']]
+        for r in reused['rallies']
+        if r['rally_id'] in windows
+    )
+    assert (reused['phase'], reused['seed'], reused['tail_s']) == (2, None, 3.0)
+    assert reused['reused_from'] == [
+        {'phase': 1, 'purpose': 'tune', 'seed': 1},
+        {'phase': 1, 'purpose': 'tune', 'seed': 5},
+    ]
+    with pytest.raises(ValueError, match='not demo/cup'):
+        reuse_sample(split, [dict(first, dataset='other/cup')], 2, 'tune')
+
+
+def test_reuse_sample_rejects_check_samples_and_foreign_rallies(split, teams_dir, tmp_path):
+    first = _sample(split, teams_dir, tmp_path, count=4, seed=1)
+    with pytest.raises(ValueError, match='only a tune sample'):
+        reuse_sample(split, [first], 2, 'check')
+    excluded = first['rallies'][0]['match_file']
+    split['excluded'] = [{'match': excluded, 'reason': 'different camera angle'}]
+    with pytest.raises(ValueError, match='not from a development match'):
+        reuse_sample(split, [first], 2, 'tune')
+    with pytest.raises(ValueError, match='not a rally sample'):
+        reuse_sample(split, [{'dataset': split['dataset']}], 2, 'tune')

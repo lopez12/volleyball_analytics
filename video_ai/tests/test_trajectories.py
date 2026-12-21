@@ -527,3 +527,85 @@ def test_driver_refuses_a_stale_camera_sidecar_and_writes_valid_outputs(
     assert validate_trajectories(written, contacts_doc, phase2.file_sha256(contacts_file)) == []
     svg = phase2.topdown_path('demo/cup', rally['rally_id'], tmp_path).read_text(encoding='utf-8')
     assert svg.startswith('<svg') and '01_alpha set 1 s1-r1' in svg
+
+
+def test_review_rows_end_state_and_overlay_strip(doc, camera):
+    from video_ai.compare import compare_trajectories
+    from video_ai.phase2 import strip_tiles
+
+    data, contacts_doc = doc
+    rally = {
+        'rally_id': '01_alpha:s1-r1',
+        'human_tokens': ['3R-'],
+        'outcome': {'result': 'lost', 'cause': None},
+        'own_side': 'near',
+    }
+    result = compare_trajectories(rally, contacts_doc, data, 'tune')
+    rows = [(r['item'], r['auto']) for r in result['rows']]
+    assert rows == [
+        ('end_state', 'consistent'),
+        ('c1_crossing', 'crossing'),
+        ('c3_crossing', 'crossing'),
+        ('c3_landing', 'clear'),
+    ]
+    models = [r['model'] for r in result['rows']]
+    assert models[0] == 'floor_own n6'
+    assert all(m.startswith('x') and ' +' in m for m in models[1:3])
+    assert models[3].startswith('n6 ')
+    kill = dict(rally, human_tokens=['3A#'], outcome={'result': 'won', 'cause': None})
+    assert compare_trajectories(kill, contacts_doc, data, 'tune')['rows'][0]['auto'] == (
+        'inconsistent'
+    )
+
+    detections, _ = _rally(camera)
+    tiles = strip_tiles(data, detections, camera, 2.24)
+    assert len(tiles) == 9
+    landing = data['segments'][2]['floor_contact']
+    u, v = camera.project(*landing['court_xy_m'], 0.0)
+    middle = tiles[7]
+    assert middle['frame'] == round(landing['t'] * FPS)
+    assert middle['lines'][0].startswith('c3 landing n6 m')
+    assert middle['overlay'][-1]['point'] == pytest.approx([u, v])
+    x1, y1, x2, y2 = middle['crop']
+    assert 0 <= x1 <= u <= x2 <= IMAGE_SIZE[0] and 0 <= y1 <= v <= y2 <= IMAGE_SIZE[1]
+    assert (x2 - x1, y2 - y1) == (640, 360)
+
+
+class _HalfCamera:
+    """Projects (x, y, z) to (100 x, 100 y); points with y < 0 are behind the camera."""
+
+    def project(self, x, y, z):
+        return None if y < 0 else (100.0 * x, 100.0 * y)
+
+
+def test_overlay_lines_break_behind_the_camera():
+    from video_ai.phase2 import _ellipse, _polyline
+
+    runs = _polyline(_HalfCamera(), [(0.0, 1.0, 0.0), (0.0, -1.0, 0.0), (0.0, 1.0, 0.0)], 4)
+    assert len(runs) == 2 and all(len(run) >= 2 for run in runs)
+    assert all(v >= 0 for run in runs for _, v in run)
+    assert len(_ellipse(_HalfCamera(), 0.0, 0.0, (1.0, 1.0))) == 1
+
+
+def test_overlay_segments_are_clipped_to_the_frame():
+    from video_ai.review import _clip_segment
+
+    box = (0, 0, 100, 50)
+    assert _clip_segment((-1e12, 25.0), (1e12, 25.0), box) == ((0.0, 25.0), (100.0, 25.0))
+    assert _clip_segment((10.0, 60.0), (90.0, 80.0), box) is None
+    assert _clip_segment((10.0, 10.0), (float('inf'), 10.0), box) is None
+
+
+def test_missing_frames_keep_the_strip_grid_aligned(tmp_path, monkeypatch):
+    pytest.importorskip('cv2')
+    np = pytest.importorskip('numpy')
+    from video_ai import review
+
+    image = np.zeros((720, 1280, 3), dtype=np.uint8)
+    monkeypatch.setattr(review, 'read_frames', lambda path, frames: {5: image})
+    tiles = [{'frame': f, 'lines': [f'f{f}'], 'crop': [-50, -50, 20000, 20000]} for f in (0, 5, 9)]
+    out = tmp_path / 'strip.jpg'
+    assert review.render_sheet('unused.mp4', tiles, out) == 3
+    import cv2
+
+    assert cv2.imread(str(out)).shape[:2] == (review.TILE[1], 3 * review.TILE[0])
