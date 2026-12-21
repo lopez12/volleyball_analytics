@@ -193,10 +193,16 @@ lands on the real tape. The camera and the homography differ only along the line
 
 **Ballistic fit (M2, experimental).** `ballistics.py` fits one flight to ordered image-space
 ball-centre observations and optional soft court-position anchors for the contacts. It assumes
-constant gravity (`9.81 m/s²`) and uses seeded RANSAC followed by a Huber-weighted
-Levenberg–Marquardt refinement. Pixel uncertainty is `max(2 px, 0.25 × width_px)`. The result
-includes inliers, pixel RMSE, the extrapolated floor landing, apex and net-crossing height, plus
-covariance-propagated uncertainties. It is a math API only: it does not read video or write
+constant gravity (`9.81 m/s²`) and uses seeded RANSAC with a linear camera-bearing initializer
+followed by a Huber-weighted Levenberg–Marquardt refinement. Pixel uncertainty is
+`max(2 px, 0.25 × width_px)`. The result includes inliers, pixel RMSE, the extrapolated floor
+landing (not an observed bounce), apex and net-crossing height, plus covariance-propagated
+uncertainties. The apex and net crossing are bounded by the next contact or predicted floor
+impact; without a next contact, a crossing can be extrapolated beyond the last observation.
+Uncertainty is conditional on the gravity-only model: in one exact synthetic serve with
+effective `1.3g`, the `1g` fit still had 0.21 px RMSE but underpredicted landing depth by 3.56 m
+and missed a crossing. This stress probe is not a real-video accuracy result. The fitter is a
+math API only: it does not read video or write
 trajectory files, classify actions, grade touches or decide point outcomes. M3 will connect
 these fits to cached detections and the trajectory contract. Ball width currently sets the
 pixel-error scale only; it is not yet a depth measurement, because the bias-corrected size prior

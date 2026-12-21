@@ -14,8 +14,7 @@ def _unit(vector):
     return tuple(value / length for value in vector)
 
 
-def _camera():
-    center = (4.5, -4.7, 1.7)
+def _camera(center=(4.5, -4.7, 1.7)):
     target = (4.5, 9.0, 0.4)
     forward = _unit(tuple(t - c for t, c in zip(target, center, strict=True)))
     right = _unit(
@@ -197,3 +196,115 @@ def test_contact_anchors_must_bound_the_observation_times():
         fit_flight(camera, observations, start_anchor=Anchor(2.0, 4.5, 2.0))
     with pytest.raises(ValueError, match='follow end_anchor'):
         fit_flight(camera, observations, end_anchor=Anchor(5.0, 4.5, 8.0))
+
+
+@pytest.mark.parametrize(
+    ('p0', 'v0', 'data_seed', 'anchored', 'landing_tolerance'),
+    [
+        ((4.0, 3.0, 0.7), (0.5, 2.0, 6.5), 14, True, 0.8),
+        ((3.2, 1.0, 2.1), (1.0, 10.0, 5.5), 156, True, 0.8),
+        ((3.2, 1.0, 2.1), (1.0, 10.0, 5.5), 156, False, 1.5),
+    ],
+)
+def test_floor_bound_flights_with_outliers_and_no_end_anchor(
+    p0, v0, data_seed, anchored, landing_tolerance
+):
+    camera = _camera()
+    observations, start, _ = _flight(camera, p0, v0, seed=data_seed)
+    fit = fit_flight(
+        camera, observations, start_anchor=start if anchored else None, ransac_trials=40
+    )
+
+    assert fit is not None
+    assert len(fit.inliers) >= 0.75 * len(observations)
+    assert fit.landing_xyz is not None
+    assert fit.landing_xyz[:2] == pytest.approx(
+        _position(p0, v0, _landing_dt(p0, v0))[:2], abs=landing_tolerance
+    )
+
+
+def _exact_flight(camera, p0, v0, last_dt, *, gravity=9.81):
+    observations = []
+    for i in range(20):
+        dt = last_dt * i / 19
+        x, y, z = _position(p0, v0, dt)
+        pixel = camera.project(x, y, z - 0.5 * (gravity - 9.81) * dt**2)
+        assert pixel is not None
+        observations.append(Observation(5.0 + dt, *pixel))
+    return observations
+
+
+@pytest.mark.parametrize(
+    ('camera_height', 'p0', 'v0'),
+    [
+        (1.7, (4.0, 15.0, 0.7), (0.5, -2.0, 2.0)),
+        (3.2, (4.0, 15.0, 3.5), (0.5, -2.0, 4.8)),
+    ],
+)
+def test_unanchored_flights_facing_negative_y(camera_height, p0, v0):
+    camera = _camera((4.5, 22.7, camera_height))
+    observations = _exact_flight(camera, p0, v0, 0.38)
+    fit = fit_flight(camera, observations)
+    assert fit is not None
+    assert fit.inliers == tuple(range(len(observations)))
+    assert fit.p0 == pytest.approx(p0, abs=1e-6)
+    assert fit.v0 == pytest.approx(v0, abs=1e-6)
+
+
+def test_floor_bound_flight_can_cross_beyond_last_observation():
+    camera = _camera()
+    p0, v0 = (4.5, 4.0, 2.2), (0.0, 8.0, 4.0)
+    observations = _exact_flight(camera, p0, v0, 0.5)
+    fit = fit_flight(camera, observations, start_anchor=Anchor(5.0, *p0[:2]))
+
+    assert fit is not None
+    assert fit.net_crossing_t == pytest.approx(5.625)
+    assert fit.net_crossing_height == pytest.approx(_position(p0, v0, 0.625)[2])
+    assert observations[-1].t < fit.net_crossing_t < fit.landing_t
+
+
+def test_net_crossing_at_segment_boundary_retains_depth_uncertainty():
+    camera = _camera()
+    net_dt = 0.799999
+    p0, v0 = (4.5, 9.0 - 4.0 * net_dt, 2.8), (0.0, 4.0, 1.0)
+    observations = _exact_flight(camera, p0, v0, 0.72)
+    fit = fit_flight(camera, observations, end_anchor=Anchor(5.8, *_position(p0, v0, 0.8)[:2]))
+    assert fit is not None and fit.covariance is not None
+    assert fit.net_crossing_t == pytest.approx(5.0 + net_dt, abs=1e-8)
+    # Compare against perturbations of the unbounded crossing, including depth terms.
+    params = fit.p0 + fit.v0
+
+    def crossing_height(p):
+        return _position(p[:3], p[3:], (9.0 - p[1]) / p[4])[2]
+
+    gradient = []
+    for i in range(6):
+        plus, minus = list(params), list(params)
+        plus[i] += 1e-4
+        minus[i] -= 1e-4
+        gradient.append((crossing_height(plus) - crossing_height(minus)) / 2e-4)
+    variance = sum(
+        gradient[i] * fit.covariance[i][j] * gradient[j] for i in range(6) for j in range(6)
+    )
+    assert fit.net_crossing_sigma == pytest.approx(math.sqrt(variance), rel=1e-5)
+
+
+def test_rising_flight_apex_stops_at_next_contact():
+    camera = _camera()
+    p0, v0 = (4.5, 6.5, 2.0), (0.0, 4.0, 6.0)
+    observations = _exact_flight(camera, p0, v0, 0.27)
+    fit = fit_flight(camera, observations, end_anchor=Anchor(5.3, *_position(p0, v0, 0.3)[:2]))
+    assert fit is not None
+    assert fit.apex_t == pytest.approx(5.3)
+    assert fit.apex_height == pytest.approx(_position(p0, v0, 0.3)[2])
+
+
+def test_invalid_options_raise_even_with_insufficient_observations():
+    camera = _camera()
+    observations = [Observation(5.0, 640.0, 300.0)]
+    with pytest.raises(ValueError, match='seed must be an integer'):
+        fit_flight(camera, observations, seed=True)
+    with pytest.raises(ValueError, match='end_anchor time must be after start_anchor'):
+        fit_flight(camera, observations, start_anchor=Anchor(6, 4, 2), end_anchor=Anchor(5, 4, 3))
+    with pytest.raises(ValueError, match='width_px'):
+        fit_flight(camera, [{'t': 5, 'u': 640, 'v': 300, 'width_px': None}])

@@ -3,9 +3,10 @@
 import math
 import random
 from dataclasses import dataclass
+from itertools import combinations
 
 from video_ai.camera_model import Camera
-from video_ai.court import _solve
+from video_ai.court import CENTER_Y_M, _solve
 
 GRAVITY_MPS2 = 9.81
 BALL_RADIUS_M = 0.105
@@ -17,6 +18,9 @@ PIXEL_SIGMA_WIDTH_FRACTION = 0.25
 HUBER_DELTA = 1.345
 RANSAC_TRIALS = 80
 LM_ITERATIONS = 60
+# Loose rejection limits for degenerate monocular solutions, not coaching thresholds.
+MAX_SPEED_MPS = 100.0
+MAX_CAMERA_DISTANCE_M = 100.0
 
 
 @dataclass(frozen=True)
@@ -53,7 +57,7 @@ class FlightFit:
     covariance: tuple[tuple[float, ...], ...] | None
     landing_t: float | None
     landing_xyz: tuple[float, float, float] | None
-    landing_sigma_xy: tuple[float | None, float | None] | None
+    landing_sigma_xy: tuple[float, float] | None
     apex_t: float
     apex_height: float
     apex_sigma: float | None
@@ -91,11 +95,13 @@ def _as_observations(observations):
             except KeyError as exc:
                 raise ValueError(f'observation {i} is missing {exc.args[0]!r}') from exc
         else:
-            raise ValueError(f'observation {i} must be an Observation or mapping')
+            raise ValueError(f'observation {i} must be an Observation or dict')
+        if not _finite(item.width_px) or item.width_px < 0:
+            raise ValueError(f'observation {i} width_px must be finite and non-negative')
         if not all(_finite(v) for v in (item.t, item.u, item.v, item.width_px)):
             raise ValueError(f'observation {i} values must be finite numbers')
-        if item.t < 0 or item.width_px < 0:
-            raise ValueError(f'observation {i} time and width must be non-negative')
+        if item.t < 0:
+            raise ValueError(f'observation {i} time must be non-negative')
         result.append(item)
     if any(b.t <= a.t for a, b in zip(result, result[1:], strict=False)):
         raise ValueError('observation times must be strictly increasing')
@@ -125,81 +131,53 @@ def _quadratic(matrix, vector):
     return _dot(vector, _mat_vec(matrix, vector))
 
 
-def _median(values):
-    values = sorted(values)
-    if not values:
-        return 0.0
-    middle = len(values) // 2
-    if len(values) % 2:
-        return values[middle]
-    return (values[middle - 1] + values[middle]) / 2.0
-
-
-def _linear_slope(points):
-    if len(points) < 2:
-        return 0.0
-    t_mean = sum(t for t, _ in points) / len(points)
-    y_mean = sum(y for _, y in points) / len(points)
-    den = sum((t - t_mean) ** 2 for t, _ in points)
-    return sum((t - t_mean) * (y - y_mean) for t, y in points) / den if den else 0.0
-
-
-def _initial_params(camera, observations, t0, start_anchor, end_anchor):
-    if start_anchor is not None:
-        x0, y0 = start_anchor.x, start_anchor.y
-    else:
-        points = []
-        for obs in observations:
-            xy = camera.point_at_height(obs.u, obs.v, 2.0)
-            if xy is not None:
-                points.append((obs.t, xy))
-        if points:
-            vx = _linear_slope([(t, xy[0]) for t, xy in points])
-            vy = _linear_slope([(t, xy[1]) for t, xy in points])
-            x0 = _median([xy[0] - vx * (t - t0) for t, xy in points])
-            y0 = _median([xy[1] - vy * (t - t0) for t, xy in points])
+def _initial_params(camera, observations, t0, indices, anchors):
+    # Cross-multiply each pinhole equation. With gravity fixed, each bearing gives two
+    # linear constraints on position relative to the camera and on velocity. Use nominal
+    # depth to put the initial image and anchor residuals on comparable scales.
+    nominal_depth_m = 12.0
+    rows, rhs = [], []
+    axes = (camera.r1, camera.r2, camera.r3)
+    for i in indices:
+        obs = observations[i]
+        dt = obs.t - t0
+        scale = camera.focal_px / (nominal_depth_m * _sigma(obs))
+        for axis, pixel in enumerate((obs.u - camera.cx, obs.v - camera.cy)):
+            ratio = pixel / camera.focal_px
+            row = [scale * (r[axis] - ratio * r[2]) for r in axes]
+            rows.append(row + [dt * value for value in row])
+            rhs.append(row[2] * 0.5 * GRAVITY_MPS2 * dt**2)
+    for anchor in anchors:
+        for axis, value, sigma in ((0, anchor.x, anchor.sigma_x), (1, anchor.y, anchor.sigma_y)):
+            row = [0.0] * 6
+            row[axis] = 1.0 / sigma
+            row[axis + 3] = (anchor.t - t0) / sigma
+            rows.append(row)
+            rhs.append((value - camera.center[axis]) / sigma)
+    try:
+        if anchors:
+            matrix, vector = _normal_equations(rows, rhs, [1.0] * len(rhs))
+            params = _solve(matrix, vector)
         else:
-            x0, y0, vx, vy = camera.center[0], camera.center[1] + 8.0, 0.0, 0.0
+            params = _solve(rows, rhs)
+    except ValueError:
+        return None
+    return [params[i] + camera.center[i] for i in range(3)] + params[3:]
 
-    if end_anchor is not None and end_anchor.t > t0:
-        duration = end_anchor.t - t0
-        vx = (end_anchor.x - x0) / duration
-        vy = (end_anchor.y - y0) / duration
-    elif start_anchor is not None:
-        points = []
-        for obs in observations:
-            xy = camera.point_at_height(obs.u, obs.v, 2.0)
-            if xy is not None:
-                points.append((obs.t, xy))
-        vx = _linear_slope([(t, xy[0]) for t, xy in points])
-        vy = _linear_slope([(t, xy[1]) for t, xy in points])
 
-    z0 = 2.0
-    velocities = []
-    for a, b in zip(observations, observations[1:], strict=False):
-        dt = b.t - a.t
-        if dt > 0:
-            velocities.append((b.v - a.v) / dt)
-    image_v_rate = _median(velocities)
-    base = camera.project(x0, y0, z0)
-    if base is not None:
-        ex = camera.project(x0 + 0.01, y0, z0)
-        ey = camera.project(x0, y0 + 0.01, z0)
-        ez = camera.project(x0, y0, z0 + 0.01)
-        if ex is not None and ey is not None and ez is not None:
-            horizontal_rate = ((ex[1] - base[1]) * vx + (ey[1] - base[1]) * vy) / 0.01
-            vertical_rate = (ez[1] - base[1]) / 0.01
-            vz = (
-                (image_v_rate - horizontal_rate) / vertical_rate
-                if abs(vertical_rate) > 1e-6
-                else 0.0
-            )
-        else:
-            vz = 0.0
-    else:
-        vz = 0.0
-    vz = max(-15.0, min(15.0, vz))
-    return [x0, y0, z0, vx, vy, vz]
+def _plausible(camera, params, t0, times, *, require_visible=True):
+    if not all(math.isfinite(value) for value in params):
+        return False
+    for t in times:
+        point = _position(params, t, t0)
+        velocity = (*params[3:5], params[5] - GRAVITY_MPS2 * (t - t0))
+        if (
+            math.hypot(*velocity) > MAX_SPEED_MPS
+            or math.dist(camera.center, point) > MAX_CAMERA_DISTANCE_M
+            or (require_visible and camera.depth(*point) <= 1e-9)
+        ):
+            return False
+    return True
 
 
 def _position(params, t, t0):
@@ -347,71 +325,55 @@ def _inverse(matrix):
 
 
 def _parameter_covariance(camera, params, t0, observations, inliers, anchors):
-    residuals, pair_count = _residuals(camera, params, t0, observations, inliers, anchors)
+    residuals, _ = _residuals(camera, params, t0, observations, inliers, anchors)
     if residuals is None:
         return None
     jacobian = _jacobian(camera, params, t0, observations, inliers, anchors, residuals)
-    matrix, _ = _normal_equations(
-        jacobian, [0.0] * len(residuals), _weights(residuals, pair_count, False)
-    )
+    active = [
+        (row, error)
+        for i, (row, error) in enumerate(zip(jacobian, residuals, strict=True))
+        if i < 2 * (len(inliers) + len(anchors)) or error > 0.0
+    ]
+    rows, errors = zip(*active, strict=True)
+    matrix, _ = _normal_equations(rows, errors, [1.0] * len(errors))
     try:
         covariance = _inverse(matrix)
     except ValueError:
         return None
-    dof = max(1, 2 * len(inliers) + 2 * len(anchors) - len(params))
-    variance = max(1.0, sum(residuals[i] ** 2 for i in range(2 * pair_count)) / dof)
+    dof = max(1, len(errors) - len(params))
+    variance = max(1.0, sum(error**2 for error in errors) / dof)
     return tuple(tuple(value * variance for value in row) for row in covariance)
 
 
-def _derived(params, t0, end_t, net_y):
+def _landing(params):
     z0, vz = params[2], params[5]
-    apex_dt = max(0.0, vz / GRAVITY_MPS2)
-    apex_t = t0 + apex_dt
-    apex_h = z0 + max(vz, 0.0) ** 2 / (2.0 * GRAVITY_MPS2)
     disc = vz * vz + 2.0 * GRAVITY_MPS2 * (z0 - BALL_RADIUS_M)
-    landing_t = landing_xyz = None
     if disc >= 0:
-        dt = (vz + math.sqrt(disc)) / GRAVITY_MPS2
-        candidate_t = t0 + dt
-        if candidate_t >= t0:
-            p = _position(params, candidate_t, t0)
-            landing_t = candidate_t
-            landing_xyz = (p[0], p[1], BALL_RADIUS_M)
-
-    net_crossing_t = net_height = None
-    y0, vy = params[1], params[4]
-    if abs(vy) < 1e-12:
-        roots = []
-    else:
-        roots = [(net_y - y0) / vy]
-    if roots:
-        dt = roots[0]
-        candidate_t = t0 + dt
-        if 0.0 <= dt <= end_t - t0:
-            net_crossing_t = candidate_t
-            net_height = _position(params, candidate_t, t0)[2]
-    return landing_t, landing_xyz, apex_t, apex_h, net_crossing_t, net_height
+        speed = math.sqrt(disc)
+        dt = (vz + speed) / GRAVITY_MPS2
+        if dt >= 0.0:
+            return dt, speed
+    return None, None
 
 
-def _propagated_sigma(covariance, params, t0, end_t, net_y, metric, index):
+def _propagated_sigma(covariance, gradient):
     if covariance is None:
         return None
-    gradient = []
-    for i, value in enumerate(params):
-        step = 1e-5 * max(1.0, abs(value))
-        plus, minus = list(params), list(params)
-        plus[i] += step
-        minus[i] -= step
-        p_plus = _derived(plus, t0, end_t, net_y)[metric]
-        p_minus = _derived(minus, t0, end_t, net_y)[metric]
-        if p_plus is None or p_minus is None:
-            gradient.append(0.0)
-        else:
-            vp = p_plus[index] if isinstance(p_plus, tuple) else p_plus
-            vm = p_minus[index] if isinstance(p_minus, tuple) else p_minus
-            gradient.append((vp - vm) / (2.0 * step))
     variance = _quadratic(covariance, gradient)
     return math.sqrt(max(0.0, variance))
+
+
+def _sample_triples(count, trials, seed):
+    if math.comb(count, 3) <= trials:
+        yield from combinations(range(count), 3)
+        return
+    rng = random.Random(seed)
+    seen = set()
+    while len(seen) < trials:
+        triple = tuple(sorted(rng.sample(range(count), 3)))
+        if triple not in seen:
+            seen.add(triple)
+            yield triple
 
 
 def fit_flight(
@@ -420,7 +382,7 @@ def fit_flight(
     *,
     start_anchor=None,
     end_anchor=None,
-    net_y=9.0,
+    net_y=CENTER_Y_M,
     seed=0,
     ransac_trials=RANSAC_TRIALS,
 ):
@@ -428,6 +390,9 @@ def fit_flight(
 
     RANSAC draws observation triples; every candidate includes the supplied contact anchors.
     The winning inliers are refined with a Huber-weighted Levenberg--Marquardt fit.
+    Landing is the extrapolated gravity-only floor intersection, not a confirmed bounce.
+    Apex and net crossing are bounded by the next contact or the predicted floor impact.
+    For a reported crossing, ``fit.position(fit.net_crossing_t)[0]`` gives its court x.
 
     Returns ``None`` if fewer than six observations agree within 3 sigma, or the camera and
     anchors cannot produce a finite fit.
@@ -441,27 +406,26 @@ def fit_flight(
         raise ValueError('net_y must be a finite non-negative number')
     if type(ransac_trials) is not int or ransac_trials < 1:
         raise ValueError('ransac_trials must be a positive integer')
+    if type(seed) is not int:
+        raise ValueError('seed must be an integer')
+    if start_anchor and end_anchor and end_anchor.t <= start_anchor.t:
+        raise ValueError('end_anchor time must be after start_anchor time')
+    if observations and start_anchor and start_anchor.t > observations[0].t:
+        raise ValueError('observations must not precede start_anchor')
+    if observations and end_anchor and end_anchor.t < observations[-1].t:
+        raise ValueError('observations must not follow end_anchor')
     if len(observations) < MIN_INLIERS:
         return None
     t0 = start_anchor.t if start_anchor else observations[0].t
     anchors = [a for a in (start_anchor, end_anchor) if a is not None]
-    if start_anchor and end_anchor and end_anchor.t <= start_anchor.t:
-        raise ValueError('end_anchor time must be after start_anchor time')
-    if start_anchor and start_anchor.t > observations[0].t:
-        raise ValueError('observations must not precede start_anchor')
-    if end_anchor and end_anchor.t < observations[-1].t:
-        raise ValueError('observations must not follow end_anchor')
-    initial = _initial_params(camera, observations, t0, start_anchor, end_anchor)
-    rng = random.Random(seed)
-    samples = list(range(len(observations)))
-    trials = min(ransac_trials, max(1, math.comb(len(samples), 3)))
+    end_t = end_anchor.t if end_anchor else observations[-1].t
     best = None
-    for _ in range(trials):
-        selected = sorted(rng.sample(samples, 3))
-        candidate = _optimise(
-            camera, initial, t0, observations, selected, anchors, False, LM_ITERATIONS
-        )
-        if candidate is None:
+    for selected in _sample_triples(len(observations), ransac_trials, seed):
+        initial = _initial_params(camera, observations, t0, selected, anchors)
+        if initial is None or not _plausible(camera, initial, t0, (t0, end_t)):
+            continue
+        candidate = _optimise(camera, initial, t0, observations, selected, anchors, False, 12)
+        if candidate is None or not _plausible(camera, candidate[0], t0, (t0, end_t)):
             continue
         params = candidate[0]
         inliers = _inlier_indices(camera, params, t0, observations)
@@ -471,14 +435,16 @@ def fit_flight(
         score = (len(inliers), -_objective(all_residuals, pair_count, True))
         if best is None or score > best[0]:
             best = (score, params, inliers)
+        if len(inliers) == len(observations):
+            break
     if best is None:
         return None
     refined = _optimise(camera, best[1], t0, observations, best[2], anchors, True, LM_ITERATIONS)
     if refined is None:
         return None
-    params, residuals, pair_count = refined
+    params, _, _ = refined
     inliers = _inlier_indices(camera, params, t0, observations)
-    if len(inliers) < MIN_INLIERS:
+    if len(inliers) < MIN_INLIERS or not _plausible(camera, params, t0, (t0, end_t)):
         return None
     refined = _optimise(camera, params, t0, observations, inliers, anchors, True, LM_ITERATIONS)
     if refined is None:
@@ -494,15 +460,37 @@ def fit_flight(
         point = camera.project(*_position(params, obs.t, t0))
         errors.append(math.dist(point, (obs.u, obs.v)))
     rmse_px = math.sqrt(sum(value * value for value in errors) / len(errors))
-    end_t = end_anchor.t if end_anchor else observations[-1].t
-    derived = _derived(params, t0, end_t, net_y)
     covariance = _parameter_covariance(camera, params, t0, observations, inliers, anchors)
-
-    landing_sigma = None
-    if derived[1] is not None:
-        landing_sigma = tuple(
-            _propagated_sigma(covariance, params, t0, end_t, net_y, 1, i) for i in (0, 1)
-        )
+    landing_dt, impact_speed = _landing(params)
+    landing_t = landing_xyz = landing_sigma = None
+    if landing_dt is not None:
+        if not _plausible(camera, params, t0, (t0 + landing_dt,), require_visible=False):
+            return None
+        landing_t = t0 + landing_dt
+        x, y, _ = _position(params, landing_dt, 0.0)
+        landing_xyz = (x, y, BALL_RADIUS_M)
+        if covariance is not None and impact_speed > 1e-9:
+            vx, vy = params[3:5]
+            mx, my = vx / impact_speed, vy / impact_speed
+            landing_sigma = (
+                _propagated_sigma(covariance, (1, 0, mx, landing_dt, 0, mx * landing_dt)),
+                _propagated_sigma(covariance, (0, 1, my, 0, landing_dt, my * landing_dt)),
+            )
+    duration = end_t - t0
+    if landing_dt is not None:
+        duration = min(duration, landing_dt) if end_anchor else landing_dt
+    apex_dt = min(duration, max(0.0, params[5] / GRAVITY_MPS2))
+    apex_height = _position(params, apex_dt, 0.0)[2]
+    net_t = net_height = net_sigma = None
+    vy, vz = params[4:6]
+    if abs(vy) > 1e-12:
+        dt = (net_y - params[1]) / vy
+        if 0.0 <= dt <= duration:
+            net_t = t0 + dt
+            net_height = _position(params, dt, 0.0)[2]
+            # Differentiate the crossing itself, not the segment-boundary inclusion test.
+            m = -(vz - GRAVITY_MPS2 * dt) / vy
+            net_sigma = _propagated_sigma(covariance, (0, m, 1, 0, m * dt, dt))
     return FlightFit(
         t0=t0,
         p0=tuple(params[:3]),
@@ -511,15 +499,13 @@ def fit_flight(
         n_observations=len(observations),
         rmse_px=rmse_px,
         covariance=covariance,
-        landing_t=derived[0],
-        landing_xyz=derived[1],
+        landing_t=landing_t,
+        landing_xyz=landing_xyz,
         landing_sigma_xy=landing_sigma,
-        apex_t=derived[2],
-        apex_height=derived[3],
-        apex_sigma=_propagated_sigma(covariance, params, t0, end_t, net_y, 3, 0),
-        net_crossing_t=derived[4],
-        net_crossing_height=derived[5],
-        net_crossing_sigma=_propagated_sigma(covariance, params, t0, end_t, net_y, 5, 0)
-        if derived[5] is not None
-        else None,
+        apex_t=t0 + apex_dt,
+        apex_height=apex_height,
+        apex_sigma=_propagated_sigma(covariance, (0, 0, 1, 0, 0, apex_dt)),
+        net_crossing_t=net_t,
+        net_crossing_height=net_height,
+        net_crossing_sigma=net_sigma,
     )
