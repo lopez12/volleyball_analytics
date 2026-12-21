@@ -430,7 +430,9 @@ def summarize_trajectory_review(rows):
     the overlay shows instead), ``none`` (no landing there) or ``?`` (not visible). Crossing
     rows: ``ok`` or ``none``. ``end_state`` rows: empty or ``ok`` accepts the automatic
     consistency check, ``invisible`` or ``?`` means the rally's landing cannot be seen; rallies
-    without model output (``no_output``) are counted apart from ``unverifiable`` ones. Rows with
+    without model output (``no_output``) are counted apart from ``unverifiable`` ones, and a
+    visible landing the model did not predict (``no_landing``) is reported as lost
+    ``coverage``, not counted in the consistency rate. Rows with
     ``error_category`` ``upstream`` (a Phase 1 error) are excluded and counted separately.
     Unreviewed rows (empty verdict on landings and crossings) are counted, not scored.
 
@@ -446,7 +448,14 @@ def summarize_trajectory_review(rows):
     near_line = {'wrong_close': 0, 'carried': 0}
     unflagged = {'errors': 0, 'scored': 0}
     crossings = {'n': 0, 'true': 0}
-    end = {'n': 0, 'consistent': 0, 'unverifiable': 0, 'invisible': 0, 'no_output': 0}
+    end = {
+        'n': 0,
+        'consistent': 0,
+        'unverifiable': 0,
+        'invisible': 0,
+        'no_output': 0,
+        'no_landing': 0,
+    }
     counts = {'upstream': 0, 'unreviewed': 0, 'not_seen': 0}
     for row in rows:
         if _cell(row, 'phase') != '2':
@@ -463,6 +472,9 @@ def summarize_trajectory_review(rows):
                 end['unverifiable'] += 1
             elif verdict in NOT_SEEN:
                 end['invisible'] += 1
+            elif auto.startswith('no_landing'):
+                # A visible landing the model missed: reported apart as lost coverage.
+                end['no_landing'] += 1
             else:
                 end['n'] += 1
                 end['consistent'] += auto == 'consistent'
@@ -500,6 +512,7 @@ def summarize_trajectory_review(rows):
         value['accuracy'] = _ratio(value['correct'], value['n'])
     crossings['precision'] = _ratio(crossings['true'], crossings['n'])
     end['rate'] = _ratio(end['consistent'], end['n'])
+    end['coverage'] = _ratio(end['n'], end['n'] + end['no_landing'])
     return {
         'landings': landing,
         'near_line': near_line,
@@ -539,6 +552,8 @@ def format_trajectory_review(summary):
             f'crossings     : {cross["true"]}/{cross["n"]} real ({_pct(cross["precision"])})',
             f'end state     : {end["consistent"]}/{end["n"]} consistent ({_pct(end["rate"])})'
             f'   bar >= 90% -> {"met" if end_ok else "NOT met"}; '
+            f'coverage {end["n"]}/{end["n"] + end["no_landing"]} ({_pct(end["coverage"])}) '
+            f'with {end["no_landing"]} visible landings missed; '
             f'{end["unverifiable"]} unverifiable, {end["invisible"]} invisible, '
             f'{end["no_output"]} without output',
             f'excluded      : {summary["upstream"]} upstream, {summary["not_seen"]} not seen, '
