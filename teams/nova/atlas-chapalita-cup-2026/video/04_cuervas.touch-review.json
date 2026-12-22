@@ -86,7 +86,7 @@
             {"t": 181.783},
             {"t": 182.867, "source": "prefill", "contact_id": 2},
             {"t": 184.367, "source": "prefill", "contact_id": 3},
-            {"t": 188.967, "source": "prefill", "contact_id": 6},
+            {"t": 189.2, "source": "prefill_adjusted", "contact_id": 6},
             {"t": 189.767, "source": "prefill", "contact_id": 8},
             {"t": 190.733, "source": "prefill", "contact_id": 9}
           ],
@@ -95,12 +95,12 @@
             {"t": 180.517},
             {"t": 185.867, "source": "prefill", "contact_id": 4},
             {"t": 187.367, "source": "prefill", "contact_id": 5},
-            {"t": 189.2, "source": "prefill", "contact_id": 7},
+            {"t": 188.967, "source": "prefill_adjusted", "contact_id": 7},
             {"t": 191.9, "source": "prefill", "contact_id": 10},
             {"t": 193.5, "source": "prefill", "contact_id": 11},
             {"t": 195.167, "source": "prefill", "contact_id": 12}
           ],
-          "note": null
+          "note": "Reviewer: rival spike precedes the 13B! block; proposal times 188.967/189.2 swapped after review."
         },
         {
           "rally_index": 33,
@@ -127,7 +127,7 @@
             {"t": 896.05},
             {"t": 898.902},
             {"t": 900.068},
-            {"t": 906.283}
+            {"t": null, "skip": "log_mismatch"}
           ],
           "own_extra": [],
           "rival": [
@@ -140,7 +140,7 @@
             {"t": 903.633, "source": "prefill", "contact_id": 14},
             {"t": 905.233, "source": "prefill", "contact_id": 16}
           ],
-          "note": null
+          "note": "22D- is a no-touch defensive error: ball landed near #22 at ~906.283 without contact; token kept in the log."
         },
         {
           "rally_index": 35,
