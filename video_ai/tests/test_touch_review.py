@@ -242,12 +242,14 @@ def test_buckets_and_categories(setup):
     assert b['valid'] == 6
     assert b['clean'] == 4
     assert b['scored'] == 3
-    assert b['complete_with_skips'] == 1
+    # s1-r4 skips one own token as not_visible: a gap rally (no contacts file here).
+    assert b['gap'] == 1
+    assert b['complete_with_skips'] == 0
     assert b['partial'] == 1
-    assert b['no_detector_output'] == 1
-    assert report['lists']['complete_with_skips'] == ['01_alpha:s1-r4']
+    assert b['no_detector_output'] == 2
+    assert report['lists']['complete_with_skips'] == []
     assert report['lists']['partial'] == ['01_alpha:s2-r1']
-    assert report['lists']['no_detector_output'] == ['01_alpha:s2-r2']
+    assert report['lists']['no_detector_output'] == ['01_alpha:s1-r4', '01_alpha:s2-r2']
     assert report['warnings'] == []
 
     r3 = _row(report, '01_alpha:s1-r3')['all']
@@ -437,13 +439,15 @@ def test_cli_report_outputs_and_refuse_overwrite(setup, tmp_path, monkeypatch):
     code, out, err = _cli(setup, '--json', str(json_path), '--csv', str(csv_path))
     assert code == 0, err
     assert 'eval-touch-review demo/cup 01_alpha (raw model)' in out
-    assert '[all]' in out and '[court]' in out
+    assert '[all]' in out and '[court]' in out and '[aligned]' in out
     assert '01_alpha:s1-r2' in out
     assert 'partial (not scored): 1' in out
     report = json.loads(json_path.read_text(encoding='utf-8'))
     for key in ('detection', 'teams', 'jersey', 'timing', 'rally_level', 'categories'):
         assert key in report['metrics']['all']
         assert key in report['metrics']['court']
+        assert key in report['metrics']['aligned']
+        assert key in report['metrics_clean']['all']
     assert csv_path.read_text(encoding='utf-8').startswith(','.join(CSV_COLUMNS))
 
     before = json_path.read_text(encoding='utf-8')
@@ -729,3 +733,139 @@ def test_cli_csv_write_failure_exits_1(setup, tmp_path, monkeypatch):
     code, out, _ = _cli(setup, '--csv', str(tmp_path / 'r.csv'))
     assert code == 1
     assert 'wrote' not in out
+
+
+def _gap_docs():
+    return {
+        (1, 4): _contacts_doc(
+            f'{MATCH}:s1-r4',
+            [
+                _contact(1, 40.5, 'own', '13'),
+                _contact(2, 41.2, 'own', '12'),  # inside the not_visible gap, unpaired
+                _contact(3, 42.02, 'own', '7'),
+                _contact(4, 45.0, 'opponent'),  # outside the gap: still a false detection
+            ],
+        )
+    }
+
+
+def test_gap_zones_ignore_unpaired_predictions_and_skipped_token():
+    review = _r4_review([{'t': 40.5}, {'t': None, 'skip': 'not_visible'}, {'t': 42.0}])
+    report = _evaluate_with(review, _gap_docs())
+    assert report['buckets']['gap'] == 1
+    assert report['buckets']['scored'] == 1
+    row = _row(report, f'{MATCH}:s1-r4')
+    assert row['scope'] == 'gap'
+    assert row['gap_zones'] == [[40.5, 42.0]]
+    r = row['all']
+    assert (r['correct'], r['false_detection'], r['missed'], r['ignored']) == (2, 1, 0, 1)
+    m = report['metrics']['all']
+    # The skipped 12E# is not a missed event; the prediction at 41.2 is not counted.
+    assert m['human_events'] == 2
+    assert m['predictions'] == 3
+    assert m['ignored_predictions'] == 1
+    assert m['categories']['false_detection'] == 1
+    assert m['categories']['missed'] == 0
+    assert m['detection']['0.15']['precision'] == round(2 / 3, 4)
+    events = [(e['t_pred'], e['category']) for e in report['events']['all'] if e['t_human'] is None]
+    assert events == [(41.2, 'ignored'), (45.0, 'false_detection')]
+    # Clean-only scope keeps the previous behaviour: the gap rally is not scored there.
+    assert report['metrics_clean']['all']['human_events'] == 0
+
+
+def test_gap_zone_open_ended_when_first_token_skipped():
+    review = _r4_review([{'t': None, 'skip': 'not_visible'}, {'t': 41.5}, {'t': 42.0}])
+    report = _evaluate_with(review, _gap_docs())
+    row = _row(report, f'{MATCH}:s1-r4')
+    assert row['gap_zones'] == [[None, 41.5]]  # open start serialised as null
+    json.dumps(report, allow_nan=False)
+    # 40.5 and 41.2 precede the first marked own touch: neither is a false detection.
+    assert row['all']['ignored'] == 2
+
+
+def test_log_mismatch_still_excludes_rally_with_both_skip_kinds():
+    review = _r4_review(
+        [{'t': 40.5}, {'t': None, 'skip': 'not_visible'}, {'t': None, 'skip': 'log_mismatch'}]
+    )
+    report = _evaluate_with(review, _gap_docs())
+    assert report['buckets']['complete_with_skips'] == 1
+    assert report['buckets']['scored'] == 0
+
+
+def test_aligned_set_token_metric_vs_count_order():
+    # 22R! 2E+ 8A- @lost: a rival touch labelled own sits before our reception, so the
+    # count-order baseline is off by one while the aligner relabels it as the rival serve.
+    review = _review()
+    review['sets'] = [review['sets'][0]]
+    entry = copy.deepcopy(review['sets'][0]['rallies'][2])
+    entry['own_extra'] = []
+    entry['rival'] = [{'t': 29.0}]
+    review['sets'][0]['rallies'] = [entry]
+    docs = {
+        (1, 3): _contacts_doc(
+            f'{MATCH}:s1-r3',
+            [
+                _contact(1, 29.0, 'own', '5'),
+                _contact(2, 30.5, 'own', '22'),
+                _contact(3, 31.5, 'own', '2'),
+                _contact(4, 32.5, 'own', '8'),
+            ],
+        )
+    }
+    report = _evaluate_with(review, docs)
+    assert report['metrics']['all']['tokens'] == {'marked': 3, 'hit': 0, 'accuracy': 0.0}
+    assert report['metrics']['aligned']['tokens'] == {'marked': 3, 'hit': 3, 'accuracy': 1.0}
+    assert report['metrics']['aligned']['teams']['team_accuracy'] == 1.0
+    text = format_touch_review_report(report)
+    assert '[aligned]' in text
+
+
+def _align_cli(setup, *extra):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = cli.main(
+            [
+                'align-contacts',
+                '--dataset',
+                setup['dataset'],
+                '--match',
+                MATCH,
+                '--work-dir',
+                str(setup['work']),
+                '--manifests-dir',
+                str(setup['manifests']),
+                *extra,
+            ]
+        )
+    return code, out.getvalue(), err.getvalue()
+
+
+def test_cli_align_contacts_writes_beside_contacts(setup, monkeypatch):
+    monkeypatch.setattr('video_ai.common.TEAMS_DIR', setup['teams'])
+    code, out, err = _align_cli(setup)
+    assert code == 0, err
+    assert out.count('tokens aligned') == 3
+    path = rally_contacts_path(setup['dataset'], f'{MATCH}:s1-r3', setup['work'])
+    aligned = json.loads(path.with_name('s1-r3.aligned.json').read_text(encoding='utf-8'))
+    assert aligned['kind'] == 'va-aligned-contacts'
+    assert aligned['schema_version'] == 1
+    assert aligned['rally_id'] == f'{MATCH}:s1-r3'
+    assert aligned['aligner']['name'] == 'log_align'
+    assert aligned['log']['tokens'] == ['22R!', '2E+', '8A-']
+    assert aligned['inputs']['contacts'] == 's1-r3.contacts.json'
+    assert len(aligned['inputs']['contacts_sha256']) == 64
+    assert [t['token'] for t in aligned['tokens']] == ['22R!', '2E+', '8A-']
+    assert all(c['t'] == c['t_log'] for c in aligned['contacts'])  # no manifest: offset 0
+    assert {d['reason'] for d in aligned['dropped']} <= {'outside_window', 'unaligned'}
+
+    code, _, err = _align_cli(setup, '--rally', 's1-r3')
+    assert code == 1 and 'already exists' in err
+    code, out, err = _align_cli(setup, '--rally', 's1-r3', '--force')
+    assert code == 0, err
+    assert out.count('tokens aligned') == 1
+
+
+def test_cli_align_contacts_unknown_rally_exits_1(setup, monkeypatch):
+    monkeypatch.setattr('video_ai.common.TEAMS_DIR', setup['teams'])
+    code, _, err = _align_cli(setup, '--rally', 's9-r9')
+    assert code == 1 and 'no contacts file for s9-r9' in err

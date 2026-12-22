@@ -41,6 +41,9 @@ video_ai/
 ├── review.py        # review sheet: one tile per contact
 ├── compare.py       # compare-rallies: human log vs model, rally_review.csv
 ├── evaluation.py    # gold-clip P/R/F1 + identity metrics, weak labels vs the human log
+├── touch_review.py  # eval-touch-review: contacts vs the logger's human touch marks
+├── log_align.py     # log-guided alignment: contacts <-> logged tokens (stdlib, #72)
+├── align_contacts.py # align-contacts: writes sN-rM.aligned.json beside contacts.json
 ├── probe.py         # video quality check (needs ffprobe)
 ├── models.json      # registered model weights: URL, license, size, SHA-256
 ├── profiles.json    # machine profiles (cpu-low / cpu / gpu)
@@ -125,6 +128,8 @@ python -m video_ai validate-contacts path/to/contacts.json             # merges 
 python -m video_ai contacts-csv path/to/contacts.json --out contacts.csv
 python -m video_ai eval-contacts --gold video_ai/gold/clipA.csv --pred path/to/contacts.json
 python -m video_ai weak-labels --pred path/to/contacts.json            # whole-set run vs the log
+python -m video_ai eval-touch-review --dataset nova/atlas-chapalita-cup-2026 --match 03_arcano
+python -m video_ai align-contacts --dataset nova/atlas-chapalita-cup-2026 --match 03_arcano
 python -m video_ai trajectories --sample video_ai/work/nova/atlas-chapalita-cup-2026/samples/phase1-tune-seed7.json
 python -m video_ai validate-trajectories path/to/s1-r5.trajectories.json --contacts path/to/s1-r5.contacts.json
 ```
@@ -522,14 +527,27 @@ python -m video_ai eval-touch-review --dataset nova/atlas-chapalita-cup-2026 --m
   base with the `t_offset_s` of the match manifest under `--manifests-dir` (0 when there is no
   manifest or set entry): `t_youtube = t_local - t_offset_s`. A set whose sidecar `t_offset_s`
   differs from that value is skipped with a message.
-- **Buckets.** Only *clean* rallies are scored: `status: "complete"` and no skipped own token.
-  Complete rallies with skips are counted and listed, partial rallies are only listed. A clean
-  rally with neither an `@t:` timestamp nor any mark has no scoring window and is listed as
+- **Buckets and scopes.** Scored rallies have `status: "complete"` and are either *clean* (no
+  skipped own token) or *gap* rallies (every skip is `not_visible`). In a gap rally each skipped
+  token's gap, the open interval between the previous and the next **marked own** touch
+  (open-ended when there is none), is a "don't care" zone: predictions are matched first as
+  usual, and only the predictions left unpaired inside a zone are `ignored` (neither matched
+  nor a false detection); the skipped token is not a missed event; marks inside the zone (e.g.
+  rival touches) are still scored. Own marks bound the zone because the skipped touch's
+  position among the rival marks is unknown. Headline metrics (`metrics` in `--json`) use
+  scope `clean+gap`; `metrics_clean` (and the `scope clean only` summary) keeps the previous
+  clean-only behaviour. Complete rallies with a `log_mismatch` skip are still not scored, only
+  counted and listed (`complete_with_skips`); partial rallies are only listed. A scorable rally
+  with neither an `@t:` timestamp nor any mark has no scoring window and is listed as
   `no_window`.
 - **Window and prediction sets.** Per rally, predictions are scored inside
-  `[min(@t: start, first mark) - 0.30 s, max(@t: end, last mark) + 0.30 s]`. Two prediction
-  sets are reported: `all` (every contact) and `court` (what the court view draws:
-  `source == "human"` or `contact_confidence >= review_threshold`).
+  `[min(@t: start, first mark) - 0.30 s, max(@t: end, last mark) + 0.30 s]`. Three prediction
+  sets are reported: `all` (every contact), `court` (what the court view draws:
+  `source == "human"` or `contact_confidence >= review_threshold`) and `aligned` (the contacts
+  `log_align` keeps, with the team of their aligned slot; see
+  [Log-guided alignment](#log-guided-alignment-align-contacts)). `aligned` uses its own `@t:`
+  window, never the marks, and is not clipped to the scoring window; its jersey metric still
+  reads the detector's jersey, not the token's.
 - **Matching** is `evaluation.match_events` (optimal, one-to-one, order-preserving, team-agnostic)
   at each tolerance (0.05 / 0.15 / 0.30 s), as for gold clips. At 0.15 s every human contact is
   `correct` (matched, same team), `wrong_team` (matched, other team; `unknown` is broken out) or
@@ -545,20 +563,27 @@ python -m video_ai eval-touch-review --dataset nova/atlas-chapalita-cup-2026 --m
   `own_count_equal_share` (predicted own count equals the marked `own` + `own_extra` count) and
   `order_alignment_correct_share` (counts equal **and** the i-th predicted own contact matched
   the i-th human own contact), i.e. how often count-only alignment would label correctly.
+  `tokens` (per set, and per rally as `tok`): the share of marked own tokens (`own[i]` with a
+  time) whose assigned prediction lies within 0.15 s of the mark. For `aligned` the assignment
+  is the aligner's `token_index`; for `all` and `court` it is the naive count order (the i-th
+  own prediction is token i), the baseline the aligner must beat. `ignored_predictions` counts
+  the gap-zone predictions left out of `predictions`.
 - **Outputs.** A text report on stdout; `--json` writes the full report (including the per-event
-  rows for both prediction sets); `--csv` writes one row per event of the `all` set with
+  rows for every prediction set, gap-zone rows with category `ignored`, and per rally `scope`
+  and `gap_zones`, with `null` for an open end); `--csv` writes one row per event of the `all` set with
   `rally_id,set,rally,event,team_human,team_pred,t_human,t_pred,dt,category,token,jersey_pred`
   (`event` is `own`, `own_extra`, `rival` or `prediction`). Existing `--json`/`--csv` files are
   not overwritten without `--force`, and `--json` and `--csv` must name different files. The
   exit code is 1 when the sidecar is missing, unusable or for another match/dataset, the
   manifest is invalid, an output file cannot be written, or no rally could be scored.
 
-Example (synthetic test data):
+Example (synthetic test data, abridged):
 
 ```text
 eval-touch-review demo/cup 01_alpha (raw model)
 review: teams/demo/cup/video/01_alpha.touch-review.json
-rallies: 6 valid; clean 4 (scored 3, no detector output 1, contacts errors 0, no window 0), complete with skips 1, partial 1
+rallies: 6 valid; clean 4 + not_visible gaps 1 (scored 3, no detector output 2, contacts errors 0, no window 0), complete with log_mismatch skips 0, partial 1
+scope clean+gap (gap rallies scored with "don't care" zones):
 [all] 3 rallies, 11 human contacts, 11 predictions
   tol 0.05s: P 0.818  R 0.818  F1 0.818  (tp 9, fp 2, fn 2)
   tol 0.15s: P 0.909  R 0.909  F1 0.909  (tp 10, fp 1, fn 1)
@@ -568,12 +593,74 @@ rallies: 6 valid; clean 4 (scored 3, no detector output 1, contacts errors 0, no
   own jersey (n=5): committed 1.000 top-1 1.000 abstain 0.000
   timing: median |dt| 0.010s (0.3 frames), p90 0.050s, bias 0.014s
   rallies: own count equal 0.667, order alignment correct 0.333
+  own tokens (count order): 5/8 within 0.15s = 0.625
 [court] ...
-per rally (@0.15s; all | court):
-  01_alpha:s1-r2         complete own 4/4 skip 0 extra 0 rival 1 | pred 5 (own 4) ok 3 team 2 fd 0 miss 0 count = order no | ...
-  01_alpha:s1-r4         complete own 2/3 skip 1 extra 0 rival 0 | complete_with_skips
+[aligned] 3 rallies, 11 human contacts, 8 predictions
+  ...
+  own tokens (log alignment): 6/8 within 0.15s = 0.750
+scope clean only (rallies without skips, @0.15s):
+  [all] 3 rallies, 11 human, 11 pred: P 0.909 R 0.909 F1 0.909; team accuracy 0.600; own tokens 5/8
+  [court] 3 rallies, 11 human, 10 pred: P 1.000 R 0.909 F1 0.952; team accuracy 0.600; own tokens 5/8
+  [aligned] 3 rallies, 11 human, 8 pred: P 1.000 R 0.727 F1 0.842; team accuracy 0.875; own tokens 6/8
+per rally (@0.15s; all | court | aligned; tok = own tokens hit/marked):
+  01_alpha:s1-r2         complete own 4/4 skip 0 extra 0 rival 1 | pred 5 (own 4) ok 3 team 2 fd 0 miss 0 count = order no tok 3/4 | ...
+  01_alpha:s1-r4         complete own 2/3 skip 1 extra 0 rival 0 | no_detector_output
 partial (not scored): 1
   01_alpha:s2-r1
 ```
 
 Results of real runs go to [EVALUATION.md](EVALUATION.md) once a reviewed match exists.
+
+## Log-guided alignment (align-contacts)
+
+`log_align.py` (standard library only) aligns one rally's detector contacts with what the log
+says happened, so a later consumer (court view, logger pre-fill, #94 F2) can label contacts by
+token instead of by count.
+
+- **Window.** Contacts outside `[@t: start - 6.0 s, @t: end + 0.3 s]` are dropped
+  (`outside_window`): `@t:` timers often start late, so the first touch can be seconds earlier.
+  A rally without `@t:` keeps every contact.
+- **Expected sequence.** The tokens are split into possessions: a serve `S` alone; a new
+  possession starts at `R`/`D`/`B` (a dig right after our own block stays in the block's
+  possession) and closes after `A` or its third touch (a block does not count). Rival slots go
+  around them: the rival serve first when our first token is not `S` (plus up to two more rival
+  touches unless we receive it with `R`); one required plus two optional rival touches between
+  our possessions (zero required after our block); at the end, by outcome: lost on our `-`
+  (0 + 1 optional), other lost or `@won:re` (1 + 2), won on our `#` (0 + 2), other won (0 + 3).
+  `@won:se` without tokens is exactly one rival contact.
+- **Alignment.** A dynamic program over the time-ordered contacts and the expected slots: each
+  contact is matched to an own token, to a rival slot, or dropped. Costs: the detector team vs
+  the slot team (an `own` label becoming a rival touch costs less than the reverse, because
+  near-net rival touches are often labelled own); jersey agreement with the token; dropping
+  costs `0.1 + contact_confidence` (2.1 for a human-sourced contact, which also never changes
+  team); an unmatched own token costs 1.0, a required rival slot 0.6; consecutive matched
+  contacts closer than 0.5 s, or outside a plausible pace (same team 1.1-2.3 s, team change
+  0.6-2.4 s), pay a timing cost. No learning.
+- **Confidence.** For each matched contact the program is re-run with that pairing forbidden;
+  `cost_margin` is the extra cost and `alignment_confidence = 1 - exp(-cost_margin)`.
+
+All constants are module-level (`log_align.PARAMS`) and were **hand-set on the 03 Arcano
+development touch review only**; they are not an accuracy claim and must not be tuned on the
+held-out matches.
+
+```bash
+python -m video_ai align-contacts --dataset nova/atlas-chapalita-cup-2026 --match 03_arcano \
+    [--rally s1-r12 ...] [--work-dir ...] [--manifests-dir ...] [--no-corrections] [--force]
+```
+
+For every `<work>/<dataset>/<match>/rallies/<sN-rM>.contacts.json` (merging
+`*.corrections.json` unless `--no-corrections`) it writes `<sN-rM>.aligned.json` beside it and
+prints one line per rally. Existing files are kept without `--force` (exit 1); an unknown
+`--rally` exits 1. Format (`kind: "va-aligned-contacts"`, `schema_version: 1`):
+
+- `dataset`, `match_file`, `set_index`, `rally_id`; `aligner` (`name`, `version`, `params`);
+  `inputs` (`contacts` file name and `contacts_sha256`; `corrections` and its sha256, or null);
+  `t_offset_s` (manifest); `log` (`tokens`, `outcomes`, `timestamps`); `window_log`; `cost`.
+- `contacts`: the kept contacts in time order, each with `t` (local video time, like
+  `contacts.json`), `t_log` (`@t:` base, `t - t_offset_s`), `contact_id`, `team` (from the
+  alignment), `token_index` / `token` / `jersey` (own: from the log; otherwise null),
+  `possession`, `detector_team`, `detector_jersey`, `candidates`, `contact_confidence`,
+  `cost_margin`, `alignment_confidence` and `source: "log_align"`.
+- `tokens`: one row per logged token (`token_index`, `token`, `t`, `t_log`, `contact_id`,
+  `alignment_confidence`); `t` and `contact_id` are null when the token was not found.
+- `dropped`: `contact_id`, `t`, `t_log`, `reason` (`outside_window` or `unaligned`).
