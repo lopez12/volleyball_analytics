@@ -100,7 +100,8 @@ class TouchReviewValidationTests(unittest.TestCase):
 
     def test_constants(self):
         self.assertEqual(analytics.TOUCH_REVIEW_KIND, 'va-touch-review')
-        self.assertEqual(analytics.TOUCH_REVIEW_SCHEMA_VERSION, 1)
+        self.assertEqual(analytics.TOUCH_REVIEW_SCHEMA_VERSION, 2)
+        self.assertEqual(analytics.TOUCH_REVIEW_SUPPORTED_SCHEMA_VERSIONS, (1, 2))
         self.assertEqual(analytics.TOUCH_REVIEW_MAX_BYTES, 200 * 1024)
         self.assertEqual(analytics.TOUCH_REVIEW_SKIPS, ('not_visible', 'log_mismatch'))
         self.assertEqual(analytics.TOUCH_REVIEW_STATUSES, ('complete', 'partial'))
@@ -157,7 +158,7 @@ class TouchReviewValidationTests(unittest.TestCase):
     def test_wrong_kind_version_and_match_file(self):
         _, warnings = _validate(_valid_doc(kind='va-landings'))
         self.assertWarn(warnings, 'unexpected touch review sidecar kind', '')
-        _, warnings = _validate(_valid_doc(schema_version=2))
+        _, warnings = _validate(_valid_doc(schema_version=3))
         self.assertWarn(warnings, 'schema_version', '')
         _, warnings = _validate(_valid_doc(schema_version=True))
         self.assertWarn(warnings, 'schema_version', '')
@@ -432,6 +433,49 @@ class TouchReviewValidationTests(unittest.TestCase):
         self.assertWarn(warnings, '$.s1.source', 's1')
         self.assertWarn(warnings, '$.contact_id', '')
 
+    def test_schema_v2_mark_sources_and_contact_ids(self):
+        doc = _valid_doc(schema_version=2)
+        rally = _rally(doc, 1)
+        rally['own'][0].update(source='prefill', contact_id=3)
+        rally['own_extra'][0].update(source='prefill_adjusted', contact_id=5)
+        rally['rival'][0].update(source='prefill', contact_id=7)
+        valid, warnings = _validate(doc)
+        self.assertEqual(warnings, [])
+        self.assertIn(1, valid[1])
+
+    def test_schema_v2_invalid_mark_metadata_warns_but_keeps(self):
+        doc = _valid_doc(schema_version=2)
+        rally = _rally(doc, 1)
+        rally['own'][0].update(source='prefill')
+        rally['own'][1].update(source='prefill_adjusted', contact_id=True)
+        rally['own'][2].update(source='automatic', contact_id=8)
+        rally['own_extra'][0].update(source='human', contact_id=9)
+        valid, warnings = _validate(doc)
+        self.assertWarn(warnings, "source 'prefill' requires contact_id", 's1-r1')
+        self.assertWarn(warnings, 'contact_id must be an integer', 's1-r1')
+        self.assertWarn(warnings, "unknown source 'automatic'", 's1-r1')
+        self.assertWarn(warnings, 'human mark cannot have contact_id', 's1-r1')
+        self.assertIn(1, valid[1])
+
+    def test_schema_v2_scans_nested_metadata_for_forbidden_fields(self):
+        doc = _valid_doc(schema_version=2)
+        rally = _rally(doc, 1)
+        rally['own'][0].update(source={'team': 'own'}, contact_id={'action': 'attack'})
+
+        valid, warnings = _validate(doc)
+
+        self.assertWarn(warnings, '$.s1.r1.own[0].source.team', 's1-r1')
+        self.assertWarn(warnings, '$.s1.r1.own[0].contact_id.action', 's1-r1')
+        self.assertIn(1, valid[1])
+
+    def test_schema_v1_rejects_v2_mark_fields_as_before(self):
+        doc = _valid_doc()
+        _rally(doc, 1)['own'][0].update(source='prefill', contact_id=3)
+        valid, warnings = _validate(doc)
+        self.assertWarn(warnings, '$.s1.r1.own[0].source', 's1-r1')
+        self.assertWarn(warnings, '$.s1.r1.own[0].contact_id', 's1-r1')
+        self.assertIn(1, valid[1])
+
     def test_bad_note_warns_but_keeps(self):
         doc = _valid_doc()
         _rally(doc, 1)['note'] = 12
@@ -445,7 +489,7 @@ class TouchReviewValidationTests(unittest.TestCase):
             cases = [
                 ('{bad json', 'could not read'),
                 ('[]', 'must be a JSON object'),
-                (json.dumps(_valid_doc(schema_version=2)), 'schema_version'),
+                (json.dumps(_valid_doc(schema_version=3)), 'schema_version'),
                 (json.dumps(_valid_doc(schema_version=True)), 'schema_version'),
                 (json.dumps(_valid_doc(kind='va-landings')), 'kind'),
                 (json.dumps(_valid_doc(sets={})), 'sets list'),
@@ -464,6 +508,11 @@ class TouchReviewValidationTests(unittest.TestCase):
             doc, warns = analytics.load_touch_review_sidecar(path)
             self.assertEqual(warns, [])
             self.assertEqual(doc['kind'], 'va-touch-review')
+
+            path.write_text(json.dumps(_valid_doc(schema_version=2)), encoding='utf-8')
+            doc, warns = analytics.load_touch_review_sidecar(path)
+            self.assertEqual(warns, [])
+            self.assertEqual(doc['schema_version'], 2)
 
             big = _valid_doc()
             _rally(big, 1)['note'] = 'x' * (analytics.TOUCH_REVIEW_MAX_BYTES + 1)

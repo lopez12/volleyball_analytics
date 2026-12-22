@@ -681,3 +681,57 @@ prints one line per rally. Existing files are kept without `--force` (exit 1); a
 - `tokens`: one row per logged token (`token_index`, `token`, `t`, `t_log`, `contact_id`,
   `alignment_confidence`); `t` and `contact_id` are null when the token was not found.
 - `dropped`: `contact_id`, `t`, `t_log`, `reason` (`outside_window`, `unaligned` or `no_log`).
+
+## F2 touch-prefill contract (v1)
+
+The private `va-touch-prefill` document is the handoff from aligned contacts to the future
+logger importer. It is generated per match under the ignored work cache, is not committed
+under `teams/`, and contains **no video, frames, or file paths**. This contract step defines
+validation only; it does not add an exporter or logger import.
+
+```json
+{
+  "kind": "va-touch-prefill",
+  "schema_version": 1,
+  "dataset": "example/team-event",
+  "match_file": "01_demo",
+  "generator": {"aligner": "log_align", "aligner_version": "1", "config_sha": null},
+  "sets": [{
+    "set_index": 1,
+    "t_offset_s": 0.0,
+    "rallies": [{
+      "rally_index": 2,
+      "tokens": ["12S+", "7E#", "9A+"],
+      "own": [
+        {"t": 512.34, "contact_id": 3, "confidence": 0.82},
+        null,
+        {"t": 515.02, "contact_id": 7, "confidence": 0.93}
+      ],
+      "rival": [{"t": 513.2, "contact_id": 5, "confidence": 0.66}],
+      "unassigned": [{"t": 516.8, "contact_id": 9}]
+    }]
+  }]
+}
+```
+
+`own[i]` corresponds to `tokens[i]`; `null` means no model proposal. `rival` carries matched
+rival contacts, while `unassigned` carries in-window detections the aligner could not match.
+Only aligned rallies are exported, so rally indexes can have gaps. Set and rally indexes must
+be positive, unique and ascending. `own` length must equal `tokens` length. Proposal `t` values
+are finite non-negative seconds on the log's `@t:` / YouTube time base; `t_offset_s` is copied
+metadata (finite, and possibly negative) used only for the local-video mapping.
+`confidence` must be finite in `[0, 1]`; `contact_id` must be an integer (not a boolean).
+The validator rejects fields outside this contract so the artifact cannot carry score,
+action, grade, outcome, zone, video or frame data.
+
+The standard-library API is `analytics.validate_touch_prefill_document(document)`. It returns
+a list of validation-error strings; an empty list means valid. It validates document shape,
+not freshness against the current log. The importer must compare each rally's `tokens` snapshot
+with the current log before showing proposals. A synthetic example is kept in
+`tests/fixtures/va-touch-prefill-v1.json`.
+
+Touch-review schema v2 extends R15 only: marks in `own`, `own_extra` and `rival` may carry
+`source: "human" | "prefill" | "prefill_adjusted"` (omitted means `"human"`). Prefill sources
+require an integer `contact_id`; human marks forbid it. These fields are metadata only and do
+not add team, action, grade, outcome or zone labels. R15 continues to accept v1 unchanged;
+the logger's export behavior is outside this contract step.

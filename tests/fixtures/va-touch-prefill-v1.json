@@ -1,0 +1,30 @@
+{
+  "kind": "va-touch-prefill",
+  "schema_version": 1,
+  "dataset": "example/team-event",
+  "match_file": "01_demo",
+  "generator": {
+    "aligner": "log_align",
+    "aligner_version": "1",
+    "config_sha": "sha256:synthetic-test-fixture"
+  },
+  "sets": [
+    {
+      "set_index": 1,
+      "t_offset_s": 0.0,
+      "rallies": [
+        {
+          "rally_index": 2,
+          "tokens": ["12S+", "7E#", "9A+"],
+          "own": [
+            {"t": 512.34, "contact_id": 3, "confidence": 0.82},
+            null,
+            {"t": 515.02, "contact_id": 7, "confidence": 0.93}
+          ],
+          "rival": [{"t": 513.2, "contact_id": 5, "confidence": 0.66}],
+          "unassigned": [{"t": 516.8, "contact_id": 9}]
+        }
+      ]
+    }
+  ]
+}
