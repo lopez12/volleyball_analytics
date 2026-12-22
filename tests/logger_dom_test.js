@@ -1500,7 +1500,7 @@
             schema_version: 1,
             dataset: 'test/test',
             match_file: '04_cuervas',
-            generator: { aligner: 'log_align', aligner_version: '0.2.0', config_sha: 'sha256:test' },
+            generator: { aligner: 'log_align', aligner_version: '0.2.0', config_sha: null },
             sets: [
                 {
                     set_index: 1,
@@ -1810,7 +1810,7 @@
             generator: { aligner: 'log_align', aligner_version: '0.2.0', config_sha: 'sha256:s2' },
             sets: [{
                 set_index: 2,
-                t_offset_s: 2.0,
+                t_offset_s: 1.999,
                 rallies: [{
                     rally_index: 1,
                     tokens: ['7R+'],
@@ -1827,6 +1827,25 @@
         await waitFor(function () {
             return el('analysis-touch-review-panel').textContent.includes('Propuestas 1/1');
         }, 'set2 prefill loaded in mode');
+        async function importSet2Prefill(offset, rallies) {
+            var doc = JSON.parse(JSON.stringify(s2Pf));
+            doc.sets[0].t_offset_s = offset;
+            doc.sets[0].rallies = rallies;
+            var dt = new DataTransfer();
+            dt.items.add(new File([JSON.stringify(doc)], '04_cuervas.touch-prefill.json', {type: 'application/json'}));
+            el('lg-import-touch-prefill').files = dt.files;
+            el('lg-import-touch-prefill').dispatchEvent(new Event('change'));
+            await waitFor(function () {
+                return el('analysis-va-banner').textContent.includes('Pre-llenado cargado: ' + rallies.length);
+            }, 'set2 prefill imported at ' + offset);
+        }
+        document.querySelector('[data-tr-select-proposal="rival:0"]').click();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'u', bubbles: true }));
+        await importSet2Prefill(2.001, []);
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
+        assert(!el('analysis-touch-review-panel').textContent.includes('Propuestas'),
+            'Undo restored proposals dropped by a sparse offset change');
+        await importSet2Prefill(2.0, s2Pf.sets[0].rallies);
         // Accept own proposal and reject rival proposal (pushes undo snapshots on old 2.0 base).
         document.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true }));
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', bubbles: true }));
@@ -1994,6 +2013,26 @@
         }, 'same-artifact prefill reimported');
         assert(panel.textContent.includes('rivales 0') && panel.textContent.includes('Rival: 1'),
             'Reimport resurfaced accepted/rejected rival contact: ' + panel.textContent);
+        var newRun = JSON.parse(JSON.stringify(prefillDoc));
+        newRun.generator.config_sha = 'new-run';
+        var newRunDt = new DataTransfer();
+        newRunDt.items.add(new File([JSON.stringify(newRun)], '04_cuervas.touch-prefill.json', {type: 'application/json'}));
+        el('lg-import-touch-prefill').files = newRunDt.files;
+        el('lg-import-touch-prefill').dispatchEvent(new Event('change'));
+        await waitFor(function () {
+            return !!panel.querySelector('[data-tr-select-proposal="rival:1"]');
+        }, 'new-run rival proposal available, reviewed ID hidden');
+        vid1.setTime(13.6);
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true }));
+        await waitFor(function () { return panel.textContent.includes('Rival: 2'); },
+            'K records a manual mark near an already reviewed contact');
+        var duplicateCheck = JSON.parse(await captureDownload('review-export-touch-review'));
+        var rivalMarks = duplicateCheck.sets[0].rallies[0].rival;
+        assert(rivalMarks.filter(function (m) { return m.contact_id === 2; }).length === 1,
+            'K reused a reviewed contact ID: ' + JSON.stringify(rivalMarks));
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
+        document.querySelector('[data-tr-select-proposal="rival:1"]').click();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'u', bubbles: true }));
         // Now Enter completes Rally 1 and advances cleanly.
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
         await waitFor(function () {

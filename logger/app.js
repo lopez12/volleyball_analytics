@@ -2449,7 +2449,6 @@
       prevMeta.generator && nextGen &&
       prevMeta.generator.aligner === nextGen.aligner &&
       prevMeta.generator.aligner_version === nextGen.aligner_version &&
-      typeof prevMeta.generator.config_sha === 'string' && prevMeta.generator.config_sha &&
       prevMeta.generator.config_sha === nextGen.config_sha);
   }
 
@@ -2467,8 +2466,7 @@
     if (set === currentSet()) {
       if (gradingActive() && analysis.entry) analysis.entry.touchPrefill = null;
       if (dropped > 0) {
-        trSelectedProposal = null;
-        trCompleteConfirm = false;
+        trResetTransient();
       }
     }
     return dropped;
@@ -3018,13 +3016,13 @@
     if (ordErr) { trError = ordErr; renderTouchReviewPanel(); return; }
     trPushUndo(r);
     var tp = (r.touchPrefill && !isTouchPrefillStale(r)) ? copyTouchPrefill(r.touchPrefill) : null;
-    var activeProp = tp && tp.own[nextIdx] && !tp.own[nextIdx].dismissed ? tp.own[nextIdx] : null;
+    var activeProp = tp && trActiveProposals(r).ownByIdx[nextIdx];
     if (activeProp && Math.abs(t - activeProp.t) <= TR_PREFILL_ADJUST_WINDOW_S + 1e-6) {
       tr.own[nextIdx] = { t: t, source: 'prefill_adjusted', contact_id: activeProp.contact_id };
     } else {
       tr.own[nextIdx] = { t: t };
     }
-    if (activeProp) activeProp.dismissed = true;
+    if (activeProp) tp.own[nextIdx].dismissed = true;
     tr.status = 'partial';
     trSelected = null;
     trSelectedProposal = null;
@@ -3083,16 +3081,16 @@
       ? copyTouchPrefill(r.touchPrefill) : null;
     var matchedProp = null;
     if (tp) {
+      var activeRivals = trActiveProposals(r).rival;
       if (trSelectedProposal && trSelectedProposal.list === 'rival') {
-        var sp = tp.rival[trSelectedProposal.idx];
-        if (sp && !sp.dismissed && Math.abs(t - sp.t) <= TR_PREFILL_ADJUST_WINDOW_S + 1e-6) {
+        var sp = trFindActiveProposal(r, trSelectedProposal);
+        if (sp && Math.abs(t - sp.t) <= TR_PREFILL_ADJUST_WINDOW_S + 1e-6) {
           matchedProp = sp;
         }
       }
       if (!matchedProp) {
         var bestDist = TR_PREFILL_ADJUST_WINDOW_S + 1e-6;
-        tp.rival.forEach(function (rp) {
-          if (!rp || rp.dismissed) return;
+        activeRivals.forEach(function (rp) {
           var d = Math.abs(t - rp.t);
           if (d <= bestDist) { bestDist = d; matchedProp = rp; }
         });
@@ -3101,7 +3099,7 @@
     var mark = matchedProp
       ? { t: t, source: 'prefill_adjusted', contact_id: matchedProp.contact_id }
       : { t: t };
-    if (matchedProp) matchedProp.dismissed = true;
+    if (matchedProp) tp.rival[matchedProp.idx].dismissed = true;
     var inserted = trInsertSortedTime(tr[listKey], mark);
     tr[listKey] = inserted.list;
     tr.status = 'partial';
@@ -4627,21 +4625,11 @@
       }
       var prevMeta = localSet.trPrefillMeta;
       var sameArtifact = trSamePrefillArtifact(prevMeta, sEntry.t_offset_s, data.generator);
-      if (prevMeta && Math.abs(prevMeta.t_offset_s - sEntry.t_offset_s) > 1e-3) {
-        var droppedPrev = 0;
-        (localSet.rallies || []).forEach(function (lr) {
-          if (lr && lr.touchPrefill) { delete lr.touchPrefill; droppedPrev += 1; }
-        });
-        if (localSet === currentSet()) {
-          if (gradingActive() && analysis.entry) analysis.entry.touchPrefill = null;
-          trSelectedProposal = null;
-          trCompleteConfirm = false;
-        }
-        if (droppedPrev > 0) {
-          warnings.push('Set ' + sEntry.set_index + ': el offset del pre-llenado cambió (' +
-            prevMeta.t_offset_s + ' → ' + sEntry.t_offset_s + ' s); se descartaron ' +
-            droppedPrev + ' rally(s) previos.');
-        }
+      var droppedPrev = trInvalidateSetPrefill(localSet, sEntry.t_offset_s);
+      if (droppedPrev > 0) {
+        warnings.push('Set ' + sEntry.set_index + ': el offset del pre-llenado cambió (' +
+          prevMeta.t_offset_s + ' → ' + sEntry.t_offset_s + ' s); se descartaron ' +
+          droppedPrev + ' rally(s) previos.');
       }
       localSet.trPrefillMeta = {
         t_offset_s: vaRound3(sEntry.t_offset_s),
@@ -4686,6 +4674,11 @@
             });
             if (wasDismissed) p.dismissed = true;
           });
+        }
+        if (localSet === currentSet() && gradingActive() &&
+            rr.rally_index - 1 === analysis.cursor &&
+            JSON.stringify(localRally.touchPrefill) !== JSON.stringify(nextTp)) {
+          trResetTransient();
         }
         localRally.touchPrefill = nextTp;
         attached += 1;
