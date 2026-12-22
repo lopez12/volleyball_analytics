@@ -757,6 +757,27 @@ def cmd_align_contacts(args):
     return 1 if failed else 0
 
 
+def cmd_export_touch_prefill(args):
+    from video_ai.touch_prefill import export_touch_prefill
+
+    try:
+        path, count = export_touch_prefill(
+            args.dataset,
+            args.match,
+            out=args.out,
+            work_dir=args.work_dir,
+            teams_dir=args.teams_dir,
+            split_path=args.split,
+            manifests_dir=args.manifests_dir,
+            warn=lambda msg: print(f'export-touch-prefill: [WARN] {msg}', file=sys.stderr),
+        )
+    except (ValueError, OSError, OverflowError) as exc:
+        print(f'export-touch-prefill: {exc}', file=sys.stderr)
+        return 1
+    print(f'wrote {path} ({count} aligned rallies)')
+    return 0
+
+
 def build_parser():
     """Return the argparse parser for every command."""
     parser = argparse.ArgumentParser(
@@ -1036,6 +1057,18 @@ def build_parser():
     )
     p.add_argument('--force', action='store_true', help='overwrite existing *.aligned.json')
     p.set_defaults(func=cmd_align_contacts)
+
+    p = sub.add_parser(
+        'export-touch-prefill', help='export private touch proposals for a development match (#94)'
+    )
+    p.add_argument('--dataset', required=True, help='e.g. nova/atlas-chapalita-cup-2026')
+    p.add_argument('--match', required=True, help='log name without .txt, e.g. 04_cuervas')
+    p.add_argument('--out', help='default: <work>/<dataset>/<match>/<match>.touch-prefill.json')
+    p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.add_argument('--teams-dir', help='override the teams directory for the match log')
+    p.add_argument('--split', help='override the development split for local datasets')
+    p.add_argument('--manifests-dir', default=str(MANIFESTS_DIR))
+    p.set_defaults(func=cmd_export_touch_prefill)
     return parser
 
 
