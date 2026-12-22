@@ -1578,13 +1578,19 @@ next();
                     assert p1_doc['schema_version'] == 1, p1_doc
                     assert p2_doc['schema_version'] == 2, p2_doc
                     assert p2_doc['match_file'] == '04_cuervas', p2_doc
-                    pr1 = next(r for r in p2_doc['sets'][0]['rallies'] if r['rally_index'] == 1)
+                    pr1 = next(
+                        r
+                        for s in p2_doc['sets']
+                        if s['set_index'] == 1
+                        for r in s['rallies']
+                        if r['rally_index'] == 1
+                    )
                     assert pr1['own'][0] == {'t': 11, 'source': 'prefill', 'contact_id': 1}, pr1
                     assert pr1['own'][1] == {'t': 13}, pr1
                     assert pr1['own'][2] == {
                         't': 14.18,
                         'source': 'prefill_adjusted',
-                        'contact_id': 3,
+                        'contact_id': -7,
                     }, pr1
                     assert pr1['rival'] == [
                         {'t': 12.15, 'source': 'prefill_adjusted', 'contact_id': 2}
@@ -1618,7 +1624,12 @@ next();
                             if it[2] == 'R15'
                         ]
                         assert not p2_r15, f'Unexpected R15 warnings on prefill v2 export: {p2_r15}'
-                    print('PASS: prefill JS -> Python R15 validation round-trip.')
+                        print('PASS: prefill JS -> Python R15 v1+v2 validation round-trip.')
+                    else:
+                        print(
+                            'SKIP: prefill v2 R15 validation (schema v2 unavailable); '
+                            'v1 baseline PASS.'
+                        )
                 if path == 'layout-matrix.html':
                     print('PASS: responsive matrix, 170 view/viewport/theme combinations.')
                 actual = re.search(r'data-test-viewport="(\d+)"', result.stdout)

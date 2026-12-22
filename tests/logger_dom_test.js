@@ -1512,7 +1512,7 @@
                             own: [
                                 { t: 11.0, contact_id: 1, confidence: 0.85 },
                                 null,
-                                { t: 14.0, contact_id: 3, confidence: 0.40 }
+                                { t: 14.0, contact_id: -7, confidence: 0.40 }
                             ],
                             rival: [
                                 { t: 12.0, contact_id: 2, confidence: 0.75 },
@@ -1632,7 +1632,7 @@
                 'own[0] mismatch: ' + JSON.stringify(r1.own[0]));
             assert(JSON.stringify(r1.own[1]) === JSON.stringify({ t: 13 }),
                 'own[1] should be plain human: ' + JSON.stringify(r1.own[1]));
-            assert(JSON.stringify(r1.own[2]) === JSON.stringify({ t: 14.18, source: 'prefill_adjusted', contact_id: 3 }),
+            assert(JSON.stringify(r1.own[2]) === JSON.stringify({ t: 14.18, source: 'prefill_adjusted', contact_id: -7 }),
                 'own[2] mismatch: ' + JSON.stringify(r1.own[2]));
             assert(JSON.stringify(r1.rival) === JSON.stringify([{ t: 12.15, source: 'prefill_adjusted', contact_id: 2 }]),
                 'rival mismatch (rejected proposal must be absent): ' + JSON.stringify(r1.rival));
@@ -1647,12 +1647,23 @@
             el('lg-import-touch-review').files = reDt.files;
             el('lg-import-touch-review').dispatchEvent(new Event('change'));
             await waitFor(function () {
-                return el('analysis-va-banner').textContent.includes('Se importaron 2 rally(s)');
+                return el('analysis-va-banner').textContent.includes('Se importaron 3 rally(s)');
             }, 'v2 touch-review re-imported');
             location.hash = '#review';
             window.dispatchEvent(new Event('hashchange'));
             var exportedV2Again = await captureDownload('review-export-touch-review');
             assert(exportedV2Again === exportedV2, 'v2 round-trip export differed');
+
+            // Fix #2: reimporting prefill after v2 review must not resurface already-reviewed contact_ids.
+            var postV2PfDt = new DataTransfer();
+            postV2PfDt.items.add(new File([JSON.stringify(prefillDoc)], '04_cuervas.touch-prefill.json', {type: 'application/json'}));
+            el('lg-import-touch-prefill').files = postV2PfDt.files;
+            el('lg-import-touch-prefill').dispatchEvent(new Event('change'));
+            await waitFor(function () {
+                return el('analysis-va-banner').textContent.includes('Pre-llenado cargado:');
+            }, 'post-v2 prefill import');
+            var exportedAfterPostV2Pf = await captureDownload('review-export-touch-review');
+            assert(exportedAfterPostV2Pf === exportedV2, 'post-v2 prefill altered export');
 
             var preV1 = document.createElement('pre');
             preV1.id = 'prefill-v1-baseline-json';
@@ -1741,7 +1752,44 @@
         var v1AfterPrefill = await captureDownload('review-export-touch-review');
         assert(v1AfterPrefill === v1Json, 'Importing prefill without accepting changed v1 export');
 
-        // Confirm Set 2 offset = 2.0, re-import prefill -> confirmed offset mismatch skips Set 2.
+        // Fix #3: sparse reimport with a different offset (3.0 vs 1.5) drops old Set 1 proposals
+        // without touching human review marks.
+        var sparsePfB = {
+            kind: 'va-touch-prefill',
+            schema_version: 1,
+            dataset: 'test/test',
+            match_file: '04_cuervas',
+            generator: { aligner: 'log_align', aligner_version: '0.2.0', config_sha: 'sha256:sparse-b' },
+            sets: [{
+                set_index: 1,
+                t_offset_s: 3.0,
+                rallies: [{
+                    rally_index: 3,
+                    tokens: ['7S+'],
+                    own: [{ t: 43.0, contact_id: 99, confidence: 0.9 }],
+                    rival: [],
+                    unassigned: []
+                }]
+            }]
+        };
+        var sparseDt = new DataTransfer();
+        sparseDt.items.add(new File([JSON.stringify(sparsePfB)], '04_cuervas.touch-prefill.json', {type: 'application/json'}));
+        el('lg-import-touch-prefill').files = sparseDt.files;
+        el('lg-import-touch-prefill').dispatchEvent(new Event('change'));
+        await waitFor(function () {
+            return el('analysis-va-banner').textContent.includes('el offset del pre-llenado cambió (1.5 → 3 s)');
+        }, 'sparse offset change warning');
+        // Restore main prefillDoc (1.5 s) before entering touch mode.
+        var pfRestoreDt = new DataTransfer();
+        pfRestoreDt.items.add(new File([JSON.stringify(prefillDoc)], '04_cuervas.touch-prefill.json', {type: 'application/json'}));
+        el('lg-import-touch-prefill').files = pfRestoreDt.files;
+        el('lg-import-touch-prefill').dispatchEvent(new Event('change'));
+        await waitFor(function () {
+            return el('analysis-va-banner').textContent.includes('el offset del pre-llenado cambió (3 → 1.5 s)');
+        }, 'restored 1.5 s prefill');
+
+        // Confirm Set 2 offset = 2.0, test Fix #1 (in-mode suggestions offset change clears undo)
+        // and confirmed offset mismatch skipping Set 2 prefill (5.0 !== 3.0).
         location.hash = '#analysis';
         window.dispatchEvent(new Event('hashchange'));
         document.querySelector('[data-set="1"]').click();
@@ -1754,6 +1802,78 @@
         await waitFor(function () {
             return el('screen-analysis').classList.contains('is-touch-review');
         }, 'set2 touch mode');
+        var s2Pf = {
+            kind: 'va-touch-prefill',
+            schema_version: 1,
+            dataset: 'test/test',
+            match_file: '04_cuervas',
+            generator: { aligner: 'log_align', aligner_version: '0.2.0', config_sha: 'sha256:s2' },
+            sets: [{
+                set_index: 2,
+                t_offset_s: 2.0,
+                rallies: [{
+                    rally_index: 1,
+                    tokens: ['7R+'],
+                    own: [{ t: 11.5, contact_id: 30, confidence: 0.9 }],
+                    rival: [{ t: 13.0, contact_id: 31, confidence: 0.8 }],
+                    unassigned: []
+                }]
+            }]
+        };
+        var s2PfDt = new DataTransfer();
+        s2PfDt.items.add(new File([JSON.stringify(s2Pf)], '04_cuervas.touch-prefill.json', {type: 'application/json'}));
+        el('lg-import-touch-prefill').files = s2PfDt.files;
+        el('lg-import-touch-prefill').dispatchEvent(new Event('change'));
+        await waitFor(function () {
+            return el('analysis-touch-review-panel').textContent.includes('Propuestas 1/1');
+        }, 'set2 prefill loaded in mode');
+        // Accept own proposal and reject rival proposal (pushes undo snapshots on old 2.0 base).
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true }));
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', bubbles: true }));
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true }));
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'u', bubbles: true }));
+        await waitFor(function () {
+            var undoBtn = document.querySelector('[data-tr-action="undo"]');
+            return undoBtn && !undoBtn.disabled &&
+                el('analysis-touch-review-panel').textContent.includes('0:11.50');
+        }, 'set2 undo populated before offset change');
+        // While still in touch mode, import matching suggestions with t_offset_s = 3.0.
+        var s2Sug = {
+            schema_version: 1,
+            kind: 'va-suggestions',
+            phase: 1,
+            dataset: 'test/test',
+            match_file: '04_cuervas',
+            source_log_sha256: 'c'.repeat(64),
+            sets: [{
+                set_index: 2,
+                fps: 30,
+                t_offset_s: 3.0,
+                rallies: [{
+                    rally_id: '04_cuervas:s2-r1',
+                    rally_index: 1,
+                    window: [10, 15],
+                    run_window: [6, 17],
+                    contacts: [],
+                    contacts_sha256: 'a'.repeat(64),
+                    corrections_sha256: null,
+                    config_sha: 'b'.repeat(64)
+                }]
+            }]
+        };
+        var s2SugDt = new DataTransfer();
+        s2SugDt.items.add(new File([JSON.stringify(s2Sug)], '04_cuervas.suggestions.json', {type: 'application/json'}));
+        el('lg-import-suggestions').files = s2SugDt.files;
+        el('lg-import-suggestions').dispatchEvent(new Event('change'));
+        await waitFor(function () {
+            var undoBtn = document.querySelector('[data-tr-action="undo"]');
+            return undoBtn && undoBtn.disabled &&
+                el('analysis-touch-review-panel').textContent.includes('0:10.50');
+        }, 'in-mode offset change shifted mark and cleared undo');
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
+        assert(el('analysis-touch-review-panel').textContent.includes('0:10.50') &&
+            !el('analysis-touch-review-panel').textContent.includes('Propuestas'),
+            'Backspace after offset change must not restore old timebase or dropped proposals');
         document.querySelector('[data-tr-action="toggle-mode"]').click();
         var pfDt2 = new DataTransfer();
         pfDt2.items.add(new File([JSON.stringify(prefillDoc)], '04_cuervas.touch-prefill.json', {type: 'application/json'}));
@@ -1813,7 +1933,25 @@
                 panel.textContent.includes('Propios: 0/3');
         }, 'undo bulk accept');
 
-        // ']' jumps directly to first proposal (11.0, paused, no pre-roll rewind).
+        // Fix #5: skip targets selected later own proposal (own:2) instead of first pending (own:0).
+        document.querySelector('[data-tr-select-proposal="own:2"]').click();
+        await waitFor(function () {
+            var c = document.querySelector('[data-tr-select-proposal="own:2"]');
+            return c && c.classList.contains('is-selected');
+        }, 'selected own:2 proposal for skip');
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true }));
+        await waitFor(function () {
+            var c0 = document.querySelector('[data-tr-select-proposal="own:0"]');
+            var c2 = document.querySelector('[data-tr-select="own:2"]');
+            return !!c0 && !!c2 && c2.textContent.includes('no visible');
+        }, 'N skipped own:2 while keeping own:0 pending');
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
+        await waitFor(function () {
+            return !!document.querySelector('[data-tr-select-proposal="own:2"]');
+        }, 'undo skip own:2');
+
+        // ']' from start seeks directly to first proposal (11.0, paused, no pre-roll rewind).
+        vid1.setTime(0);
         document.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true }));
         await waitFor(function () {
             return Math.abs(vid1.rawTime() - 12.5) < 0.05 && vid1.isPaused();
@@ -1829,7 +1967,7 @@
         vid1.setTime(14.5);
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
         await waitFor(function () { return panel.textContent.includes('Propios: 2/3'); }, 'J marked missing own:1');
-        // J at 14.18 (local 15.68, within 0.30 s of own:2 14.0) adjusts own:2 keeping contact_id 3.
+        // J at 14.18 (local 15.68, within 0.30 s of own:2 14.0) adjusts own:2 keeping signed contact_id -7.
         vid1.setTime(15.68);
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
         await waitFor(function () { return panel.textContent.includes('Propios: 3/3'); }, 'J adjusted own:2');
@@ -1845,6 +1983,17 @@
         await waitFor(function () {
             return panel.textContent.includes('rivales 0');
         }, 'U rejected rival:1');
+        // Fix #2: reimport same prefillDoc -> already-accepted rival:0 (cid 2) and rejected rival:1 (cid 5)
+        // must NOT reappear.
+        var rePfDt = new DataTransfer();
+        rePfDt.items.add(new File([JSON.stringify(prefillDoc)], '04_cuervas.touch-prefill.json', {type: 'application/json'}));
+        el('lg-import-touch-prefill').files = rePfDt.files;
+        el('lg-import-touch-prefill').dispatchEvent(new Event('change'));
+        await waitFor(function () {
+            return el('analysis-va-banner').textContent.includes('Pre-llenado cargado:');
+        }, 'same-artifact prefill reimported');
+        assert(panel.textContent.includes('rivales 0') && panel.textContent.includes('Rival: 1'),
+            'Reimport resurfaced accepted/rejected rival contact: ' + panel.textContent);
         // Now Enter completes Rally 1 and advances cleanly.
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
         await waitFor(function () {
