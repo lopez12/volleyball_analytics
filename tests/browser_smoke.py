@@ -825,6 +825,12 @@ window.addEventListener('load', function () {
             .replace('src="watch.html"', 'src="logger/index.html?touchreview=1"'),
             encoding='utf-8',
         )
+        (root / 'logger-guided-mobile.html').write_text(
+            (root / 'mobile.html')
+            .read_text(encoding='utf-8')
+            .replace('src="watch.html"', 'src="logger/index.html?guided=1"'),
+            encoding='utf-8',
+        )
         (root / 'layout-matrix.html').write_text(
             """<!DOCTYPE html><html><meta charset="utf-8"><title>Responsive matrix</title>
 <body><p id="browser-smoke-result">RUNNING</p><pre id="measurements"></pre>
@@ -1238,6 +1244,13 @@ next();
                     1440,
                     '<p id="browser-smoke-result">PASS</p>',
                 ),
+                ('logger/index.html?guided=1', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                (
+                    'logger/index.html?guided=1&theme=dark',
+                    1440,
+                    '<p id="browser-smoke-result">PASS</p>',
+                ),
+                ('logger-guided-mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
                 ('layout-matrix.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
             ):
                 url = f'http://127.0.0.1:{server.server_port}/{path}'
@@ -1257,7 +1270,11 @@ next();
                         else (
                             '--virtual-time-budget=30000'
                             if path == 'chart-test.html'
-                            else '--virtual-time-budget=5000'
+                            else (
+                                '--virtual-time-budget=15000'
+                                if ('touchreview' in path or 'guided' in path)
+                                else '--virtual-time-budget=5000'
+                            )
                         ),
                         url,
                     ],
@@ -1432,7 +1449,7 @@ next();
                     assert tr_doc['kind'] == 'va-touch-review', tr_doc
                     assert tr_doc['schema_version'] == 1, tr_doc
                     assert tr_doc['match_file'] == '01_rival', tr_doc
-                    assert tr_doc['sets'][0]['fps'] is None, tr_doc
+                    assert tr_doc['sets'][0]['fps'] == 30, tr_doc
                     assert tr_doc['sets'][0]['t_offset_s'] == 0, tr_doc
                     rr1, rr3, rr4 = tr_doc['sets'][0]['rallies']
                     assert rr1['rally_index'] == 1 and rr1['status'] == 'complete', rr1
@@ -1478,6 +1495,51 @@ next();
                     r15_issues = [it for it in tr_issues if it[2] == 'R15']
                     assert not r15_issues, f'Unexpected R15 warnings: {r15_issues}'
                     print('PASS: touch-review browser JS -> Python R15 validation round-trip.')
+                if path == 'logger/index.html?guided=1':
+                    import html as _html
+
+                    import validate_logs as _vl
+
+                    g_match = re.search(
+                        r'<pre id="guided-touch-review-export-json">(.*?)</pre>',
+                        result.stdout,
+                        re.S,
+                    )
+                    if not g_match:
+                        raise SystemExit('Guided logger test did not dump JSON export.')
+                    g_text = _html.unescape(g_match.group(1))
+                    g_doc = json.loads(g_text)
+                    assert g_doc['kind'] == 'va-touch-review', g_doc
+                    assert g_doc['match_file'] == '03_arcano', g_doc
+                    gs1 = g_doc['sets'][0]
+                    assert gs1['set_index'] == 1 and gs1['t_offset_s'] == 1.5, gs1
+                    assert gs1['fps'] == 29.97, gs1
+                    assert gs1['rallies'][0]['own'][0] == {'t': 11}, gs1
+                    g_ds = root / 'guided_ds'
+                    (g_ds / 'matches').mkdir(parents=True)
+                    (g_ds / 'video').mkdir(parents=True)
+                    g_txt = g_ds / 'matches' / '03_arcano.txt'
+                    g_txt.write_text(
+                        '@date: 2026-12-01\n'
+                        '@set: 25-20\n@youtube: https://youtu.be/abcdefghijk\n'
+                        '7S+ 12E# 5A# @won @t:10-18\n'
+                        '7S+ @won\n'
+                        '@won:se @t:25-30\n'
+                        '---\n'
+                        '@set: 20-25\n'
+                        '7R+ @lost @t:10-15\n'
+                        '---\n'
+                        '@set: 15-10\n'
+                        '7R+ @lost\n',
+                        encoding='utf-8',
+                    )
+                    (g_ds / 'video' / '03_arcano.touch-review.json').write_text(
+                        g_text, encoding='utf-8'
+                    )
+                    g_issues = _vl.validate_file(g_txt, {'5', '7', '12'})
+                    gr15 = [it for it in g_issues if it[2] == 'R15']
+                    assert not gr15, f'Unexpected R15 warnings on guided export: {gr15}'
+                    print('PASS: guided setup JS -> Python R15 validation round-trip.')
                 if path == 'layout-matrix.html':
                     print('PASS: responsive matrix, 170 view/viewport/theme combinations.')
                 actual = re.search(r'data-test-viewport="(\d+)"', result.stdout)
