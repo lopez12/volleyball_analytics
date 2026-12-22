@@ -1187,7 +1187,30 @@
             return;
         }
 
-        // Empty logger: import .txt BEFORE setup (no second import allowed).
+        // Empty logger: test standalone JSON hint and discard button before setup (items #3, #6).
+        var sugOnly = {
+            schema_version: 1,
+            kind: 'va-suggestions',
+            phase: 1,
+            dataset: 'test/test',
+            match_file: '99_otro',
+            source_log_sha256: 'c'.repeat(64),
+            sets: []
+        };
+        var sOnlyDt = new DataTransfer();
+        sOnlyDt.items.add(new File([JSON.stringify(sugOnly)], '99_otro.suggestions.json', {type: 'application/json'}));
+        el('lg-import-suggestions').files = sOnlyDt.files;
+        el('lg-import-suggestions').dispatchEvent(new Event('change'));
+        await waitFor(function () {
+            return location.hash === '#setup' && !el('setup-pending-import').hidden &&
+                el('setup-pending-import').textContent.includes('99_otro.suggestions.json');
+        }, 'standalone json pending');
+        assert(el('setup-pending-import').textContent.includes('necesitas cargar también el registro .txt'),
+            'Missing JSON-only hint');
+        document.querySelector('[data-pending-action="clear"]').click();
+        await waitFor(function () { return el('setup-pending-import').hidden; }, 'pending cleared');
+
+        // Import .txt BEFORE setup with 3 sets (Set 1: @t:, Set 2: @t:, Set 3: no @t:).
         var logTxt = [
             '@date: 2026-12-01',
             '@set: 25-20',
@@ -1197,6 +1220,9 @@
             '@won:se @t:25-30',
             '---',
             '@set: 20-25',
+            '7R+ @lost @t:10-15',
+            '---',
+            '@set: 15-10',
             '7R+ @lost'
         ].join('\n');
         var dt = new DataTransfer();
@@ -1205,25 +1231,70 @@
         el('lg-import-file').dispatchEvent(new Event('change'));
 
         await waitFor(function () {
-            return location.hash === '#setup' && !el('setup-pending-import').hidden;
+            return location.hash === '#setup' && !el('setup-pending-import').hidden &&
+                el('setup-pending-import').textContent.includes('03_arcano.txt');
         }, 'pending import redirect to setup');
-        assert(el('setup-pending-import').textContent.includes('03_arcano.txt'), 'Pending filename missing');
         assert(el('setup-dataset').value === 'test/test', 'Dataset not pre-filled');
         assert(el('setup-order').value === '03', 'Order not pre-filled');
         assert(el('setup-opponent').value === 'Arcano', 'Opponent not pre-filled');
         assert(el('setup-date').value === '2026-12-01', 'Date not pre-filled');
-        assert(document.querySelectorAll('#setup-sets .lg-set').length === 2, 'Sets not pre-filled');
+        assert(document.querySelectorAll('#setup-sets .lg-set').length === 3, 'Sets not pre-filled');
         assert(!el('setup-start').disabled, 'Pre-filled setup should be valid');
         checkNoOverflowAndTargets('#setup-pending-import button');
 
-        // Mismatch guard: changing opponent warns before applying.
+        // Queue a second mismatched JSON sidecar: per-kind slots keep the .txt log (item #3).
+        var badSugDt = new DataTransfer();
+        badSugDt.items.add(new File([JSON.stringify(sugOnly)], '99_otro.suggestions.json', {type: 'application/json'}));
+        el('lg-import-suggestions').files = badSugDt.files;
+        el('lg-import-suggestions').dispatchEvent(new Event('change'));
+        await waitFor(function () {
+            return el('setup-pending-import').textContent.includes('03_arcano.txt') &&
+                el('setup-pending-import').textContent.includes('99_otro.suggestions.json');
+        }, 'both log and json queued');
+        // Restore Arcano/03 and hit Start -> JSON mismatch must NOT offer "Aplicar de todos modos" (item #4).
+        input('#setup-order', '03');
+        input('#setup-opponent', 'Arcano');
+        el('setup-start').click();
+        await waitFor(function () {
+            return el('setup-pending-import').textContent.includes('no coincide') &&
+                el('setup-pending-import').textContent.includes('Corrige Equipo/Partido');
+        }, 'json mismatch warning');
+        assert(!document.querySelector('[data-pending-action="apply-force"]'),
+            'JSON mismatch must not offer Aplicar de todos modos');
+        assert(!!document.querySelector('[data-pending-action="discard-continue"]'),
+            'JSON mismatch must offer Descartar y continuar');
+        document.querySelector('[data-pending-clear-kind="suggestions"]').click();
+        await waitFor(function () {
+            return !el('setup-pending-import').textContent.includes('99_otro.suggestions.json') &&
+                el('setup-pending-import').textContent.includes('03_arcano.txt');
+        }, 'cleared only json slot');
+
+        // .txt mismatch offers both Aplicar de todos modos and Descartar y continuar (item #4, #6).
         input('#setup-opponent', 'Otro');
         el('setup-start').click();
         await waitFor(function () {
-            return el('setup-pending-import').textContent.includes('no coincide');
-        }, 'mismatch warning');
+            return !!document.querySelector('[data-pending-action="apply-force"]') &&
+                !!document.querySelector('[data-pending-action="discard-continue"]');
+        }, 'log mismatch buttons');
         assert(location.hash === '#setup', 'Mismatch should stay on #setup');
-        input('#setup-opponent', 'Arcano');
+        // Test apply-force actually applies the queued .txt log (item #6).
+        document.querySelector('[data-pending-action="apply-force"]').click();
+        await waitFor(function () {
+            return location.hash === '#analysis' &&
+                document.querySelectorAll('#analysis-rallies .lg-rally').length === 3;
+        }, 'apply-force applied pending log');
+        // Reset and import 03_arcano.txt via clean matching pre-fill for the R15 export test.
+        el('home-new').click();
+        location.hash = '#home';
+        window.dispatchEvent(new Event('hashchange'));
+        var arcDt = new DataTransfer();
+        arcDt.items.add(new File([logTxt], '03_arcano.txt', {type: 'text/plain'}));
+        el('lg-import-file').files = arcDt.files;
+        el('lg-import-file').dispatchEvent(new Event('change'));
+        await waitFor(function () {
+            return location.hash === '#setup' && el('setup-opponent').value === 'Arcano' &&
+                !el('setup-start').disabled;
+        }, 're-imported 03_arcano.txt');
         el('setup-start').click();
 
         // Pending log auto-applied without a second import.
@@ -1251,11 +1322,39 @@
         await waitFor(function () {
             return el('review-tr-guide').textContent.includes('set2_only.mp4');
         }, 'set 2 video picked from guide');
+        assert(el('review-tr-guide').textContent.includes('sin verificar'),
+            'Pending unprobed video should show sin verificar');
         assert(el('review-tr-guide').textContent.includes('Set 1 (2 @t:): ○ Sin video local'),
             'Picking Set 2 video mutated Set 1');
 
-        // Disabled reason 1: Set 1 without local video (YouTube only).
-        analysisScreen();
+        // "Marcar Set 2" switches to Set 2 and auto-enters timing prompt once loadedmetadata fires (item #1).
+        var set2StartBtn = document.querySelector('[data-guide-start-tr="1"]');
+        assert(!set2StartBtn.disabled, 'Marcar Set 2 should be enabled with pending video');
+        set2StartBtn.click();
+        await waitFor(function () { return !!el('lg-local-video'); }, 'set 2 video mounted');
+        // Verify "Cargando video local…" reason while metadata has not loaded (item #6).
+        assert(el('video-touch-mode-reason') &&
+            el('video-touch-mode-reason').textContent.includes('Cargando video local'),
+            'Missing loading disabled reason');
+        var s2VidEl = el('lg-local-video');
+        Object.defineProperty(s2VidEl, 'videoWidth', { configurable: true, get: function () { return 1920; } });
+        Object.defineProperty(s2VidEl, 'videoHeight', { configurable: true, get: function () { return 1080; } });
+        s2VidEl.addEventListener('error', function (e) { e.stopImmediatePropagation(); }, true);
+        s2VidEl.dispatchEvent(new Event('loadedmetadata'));
+        await waitFor(function () { return !!el('tr-timing-confirm'); }, 'set 2 auto-entered timing prompt');
+        el('tr-timing-cancel').click();
+        await waitFor(function () { return !el('tr-timing-confirm'); }, 'set 2 timing cancelled');
+        assert(!el('video-touch-mode-toggle').disabled, 'Set 2 video stayed ready after cancel (item #2)');
+
+        // Disabled reason 3: Set 3 has no @t: timestamps.
+        document.querySelector('[data-set="2"]').click();
+        await waitFor(function () {
+            return el('video-touch-mode-reason') &&
+                el('video-touch-mode-reason').textContent.includes('no tiene marcas @t:');
+        }, 'no timestamps reason');
+
+        // Switch back to Set 1: verify disabled reason 1 (missing local video).
+        document.querySelector('[data-set="0"]').click();
         await waitFor(function () { return !!el('video-touch-mode-toggle'); }, 'guided toggle present');
         assert(el('video-touch-mode-toggle').disabled, 'Toggle must be disabled without local video');
         assert(el('video-touch-mode-reason').textContent.includes('Carga el video local de este set'),
@@ -1276,31 +1375,25 @@
         }, 'unsupported codec reason');
         assert(el('video-touch-mode-toggle').disabled, 'Toggle must stay disabled on video error');
 
-        // Disabled reason 3: Set 2 has no @t: timestamps.
-        document.querySelector('[data-set="1"]').click();
-        await waitFor(function () {
-            return el('video-touch-mode-reason') &&
-                el('video-touch-mode-reason').textContent.includes('no tiene marcas @t:');
-        }, 'no timestamps reason');
-
-        // Back to Set 1: load working local video and confirm inline offset/fps prompt once.
-        document.querySelector('[data-set="0"]').click();
+        // Load working local video on Set 1 and confirm inline offset/fps prompt once.
         var vid = stubLocal('set1_h264.mp4', 1920, 1080, 120);
         assert(!el('video-touch-mode-toggle').disabled, 'Toggle should enable once video ready');
         el('video-touch-mode-toggle').click();
         await waitFor(function () { return !!el('tr-timing-confirm'); }, 'guided timing prompt');
+        assert(document.activeElement === el('tr-timing-offset'), 'Offset input should be focused (item #9)');
         assert(el('tr-timing-offset').value === '0', 'Default offset must be 0');
         assert(el('tr-timing-fps').value === '30', 'Default fps must be 30');
         checkNoOverflowAndTargets('#analysis-touch-review-panel button');
-        // Reject invalid negative fps.
-        el('tr-timing-fps').value = '-1';
+        // Reject fps < 1 after rounding (item #8).
+        el('tr-timing-fps').value = '0.0001';
         el('tr-timing-confirm').click();
         await waitFor(function () {
-            return el('analysis-touch-review-panel').textContent.includes('FPS deben ser un número positivo');
-        }, 'invalid fps inline error');
+            return el('analysis-touch-review-panel').textContent.includes('mayor o igual a 1');
+        }, 'invalid tiny fps inline error');
         el('tr-timing-offset').value = '1.5';
         el('tr-timing-fps').value = '29.97';
-        el('tr-timing-confirm').click();
+        // Confirm with Enter inside timing input (item #9).
+        el('tr-timing-fps').dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true}));
         await waitFor(function () {
             return !!document.querySelector('.lg-screen.is-touch-review');
         }, 'entered touch mode after timing confirm');
@@ -1311,6 +1404,22 @@
         pressKey('j');
         assert(el('analysis-touch-review-panel').textContent.includes('0:11.00'),
             'Offset 1.5 did not map 12.5 -> 11.0');
+        // Adjusting offset after marking shifts existing marks (item #5): 1.5 -> 2.0 shifts 11.0 -> 10.5.
+        document.querySelector('[data-tr-action="edit-timing"]').click();
+        await waitFor(function () { return !!el('tr-timing-confirm'); }, 'reopen timing for shift');
+        el('tr-timing-offset').value = '2.0';
+        el('tr-timing-confirm').click();
+        await waitFor(function () { return !!document.querySelector('.lg-screen.is-touch-review'); }, 'shifted re-enter');
+        assert(el('analysis-touch-review-panel').textContent.includes('0:10.50'),
+            'Changing offset 1.5 -> 2.0 did not shift mark to 0:10.50');
+        // Shift back 2.0 -> 1.5 (10.5 -> 11.0) for the R15 round-trip check.
+        document.querySelector('[data-tr-action="edit-timing"]').click();
+        await waitFor(function () { return !!el('tr-timing-confirm'); }, 'reopen timing to restore');
+        el('tr-timing-offset').value = '1.5';
+        el('tr-timing-confirm').click();
+        await waitFor(function () { return !!document.querySelector('.lg-screen.is-touch-review'); }, 'restored re-enter');
+        assert(el('analysis-touch-review-panel').textContent.includes('0:11.00'),
+            'Restoring offset 2.0 -> 1.5 did not shift mark back to 0:11.00');
         // #replay-next / #replay-prev skip untimestamped Rally 2 without exiting touch mode.
         el('replay-next').click();
         await waitFor(function () {

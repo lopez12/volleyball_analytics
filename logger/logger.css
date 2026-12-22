@@ -999,7 +999,7 @@
   gap: 8px;
 }
 
-.lg-pending-import__actions button {
+.lg-pending-import button {
   min-height: 44px;
   min-width: 44px;
 }

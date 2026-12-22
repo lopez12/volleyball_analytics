@@ -112,10 +112,12 @@
   var vaAddDraft = null;         // transient: { jersey, t, note, error }
   var vaNotice = null;           // transient: { kind: 'error'|'warn'|'info', lines: [] }
   var vaEditorError = '';        // transient: inline error inside chip editor
-  var localVideos = {};          // transient: setIdx -> { url, name, width, height, state, errorMsg }
-  var pendingImport = null;      // { kind, filename, matchStem, dataset, text } (mirrored on draft)
-  var pendingImportMismatch = false;  // transient: awaiting confirm/discard on #setup
+  var localVideos = {};          // transient: setIdx -> { url, name, width, height, state, probed, errorMsg }
+  var pendingImports = { log: null, suggestions: null, 'touch-review': null }; // mirrored on draft
+  var pendingImportNotice = '';  // transient: notice when replacing a queued file of the same kind
+  var pendingImportMismatch = false;  // transient: mismatch descriptor awaiting user action on #setup
   var pendingLocalVideoSetIdx = null; // transient: target set for #review-tr-guide video picker
+  var trAutoEnterSetIdx = null;  // transient: set index to enter touch mode once video metadata loads
   var landingPickMode = false;   // transient: click-capture overlay armed
   var landingPanelOpen = false;  // transient: manual landing panel toggle outside grading
   var landingError = '';         // transient: inline error inside landing panel
@@ -214,6 +216,7 @@
       }
       trTimingPromptOpen = false;
       trTimingError = '';
+      trAutoEnterSetIdx = null;
       if (active === 'setup') renderSetupPendingBanner();
       if (active === 'review') { ensureAnalysis(); renderReview(); }
     }
@@ -807,16 +810,43 @@
     el.src = entry.url;
     el.addEventListener('loadedmetadata', function () {
       if (video.el !== el) return;
+      if (!(el.videoWidth > 0)) {
+        video.ready = false;
+        entry.state = 'error';
+        entry.errorMsg = 'El video aún no carga (¿formato no compatible? usa H.264 MP4).';
+        trAutoEnterSetIdx = null;
+        if (touchReviewMode) {
+          touchReviewMode = false;
+          trResetTransient();
+        }
+        trTimingPromptOpen = false;
+        trTimingError = '';
+        renderVideoBar();
+        renderTouchReviewPanel();
+        renderTouchReviewGuide();
+        return;
+      }
       video.ready = true;
       entry.state = 'ready';
+      entry.probed = true;
       entry.errorMsg = '';
-      if (el.videoWidth > 0 && el.videoHeight > 0) {
-        entry.width = el.videoWidth;
-        entry.height = el.videoHeight;
-        var st = analysis && analysis.sets[setIdx];
-        if (st) st.landingImageSize = [el.videoWidth, el.videoHeight];
-      }
+      entry.width = el.videoWidth;
+      entry.height = el.videoHeight;
+      var st = analysis && analysis.sets[setIdx];
+      if (st) st.landingImageSize = [el.videoWidth, el.videoHeight];
       try { el.playbackRate = video.rate || 1; } catch (e) {}
+      if (trAutoEnterSetIdx === setIdx && analysis && analysis.currentSet === setIdx) {
+        trAutoEnterSetIdx = null;
+        if (canEnterTouchReview()) {
+          renderVideoBar();
+          renderVideoOverlay();
+          renderLandingPanel();
+          renderTouchReviewGuide();
+          renderCapture();
+          enterTouchReviewMode();
+          return;
+        }
+      }
       if (gradingActive()) {
         var set = currentSet();
         var r = set && set.rallies[analysis.cursor];
@@ -841,6 +871,7 @@
       video.ready = false;
       entry.state = 'error';
       entry.errorMsg = 'El video aún no carga (¿formato no compatible? usa H.264 MP4).';
+      trAutoEnterSetIdx = null;
       if (touchReviewMode) {
         touchReviewMode = false;
         trResetTransient();
@@ -1471,6 +1502,7 @@
     touchReviewMode = false;
     trTimingPromptOpen = false;
     trTimingError = '';
+    trAutoEnterSetIdx = null;
     trResetTransient();
     analysis.currentSet = idx;
     ralliesExpanded = false;   // each set view starts compact
@@ -1968,22 +2000,36 @@
     try {
       var v = document.createElement('video');
       v.preload = 'metadata';
+      function releaseProbe() {
+        try { v.removeAttribute('src'); v.load(); } catch (e) {}
+      }
       v.addEventListener('loadedmetadata', function () {
-        if (localVideos[entry.setIdx] !== entry) return;
-        entry.width = v.videoWidth || 0;
-        entry.height = v.videoHeight || 0;
-        entry.state = 'pending';
-        entry.errorMsg = '';
-        var st = analysis && analysis.sets[entry.setIdx];
-        if (st && entry.width > 0 && entry.height > 0) {
-          st.landingImageSize = [entry.width, entry.height];
+        if (localVideos[entry.setIdx] !== entry || entry.state !== 'pending') {
+          releaseProbe();
+          return;
         }
+        if (!(v.videoWidth > 0)) {
+          entry.state = 'error';
+          entry.errorMsg = 'El video aún no carga (¿formato no compatible? usa H.264 MP4).';
+        } else {
+          entry.width = v.videoWidth;
+          entry.height = v.videoHeight || 0;
+          entry.probed = true;
+          entry.errorMsg = '';
+          var st = analysis && analysis.sets[entry.setIdx];
+          if (st) st.landingImageSize = [entry.width, entry.height];
+        }
+        releaseProbe();
         renderTouchReviewGuide();
       });
       v.addEventListener('error', function () {
-        if (localVideos[entry.setIdx] !== entry) return;
+        if (localVideos[entry.setIdx] !== entry || entry.state !== 'pending') {
+          releaseProbe();
+          return;
+        }
         entry.state = 'error';
         entry.errorMsg = 'El video aún no carga (¿formato no compatible? usa H.264 MP4).';
+        releaseProbe();
         renderTouchReviewGuide();
       });
       v.src = entry.url;
@@ -2004,6 +2050,7 @@
       width: 0,
       height: 0,
       state: idx === analysis.currentSet ? 'loading' : 'pending',
+      probed: false,
       errorMsg: ''
     };
     localVideos[idx] = entry;
@@ -2032,6 +2079,7 @@
       touchReviewMode = false;
       trTimingPromptOpen = false;
       trTimingError = '';
+      trAutoEnterSetIdx = null;
       trResetTransient();
       revokeLocalVideo(analysis.currentSet);
       destroyPlayer();
@@ -2765,6 +2813,43 @@
     gotoRally((curSet && curSet.rallies.length) || 0);
   }
 
+  function trShiftSetMarks(set, oldOffset, newOffset) {
+    var delta = vaRound3(oldOffset - newOffset);
+    var out = { shiftedRallies: 0, outOfWindow: [] };
+    if (!set || !Array.isArray(set.rallies) || Math.abs(delta) <= 1e-6) return out;
+    set.rallies.forEach(function (r, ri) {
+      if (!r || !r.touchReview) return;
+      var tr = copyTouchReview(r.touchReview);
+      var anyShifted = false;
+      var outside = false;
+      var lo = (r.start != null) ? Math.max(0, r.start - TR_PRE_SLACK_S) : 0;
+      var hi = (r.end != null)
+        ? (r.end + TR_POST_SLACK_S)
+        : (r.start != null ? r.start + TR_OPEN_END_SLACK_S : Infinity);
+      function shiftMark(m) {
+        if (!m || m.t == null) return m;
+        anyShifted = true;
+        var nextT = vaRound3(m.t + delta);
+        if (nextT < 0) { nextT = 0; outside = true; }
+        else if (r.start != null && (nextT < lo - 1e-6 || nextT > hi + 1e-6)) outside = true;
+        return { t: nextT };
+      }
+      tr.own = tr.own.map(shiftMark);
+      tr.own_extra = tr.own_extra.map(shiftMark);
+      tr.rival = tr.rival.map(shiftMark);
+      if (anyShifted) {
+        r.touchReview = copyTouchReview(tr);
+        out.shiftedRallies += 1;
+        if (outside) out.outOfWindow.push(ri + 1);
+      }
+    });
+    if (gradingActive() && set === currentSet()) {
+      var curR = set.rallies[analysis.cursor];
+      if (curR && curR.touchReview) analysis.entry.touchReview = copyTouchReview(curR.touchReview);
+    }
+    return out;
+  }
+
   function trConfirmTiming() {
     var curSet = currentSet();
     if (!curSet) return;
@@ -2780,15 +2865,27 @@
     var fpsRaw = fpsEl ? String(fpsEl.value || '').trim() : '';
     var fpsVal = null;
     if (fpsRaw !== '') {
-      var parsedFps = parseFloat(fpsRaw);
-      if (!isPosFinite(parsedFps)) {
-        trTimingError = 'Los FPS deben ser un número positivo (o déjalo vacío).';
+      var parsedFps = vaRound3(parseFloat(fpsRaw));
+      if (!isPosFinite(parsedFps) || parsedFps < 1) {
+        trTimingError = 'Los FPS deben ser un número mayor o igual a 1 (o déjalo vacío).';
         renderTouchReviewPanel();
         return;
       }
-      fpsVal = vaRound3(parsedFps);
+      fpsVal = parsedFps;
     }
+    var prevOffset = getSetTimeOffset(curSet);
     curSet.trTiming = { t_offset_s: vaRound3(off), fps: fpsVal, confirmed: true };
+    var newOffset = getSetTimeOffset(curSet);
+    var shiftRes = trShiftSetMarks(curSet, prevOffset, newOffset);
+    if (shiftRes.shiftedRallies > 0) {
+      var deltaStr = vaRound3(prevOffset - newOffset);
+      var msg = 'Offset actualizado (' + prevOffset + ' → ' + newOffset + ' s): se desplazaron ' +
+        shiftRes.shiftedRallies + ' rally(s) en ' + (deltaStr > 0 ? '+' : '') + deltaStr + ' s.';
+      if (shiftRes.outOfWindow.length) {
+        msg += ' Revisa rally(s) fuera de ventana: ' + shiftRes.outOfWindow.join(', ') + '.';
+      }
+      vaNotice = { kind: shiftRes.outOfWindow.length ? 'warn' : 'info', lines: [msg] };
+    }
     trTimingPromptOpen = false;
     trTimingError = '';
     saveDraftNow();
@@ -2847,6 +2944,7 @@
         '<div class="lg-tr-timing">' +
           '<p class="lg-tr-timing__title">Sincronización del Set ' + (analysis.currentSet + 1) + '</p>' +
           '<p class="lg-tr-timing__desc">Este set no tiene sugerencias importadas. Confirma el desfase respecto a YouTube (t_local = t_youtube + offset) y los FPS antes de marcar.</p>' +
+          '<p class="lg-tr-hint">Si usas un offset distinto de 0 s, refléjalo también en t_offset_s del manifiesto para eval-touch-review.</p>' +
           '<div class="lg-tr-timing__fields">' +
             '<label class="lg-tr-timing__field">Offset (s)' +
               '<input type="number" id="tr-timing-offset" step="0.01" inputmode="decimal" value="' + esc(String(curOff)) + '">' +
@@ -2861,6 +2959,10 @@
             '<button type="button" id="tr-timing-cancel" class="lg-btn-ghost lg-tr-btn" data-tr-action="cancel-timing">Cancelar</button>' +
           '</div>' +
         '</div>';
+      var offFocus = byId('tr-timing-offset');
+      if (offFocus && (!document.activeElement || !host.contains(document.activeElement))) {
+        try { offFocus.focus(); } catch (e) {}
+      }
       return;
     }
     var r = activeRallyObject();
@@ -3155,10 +3257,77 @@
     return matches.length === 1 ? matches[0] : '';
   }
 
+  function emptyPendingImports() {
+    return { log: null, suggestions: null, 'touch-review': null };
+  }
+
+  function loadPendingImportsFromDraft(d) {
+    var next = emptyPendingImports();
+    if (d && d.pendingImports && typeof d.pendingImports === 'object') {
+      ['log', 'suggestions', 'touch-review'].forEach(function (k) {
+        if (d.pendingImports[k] && typeof d.pendingImports[k].text === 'string') {
+          next[k] = d.pendingImports[k];
+        }
+      });
+    } else if (d && d.pendingImport && typeof d.pendingImport.text === 'string') {
+      var lk = d.pendingImport.kind;
+      if (lk === 'log' || lk === 'suggestions' || lk === 'touch-review') {
+        next[lk] = d.pendingImport;
+      }
+    }
+    pendingImports = next;
+    pendingImportMismatch = false;
+    pendingImportNotice = '';
+  }
+
+  function pendingImportList() {
+    var out = [];
+    ['log', 'suggestions', 'touch-review'].forEach(function (k) {
+      if (pendingImports[k]) out.push(pendingImports[k]);
+    });
+    return out;
+  }
+
+  function syncPendingImportsToDraft() {
+    if (!draft) return;
+    delete draft.pendingImport;
+    if (pendingImportList().length) {
+      draft.pendingImports = {
+        log: pendingImports.log,
+        suggestions: pendingImports.suggestions,
+        'touch-review': pendingImports['touch-review']
+      };
+    } else {
+      delete draft.pendingImports;
+    }
+  }
+
+  function normalizeMatchStem(stem) {
+    var m = /^(\d+)_(.+)$/.exec(String(stem || '').trim());
+    if (!m) return '';
+    return pad2(m[1]) + '_' + slugify(m[2]);
+  }
+
   function prefillDraftFromLog(filename, text) {
     if (!draft) draft = newDraft();
     var sets = parseLogToSets(text);
-    if (!draft.datasetKey) draft.datasetKey = inferDatasetKeyFromSets(sets);
+    var inferred = inferDatasetKeyFromSets(sets);
+    if (inferred) {
+      draft.datasetKey = inferred;
+    } else if (pendingImports.log && draft.datasetKey && datasetIndex[draft.datasetKey]) {
+      // Replacing an earlier log: clear a stale dataset if the new roster doesn't fit.
+      var roster = (datasetIndex[draft.datasetKey] && datasetIndex[draft.datasetKey].roster) || {};
+      var fits = true;
+      sets.forEach(function (s) {
+        (s.rallies || []).forEach(function (r) {
+          (r.tokens || []).forEach(function (tok) {
+            var m = RE_PLAY.exec(tok);
+            if (m && m[1] && !roster[m[1]]) fits = false;
+          });
+        });
+      });
+      if (!fits) draft.datasetKey = '';
+    }
     var parts = parseMatchStemParts(stripPendingStem(filename));
     if (parts) {
       draft.order = parts.order;
@@ -3199,7 +3368,11 @@
   }
 
   function queuePendingImport(kind, file, text, meta) {
-    pendingImport = {
+    var prev = pendingImports[kind];
+    pendingImportNotice = prev
+      ? ('Se reemplazó el archivo pendiente anterior (' + prev.filename + ') por ' + (file.name || kind) + '.')
+      : '';
+    pendingImports[kind] = {
       kind: kind,
       filename: file.name || kind,
       matchStem: (meta && meta.matchStem) || stripPendingStem(file.name),
@@ -3208,7 +3381,7 @@
     };
     pendingImportMismatch = false;
     if (!draft) draft = newDraft();
-    draft.pendingImport = pendingImport;
+    syncPendingImportsToDraft();
     draftToForm();
     saveDraftNow();
     renderSetupPendingBanner();
@@ -3218,30 +3391,55 @@
   function renderSetupPendingBanner() {
     var host = byId('setup-pending-import');
     if (!host) return;
-    if (!pendingImport) {
+    var items = pendingImportList();
+    if (!items.length) {
       host.hidden = true;
       host.innerHTML = '';
       host.className = 'lg-notice lg-pending-import';
       return;
     }
     host.hidden = false;
-    if (pendingImportMismatch) {
-      var cfgLabel = (draft && draft.order ? draft.order + '_' : '') + (draft ? (draft.opponent || '') : '');
+    var kindLabels = { log: 'Registro .txt', suggestions: 'Sugerencias', 'touch-review': 'Toques' };
+    var listHtml = items.map(function (it) {
+      return '<div class="lg-tr-guide__row">' +
+        '<span class="lg-pending-import__text">' + esc(kindLabels[it.kind] || it.kind) +
+          ': <strong>' + esc(it.filename) + '</strong></span>' +
+        '<button type="button" class="lg-btn-ghost lg-tr-btn" data-pending-clear-kind="' +
+          esc(it.kind) + '">✕ Quitar</button>' +
+      '</div>';
+    }).join('');
+    var noticeHtml = pendingImportNotice
+      ? '<p class="lg-pending-import__text">' + esc(pendingImportNotice) + '</p>'
+      : '';
+    var jsonOnlyHint = (!pendingImports.log && (pendingImports.suggestions || pendingImports['touch-review']))
+      ? '<p class="lg-pending-import__text">Nota: para aplicar sugerencias o touch-review.json necesitas cargar también el registro .txt del partido.</p>'
+      : '';
+    if (pendingImportMismatch && typeof pendingImportMismatch === 'object') {
+      var names = [];
+      if (pendingImportMismatch.logMismatch) names.push(pendingImportMismatch.logMismatch);
+      (pendingImportMismatch.jsonMismatches || []).forEach(function (n) { names.push(n); });
+      var hasJsonMismatch = !!(pendingImportMismatch.jsonMismatches && pendingImportMismatch.jsonMismatches.length);
+      var warnMsg = 'Aviso: ' + names.join(', ') + ' no coincide con el partido configurado (' +
+        (pendingImportMismatch.cfgLabel || '—') + '). ' +
+        (hasJsonMismatch
+          ? 'Corrige Equipo/Partido en Configuración para que coincida, o descarta el archivo para continuar.'
+          : '¿Aplicarlo de todos modos?');
       host.className = 'lg-notice lg-pending-import lg-pending-import--warn';
       host.innerHTML =
-        '<p class="lg-pending-import__text">Aviso: el archivo pendiente (' + esc(pendingImport.filename) +
-          ') no coincide con el partido configurado (' + esc(cfgLabel || '—') +
-          '). ¿Aplicarlo de todos modos?</p>' +
+        '<p class="lg-pending-import__text">' + esc(warnMsg) + '</p>' +
+        listHtml +
         '<div class="lg-pending-import__actions">' +
-          '<button type="button" class="btn-primary lg-tr-btn" data-pending-action="apply-force">Aplicar de todos modos</button>' +
+          (hasJsonMismatch
+            ? ''
+            : '<button type="button" class="btn-primary lg-tr-btn" data-pending-action="apply-force">Aplicar de todos modos</button>') +
           '<button type="button" class="lg-btn-ghost lg-tr-btn" data-pending-action="discard-continue">Descartar y continuar</button>' +
         '</div>';
       return;
     }
     host.className = 'lg-notice lg-pending-import';
     host.innerHTML =
-      '<p class="lg-pending-import__text">Archivo pendiente: <strong>' + esc(pendingImport.filename) +
-        '</strong>. Confirma Configuración y pulsa «Comenzar análisis» para cargarlo automáticamente.</p>' +
+      '<p class="lg-pending-import__text">Archivo(s) pendiente(s): confirma Configuración y pulsa «Comenzar análisis» para cargarlos automáticamente.</p>' +
+      noticeHtml + listHtml + jsonOnlyHint +
       '<div class="lg-pending-import__actions">' +
         '<button type="button" class="lg-btn-ghost lg-tr-btn" data-pending-action="clear">✕ Descartar archivo</button>' +
       '</div>';
@@ -3250,30 +3448,30 @@
   function applyImportedTouchReviewText(text) {
       var data;
       try { data = JSON.parse(String(text || '')); }
-      catch (err) { showVaError('El archivo touch-review.json no es JSON válido.'); return; }
+      catch (err) { showVaError('El archivo touch-review.json no es JSON válido.'); return false; }
       if (!data || typeof data !== 'object' || Array.isArray(data)) {
         showVaError('El archivo touch-review.json debe ser un objeto JSON.');
-        return;
+        return false;
       }
       if (data.kind !== VA_TOUCH_REVIEW_KIND || data.schema_version !== VA_SCHEMA_VERSION || !Array.isArray(data.sets)) {
         showVaError('Formato no soportado: se espera va-touch-review v1.');
-        return;
+        return false;
       }
       var forbidden = trFindForbiddenKey(data, '$');
       if (forbidden) {
         showVaError('Archivo rechazado: contiene campo prohibido (' + forbidden + ').');
-        return;
+        return false;
       }
       var curMatch = vaSessionMatchFile();
       if (data.match_file !== curMatch) {
         showVaError('El partido no coincide (archivo: ' + (data.match_file || '—') +
           ', sesión actual: ' + (curMatch || '—') + ').');
-        return;
+        return false;
       }
       var curDs = vaSessionDataset();
       if (data.dataset && curDs && data.dataset !== curDs) {
         showVaError('El dataset no coincide (archivo: ' + data.dataset + ', sesión actual: ' + curDs + ').');
-        return;
+        return false;
       }
       ensureAnalysis();
       var attached = 0;
@@ -3426,7 +3624,7 @@
       });
       if (!attached) {
         showVaError('Ningún rally coincidió al importar touch-review.json.' + (warnings.length ? ' ' + warnings.join(' ') : ''));
-        return;
+        return false;
       }
       if (gradingActive()) {
         var activeR = currentSet().rallies[analysis.cursor];
@@ -3438,6 +3636,7 @@
       saveDraftNow();
       renderAnalysis();
       vaRenderReview();
+      return true;
   }
 
   function handleImportTouchReview(file) {
@@ -3491,6 +3690,9 @@
         } else if (local.state === 'loading') {
           vCls += ' lg-tr-guide__status--warn';
           vLabel = '⏳ Cargando: ' + local.name;
+        } else if (local.state === 'pending' && !local.probed) {
+          vCls += ' lg-tr-guide__status--warn';
+          vLabel = '◌ ' + local.name + ' (sin verificar)';
         } else {
           vCls += ' lg-tr-guide__status--ok';
           vLabel = '✓ ' + local.name;
@@ -3532,9 +3734,10 @@
         '<div class="lg-tr-guide__actions">' +
           (hasImp ? '' : ('<button type="button" class="lg-btn-ghost lg-tr-btn" data-guide-timing="' + si + '">⏱ Offset/FPS</button>')) +
           '<button type="button" class="btn-primary lg-tr-btn" data-guide-start-tr="' + si + '"' +
-            (launchReason ? (' disabled title="' + esc(launchReason) + '"') : '') + '>👆 Marcar Set ' + (si + 1) + '</button>' +
+            (launchReason ? (' disabled title="' + esc(launchReason) + '" aria-describedby="guide-reason-' + si + '"') : '') +
+            '>👆 Marcar Set ' + (si + 1) + '</button>' +
         '</div>' +
-        (launchReason ? ('<p class="lg-tr-guide__reason">' + esc(launchReason) + '</p>') : '') +
+        (launchReason ? ('<p id="guide-reason-' + si + '" class="lg-tr-guide__reason">' + esc(launchReason) + '</p>') : '') +
       '</div>';
     }).join('');
 
@@ -4464,37 +4667,37 @@
         data = JSON.parse(String(text || ''));
       } catch (err) {
         showVaError('El archivo de sugerencias no es JSON válido.');
-        return;
+        return false;
       }
       if (!data || typeof data !== 'object' || Array.isArray(data)) {
         showVaError('El archivo de sugerencias debe ser un objeto JSON.');
-        return;
+        return false;
       }
       if (data.schema_version !== VA_SCHEMA_VERSION ||
           data.kind !== VA_SUGGESTIONS_KIND || data.phase !== 1) {
         showVaError('Formato no soportado: se espera va-suggestions v1 de Fase 1.');
-        return;
+        return false;
       }
       var forbidden = vaFindForbiddenKey(data, '$');
       if (forbidden) {
         showVaError('Archivo rechazado: contiene campo prohibido de Fase 2/3 (' + forbidden + ').');
-        return;
+        return false;
       }
       if (!VA_HEX64.test(String(data.source_log_sha256 || '')) || !Array.isArray(data.sets)) {
         showVaError('Archivo inválido: falta source_log_sha256 válido o la lista sets.');
-        return;
+        return false;
       }
       var curDataset = vaSessionDataset();
       if (data.dataset !== curDataset) {
         showVaError('El dataset no coincide (archivo: ' + (data.dataset || '—') +
           ', sesión actual: ' + (curDataset || '—') + ').');
-        return;
+        return false;
       }
       var curMatch = vaSessionMatchFile();
       if (data.match_file !== curMatch) {
         showVaError('El partido no coincide (archivo: ' + (data.match_file || '—') +
           ', sesión actual: ' + (curMatch || '—') + ').');
-        return;
+        return false;
       }
 
       var targetSets = (analysis && Array.isArray(analysis.sets))
@@ -4573,12 +4776,25 @@
       if (!matched.length) {
         showVaError('Ningún rally coincidió con el registro actual.' +
           (warnings.length ? ' ' + warnings.join(' ') : ''));
-        return;
+        return false;
       }
 
       ensureAnalysis();
       vaSetsMeta.forEach(function (sm) {
-        if (analysis.sets[sm.setIdx]) analysis.sets[sm.setIdx].vaSet = sm.vaSet;
+        var st = analysis.sets[sm.setIdx];
+        if (!st) return;
+        var prevOff = getSetTimeOffset(st);
+        st.vaSet = sm.vaSet;
+        var nextOff = getSetTimeOffset(st);
+        if (Math.abs(prevOff - nextOff) > 1e-6) {
+          var sr = trShiftSetMarks(st, prevOff, nextOff);
+          if (sr.shiftedRallies > 0) {
+            var dStr = vaRound3(prevOff - nextOff);
+            warnings.push('Set ' + (sm.setIdx + 1) + ': offset cambió (' + prevOff + ' → ' +
+              nextOff + ' s); se desplazaron ' + sr.shiftedRallies + ' rally(s) en ' +
+              (dStr > 0 ? '+' : '') + dStr + ' s.');
+          }
+        }
       });
       matched.forEach(function (m) {
         analysis.sets[m.setIdx].rallies[m.rallyIdx].va = buildVaRallyData(m.sr);
@@ -4611,6 +4827,7 @@
         renderAnalysis();
       }
       vaRenderReview();
+      return true;
   }
 
   function handleImportSuggestions(file) {
@@ -4907,6 +5124,7 @@
       touchReviewMode = false;
       trTimingPromptOpen = false;
       trTimingError = '';
+      trAutoEnterSetIdx = null;
       revokeAllLocalVideos();
       vaResetTransient();
       resetLandingTransient();
@@ -4929,6 +5147,7 @@
       window.location.hash = '#analysis';
       // A file carrying pre-marked segments drops straight into grading at rally 1.
       if (setHasTimestamps()) startReplay();
+      return true;
   }
 
   function handleImportFile(file) {
@@ -5017,6 +5236,18 @@
 
   function onAnalysisKey(e) {
     if (currentScreen() !== 'analysis' || !analysis) return;
+    if (trTimingPromptOpen && !touchReviewMode && e.target &&
+        (e.target.id === 'tr-timing-offset' || e.target.id === 'tr-timing-fps')) {
+      if (e.key === 'Enter') { trConfirmTiming(); e.preventDefault(); return; }
+      if (e.key === 'Escape') {
+        trTimingPromptOpen = false;
+        trTimingError = '';
+        renderTouchReviewPanel();
+        e.preventDefault();
+        return;
+      }
+      return;
+    }
     var tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -5283,8 +5514,7 @@
       draft = normalizeDraft(found);
       session = draft.session || null;
       analysis = draft.analysis || null;
-      pendingImport = draft.pendingImport || null;
-      pendingImportMismatch = false;
+      loadPendingImportsFromDraft(draft);
       draftToForm();
       window.location.hash = '#setup';
     }).catch(noop);
@@ -5327,13 +5557,27 @@
     var pendingBanner = byId('setup-pending-import');
     if (pendingBanner) {
       pendingBanner.addEventListener('click', function (e) {
+        var clrBtn = e.target.closest ? e.target.closest('[data-pending-clear-kind]') : null;
+        if (clrBtn) {
+          var ck = clrBtn.getAttribute('data-pending-clear-kind');
+          if (ck === 'log' || ck === 'suggestions' || ck === 'touch-review') {
+            pendingImports[ck] = null;
+            pendingImportMismatch = false;
+            pendingImportNotice = '';
+            syncPendingImportsToDraft();
+            saveDraftNow();
+            renderSetupPendingBanner();
+          }
+          return;
+        }
         var btn = e.target.closest ? e.target.closest('[data-pending-action]') : null;
         if (!btn) return;
         var act = btn.getAttribute('data-pending-action');
         if (act === 'clear') {
-          pendingImport = null;
+          pendingImports = emptyPendingImports();
           pendingImportMismatch = false;
-          if (draft) delete draft.pendingImport;
+          pendingImportNotice = '';
+          syncPendingImportsToDraft();
           saveDraftNow();
           renderSetupPendingBanner();
         } else if (act === 'apply-force') {
@@ -5374,8 +5618,10 @@
         draft = newDraft();
         session = null;
         analysis = null;
-        pendingImport = null;
+        pendingImports = emptyPendingImports();
         pendingImportMismatch = false;
+        pendingImportNotice = '';
+        trAutoEnterSetIdx = null;
         draftToForm();
         saveDraftNow();
       });
@@ -5386,15 +5632,28 @@
       var v = computeValidity(draft);
       if (!v.ok) { refresh(); return; }
       var nextSession = buildSession(draft, v);
-      if (pendingImport && !pendingMode) {
-        var cfgStem = stripPendingStem(nextSession.filename || '');
+      var queued = pendingImportList();
+      if (queued.length && !pendingMode) {
+        var cfgNorm = normalizeMatchStem(stripPendingStem(nextSession.filename || ''));
         var cfgDs = (nextSession.team_slug && nextSession.tournament_slug)
           ? (nextSession.team_slug + '/' + nextSession.tournament_slug) : '';
-        var stemDiff = !!(pendingImport.matchStem && cfgStem &&
-          pendingImport.matchStem.toLowerCase() !== cfgStem.toLowerCase());
-        var dsDiff = !!(pendingImport.dataset && cfgDs && pendingImport.dataset !== cfgDs);
-        if (stemDiff || dsDiff) {
-          pendingImportMismatch = true;
+        var logMismatch = '';
+        var jsonMismatches = [];
+        queued.forEach(function (it) {
+          var itemNorm = normalizeMatchStem(it.matchStem);
+          var stemDiff = !!(itemNorm && cfgNorm && itemNorm !== cfgNorm);
+          var dsDiff = !!(it.dataset && cfgDs && it.dataset !== cfgDs);
+          if (stemDiff || dsDiff) {
+            if (it.kind === 'log') logMismatch = it.filename;
+            else jsonMismatches.push(it.filename);
+          }
+        });
+        if (logMismatch || jsonMismatches.length) {
+          pendingImportMismatch = {
+            logMismatch: logMismatch,
+            jsonMismatches: jsonMismatches,
+            cfgLabel: stripPendingStem(nextSession.filename || '')
+          };
           renderSetupPendingBanner();
           return;
         }
@@ -5405,20 +5664,29 @@
       ensureAnalysis();
       syncAnalysisMeta(session);
       draft.analysis = analysis;
-      var toApply = (pendingMode === 'discard-continue') ? null : pendingImport;
-      pendingImport = null;
+      var toApply = (pendingMode === 'discard-continue') ? [] : ['log', 'suggestions', 'touch-review'].map(function (k) {
+        return pendingImports[k];
+      }).filter(Boolean);
+      if (pendingMode === 'discard-continue') {
+        pendingImports = emptyPendingImports();
+      }
       pendingImportMismatch = false;
-      delete draft.pendingImport;
-      renderSetupPendingBanner();
+      pendingImportNotice = '';
+      syncPendingImportsToDraft();
       saveDraftNow();
       renderDrafts();
       renderAnalysis();
       window.location.hash = '#analysis';
-      if (toApply) {
-        if (toApply.kind === 'log') applyImportedLogText(toApply.text);
-        else if (toApply.kind === 'suggestions') applyImportedSuggestionsText(toApply.text);
-        else if (toApply.kind === 'touch-review') applyImportedTouchReviewText(toApply.text);
-      }
+      toApply.forEach(function (item) {
+        var ok = false;
+        if (item.kind === 'log') ok = applyImportedLogText(item.text);
+        else if (item.kind === 'suggestions') ok = applyImportedSuggestionsText(item.text);
+        else if (item.kind === 'touch-review') ok = applyImportedTouchReviewText(item.text);
+        if (ok) pendingImports[item.kind] = null;
+      });
+      syncPendingImportsToDraft();
+      renderSetupPendingBanner();
+      saveDraftNow();
     }
 
     var startBtn = byId('setup-start');
@@ -5432,8 +5700,10 @@
         draft = newDraft();
         session = null;
         analysis = null;
-        pendingImport = null;
+        pendingImports = emptyPendingImports();
         pendingImportMismatch = false;
+        pendingImportNotice = '';
+        trAutoEnterSetIdx = null;
         draftToForm();
         saveDraftNow();
         // the anchor's href="#setup" performs the navigation
@@ -5488,6 +5758,7 @@
             trTimingPromptOpen = true;
             trTimingError = '';
             window.location.hash = '#analysis';
+            render();
             renderTouchReviewPanel();
           }
           return;
@@ -5497,9 +5768,15 @@
           var si = parseInt(startIdx, 10);
           if (analysis && !isNaN(si) && si >= 0 && si < analysis.sets.length) {
             if (analysis.currentSet !== si) switchSet(si);
+            trAutoEnterSetIdx = si;
             window.location.hash = '#analysis';
-            if (canEnterTouchReview()) enterTouchReviewMode();
-            else renderAnalysis();
+            render();
+            if (canEnterTouchReview()) {
+              trAutoEnterSetIdx = null;
+              enterTouchReviewMode();
+            } else {
+              renderAnalysis();
+            }
           }
         }
       });
@@ -5600,8 +5877,7 @@
         draft = normalizeDraft(list[0]);
         session = draft.session || null;
         analysis = draft.analysis || null;
-        pendingImport = draft.pendingImport || null;
-        pendingImportMismatch = false;
+        loadPendingImportsFromDraft(draft);
       } else {
         draft = newDraft();
       }

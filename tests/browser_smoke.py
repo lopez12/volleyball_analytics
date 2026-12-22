@@ -1272,7 +1272,7 @@ next();
                             if path == 'chart-test.html'
                             else (
                                 '--virtual-time-budget=15000'
-                                if ('touchreview=1' in path or 'guided=1' in path)
+                                if ('touchreview' in path or 'guided' in path)
                                 else '--virtual-time-budget=5000'
                             )
                         ),
@@ -1527,6 +1527,9 @@ next();
                         '@won:se @t:25-30\n'
                         '---\n'
                         '@set: 20-25\n'
+                        '7R+ @lost @t:10-15\n'
+                        '---\n'
+                        '@set: 15-10\n'
                         '7R+ @lost\n',
                         encoding='utf-8',
                     )
