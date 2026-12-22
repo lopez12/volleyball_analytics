@@ -44,6 +44,7 @@ video_ai/
 ├── touch_review.py  # eval-touch-review: contacts vs the logger's human touch marks
 ├── log_align.py     # log-guided alignment: contacts <-> logged tokens (stdlib, #72)
 ├── align_contacts.py # align-contacts: writes sN-rM.aligned.json beside contacts.json
+├── touch_prefill.py # export-touch-prefill: private proposals for development matches (#94)
 ├── probe.py         # video quality check (needs ffprobe)
 ├── models.json      # registered model weights: URL, license, size, SHA-256
 ├── profiles.json    # machine profiles (cpu-low / cpu / gpu)
@@ -130,6 +131,7 @@ python -m video_ai eval-contacts --gold video_ai/gold/clipA.csv --pred path/to/c
 python -m video_ai weak-labels --pred path/to/contacts.json            # whole-set run vs the log
 python -m video_ai eval-touch-review --dataset nova/atlas-chapalita-cup-2026 --match 03_arcano
 python -m video_ai align-contacts --dataset nova/atlas-chapalita-cup-2026 --match 03_arcano
+python -m video_ai export-touch-prefill --dataset nova/atlas-chapalita-cup-2026 --match 04_cuervas
 python -m video_ai trajectories --sample video_ai/work/nova/atlas-chapalita-cup-2026/samples/phase1-tune-seed7.json
 python -m video_ai validate-trajectories path/to/s1-r5.trajectories.json --contacts path/to/s1-r5.contacts.json
 ```
@@ -682,12 +684,45 @@ prints one line per rally. Existing files are kept without `--force` (exit 1); a
   `alignment_confidence`); `t` and `contact_id` are null when the token was not found.
 - `dropped`: `contact_id`, `t`, `t_log`, `reason` (`outside_window`, `unaligned` or `no_log`).
 
+## Export touch proposals (export-touch-prefill)
+
+Run `align-contacts` first; the exporter reads the resulting `rallies/sN-rM.aligned.json`
+files, not footage, raw contacts or touch reviews. It uses only Python's standard library.
+
+```bash
+python -m video_ai export-touch-prefill --dataset nova/atlas-chapalita-cup-2026 --match 04_cuervas \
+    [--out ...] [--work-dir ...] [--teams-dir ...] [--split ...] [--manifests-dir ...]
+```
+
+By default it writes `<work>/<dataset>/<match>/<match>.touch-prefill.json`, git-ignored when
+using `video_ai/work`. An explicit `--out` can point to an external local file, not to a teams
+directory, the generated site, or repository paths outside `video_ai/work`. A successful
+rerun atomically replaces a prefill for the same dataset and match, never an unrelated file.
+Keep the output private; it is not a review sidecar or ground truth.
+
+- Only matches in the development split are allowed. Held-out, excluded and unlisted
+  matches are refused before reading any rallies. A custom `--split` cannot relax the
+  repository split for its dataset.
+- Missing alignment files and stale rallies are listed on stderr and omitted. Freshness
+  checks the log's tokens, outcomes and `@t:` stamps. Other invalid inputs fail the run:
+  re-align affected rallies with `align-contacts --force`. Alignments must agree on aligner
+  name, version and parameters and detector `config_sha`. Offsets must agree within each
+  set and with the current manifest when present; without a manifest, the offsets recorded
+  by the aligner are used.
+- Proposals copy `t_log`, `contact_id` and `alignment_confidence` without recalculation.
+  Own contacts are indexed by token and opponent contacts become `rival` proposals.
+  Drops marked `unaligned` are neutral `unassigned` hints, never proposals. The output is
+  validated against the v1 contract below before writing.
+- Exit `0` writes the prefill, even if some rallies were skipped. Exit `1` writes nothing
+  if validation fails or there are no usable proposals or hints. Exit `2` means invalid CLI
+  arguments.
+
 ## F2 touch-prefill contract (v1)
 
 The private `va-touch-prefill` document is the handoff from aligned contacts to the future
 logger importer. It is generated per match under the ignored work cache, is not committed
-under `teams/`, and contains **no video, frames, or file paths**. This contract step defines
-validation only; it does not add an exporter or logger import.
+under `teams/`, and contains **no video, frames, or file paths**. Exporting it does not add
+marks to a review or change the match log.
 
 ```json
 {
