@@ -723,6 +723,40 @@ def cmd_eval_touch_review(args):
     return 0
 
 
+def cmd_align_contacts(args):
+    from video_ai.align_contacts import AlignError, align_match
+
+    try:
+        rows = align_match(
+            args.dataset,
+            args.match,
+            work_dir=args.work_dir,
+            manifests_dir=args.manifests_dir,
+            use_corrections=not args.no_corrections,
+            rallies=args.rally,
+            force=args.force,
+        )
+    except (AlignError, ValueError, OSError) as exc:
+        print(f'align-contacts: {exc}', file=sys.stderr)
+        return 1
+    if not rows:
+        print(
+            f'align-contacts: no *.contacts.json for {args.dataset} {args.match}', file=sys.stderr
+        )
+        return 1
+    failed = 0
+    for row in rows:
+        if row['status'] == 'written':
+            print(
+                f'{row["rally_id"]}: {row["matched_tokens"]}/{row["tokens"]} tokens aligned, '
+                f'{row["contacts"]} contacts, {row["dropped"]} dropped -> {row["path"]}'
+            )
+        else:
+            failed += 1
+            print(f'{row["rally_id"]}: {row["status"]}: {row["message"]}', file=sys.stderr)
+    return 1 if failed else 0
+
+
 def build_parser():
     """Return the argparse parser for every command."""
     parser = argparse.ArgumentParser(
@@ -985,6 +1019,23 @@ def build_parser():
     p.add_argument('--csv', help='also write one row per event (prediction set "all") as CSV')
     p.add_argument('--force', action='store_true', help='overwrite existing --json/--csv files')
     p.set_defaults(func=cmd_eval_touch_review)
+
+    p = sub.add_parser(
+        'align-contacts',
+        help='align contacts.json with the logged tokens; writes sN-rM.aligned.json (#72)',
+    )
+    p.add_argument('--dataset', required=True, help='e.g. nova/atlas-chapalita-cup-2026')
+    p.add_argument('--match', required=True, help='log name without .txt, e.g. 03_arcano')
+    p.add_argument('--rally', action='append', help='only this rally (sN-rM); repeatable')
+    p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.add_argument('--manifests-dir', default=str(MANIFESTS_DIR))
+    p.add_argument(
+        '--no-corrections',
+        action='store_true',
+        help='ignore *.corrections.json (default: merge them like the court view)',
+    )
+    p.add_argument('--force', action='store_true', help='overwrite existing *.aligned.json')
+    p.set_defaults(func=cmd_align_contacts)
     return parser
 
 

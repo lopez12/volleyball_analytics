@@ -6,14 +6,19 @@ time of every logged own touch (positional, ``own[i]`` belongs to ``tokens[i]``)
 with no token (``own_extra``) and rival contacts. This module compares those marks with the
 per-rally detector output ``<work>/<dataset>/<match>/rallies/<sN-rM>.contacts.json``.
 
-Only *clean* rallies are scored: ``status == "complete"`` with no skipped own token. Rallies
-that are complete but have skips are counted and listed, and partial rallies are only listed,
-so missing marks never inflate false detections.
+Complete rallies are scored. A *clean* rally has no skipped own token; a *gap* rally skips
+own tokens only as ``not_visible``: each skipped token's gap (between the neighbouring marked
+own touches) is a "don't care" zone, where predictions the matcher leaves unpaired are
+ignored rather than counted as false detections, and the skipped token is not a miss. Rallies
+with a ``log_mismatch`` skip (or no marked own touch) are counted and listed, and partial
+rallies are only listed, so missing marks never inflate false detections. Metrics are
+reported for ``clean+gap`` (the headline) and for ``clean`` only (the previous behaviour).
 
 Matching reuses ``evaluation.match_events`` (optimal, one-to-one, order-preserving by time,
-team-agnostic), so these numbers are comparable with the gold-CSV evaluation. Two prediction
-sets are scored: ``all`` (every contact in the window) and ``court`` (the contacts the court
-view draws: ``source == "human"`` or ``contact_confidence >= review_threshold``).
+team-agnostic), so these numbers are comparable with the gold-CSV evaluation. Three prediction
+sets are scored: ``all`` (every contact in the window), ``court`` (the contacts the court
+view draws: ``source == "human"`` or ``contact_confidence >= review_threshold``) and
+``aligned`` (``log_align``: the contacts fitted to the rally's logged tokens and outcome).
 """
 
 import csv
@@ -39,11 +44,13 @@ from video_ai.evaluation import (
     match_events,
     top1_jersey,
 )
+from video_ai.log_align import align_rally
 from video_ai.manifest import default_manifest_path, get_set, load_manifest
 
 WINDOW_MARGIN_S = 0.30
 OFFSET_EPS_S = 1e-6
-PREDICTION_SETS = ('all', 'court')
+PREDICTION_SETS = ('all', 'court', 'aligned')
+SCOPES = ('clean+gap', 'clean')
 HUMAN_TEAMS = ('own', 'opponent')
 CATEGORIES = ('correct', 'wrong_team', 'false_detection', 'missed')
 CSV_COLUMNS = (
@@ -87,8 +94,45 @@ def court_contact(contact, review_threshold):
     return contact['source'] == 'human' or contact['contact_confidence'] >= review_threshold
 
 
-def _clean(entry):
-    return entry['status'] == 'complete' and all(m.get('skip') is None for m in entry['own'])
+def rally_kind(entry):
+    """``'partial'``, ``'clean'`` (no skip), ``'gap'`` (only ``not_visible`` skips and at
+    least one marked own touch) or ``'skips'`` (a ``log_mismatch`` skip, or every own token
+    skipped: its gap would be the whole rally) for a validated review rally."""
+    if entry['status'] != 'complete':
+        return 'partial'
+    skips = [m.get('skip') for m in entry['own'] if m.get('skip') is not None]
+    if not skips:
+        return 'clean'
+    if not all(s == 'not_visible' for s in skips):
+        return 'skips'
+    return 'gap' if any(m.get('t') is not None for m in entry['own']) else 'skips'
+
+
+def gap_zones(entry):
+    """Open ``(lo, hi)`` "don't care" intervals of the ``not_visible`` own tokens of a rally.
+
+    A skipped token lies between the previous and the next marked own touch (by token
+    order); without one of them the zone is open-ended (``-inf``/``inf``). Marks inside a zone
+    are still scored; only the predictions the matcher leaves unpaired there are ignored.
+    Consecutive skipped tokens give one zone. ``rally_kind`` keeps rallies without any marked
+    own touch out of gap scoring, so a zone is never ``(-inf, inf)`` for a scored rally.
+    """
+    own = entry['own']
+    zones = []
+    for i, mark in enumerate(own):
+        if mark.get('skip') != 'not_visible':
+            continue
+        before = [own[k]['t'] for k in range(i) if own[k].get('t') is not None]
+        after = [own[k]['t'] for k in range(i + 1, len(own)) if own[k].get('t') is not None]
+        lo = float(before[-1]) if before else -math.inf
+        hi = float(after[0]) if after else math.inf
+        if (lo, hi) not in zones:  # consecutive skips share one gap
+            zones.append((lo, hi))
+    return zones
+
+
+def _in_zones(t, zones):
+    return any(lo < t < hi for lo, hi in zones)
 
 
 def human_events(entry):
@@ -165,18 +209,33 @@ def predictions(contacts_doc, offset, window, which='all'):
     return preds
 
 
-def score_rally(events, preds):
+def score_rally(events, preds, zones=()):
     """Match one rally's human events and predictions at every tolerance.
 
+    Args:
+        events (list[dict]): The rally's human events (``human_events``).
+        preds (list[dict]): Its predictions, time-sorted.
+        zones (list[tuple]): "Don't care" intervals (``gap_zones``): a prediction inside one
+            that is not paired with a human event is ignored, not a false detection.
+
     Returns:
-        dict: ``pairs`` per tolerance key (``'0.15'``) and, at the primary tolerance, the
-            per-event ``rows`` (one per human event and per unmatched prediction), the
-            category counts and the rally-level count/order checks.
+        dict: ``pairs`` and ``ignored`` (prediction indices) per tolerance key (``'0.15'``)
+            and, at the primary tolerance, the per-event ``rows`` (one per human event and
+            per unmatched prediction), the category counts and the rally-level count/order
+            checks.
     """
     human_t = [e['t'] for e in events]
     pred_t = [p['t'] for p in preds]
     pairs_by_tol = {f'{tol:.2f}': match_events(human_t, pred_t, tol) for tol in TOLERANCES}
-    primary = pairs_by_tol[f'{PRIMARY_TOLERANCE:.2f}']
+    ignored_by_tol = {}
+    for key, pairs in pairs_by_tol.items():
+        paired = {j for _, j in pairs}
+        ignored_by_tol[key] = {
+            j for j, t in enumerate(pred_t) if j not in paired and _in_zones(t, zones)
+        }
+    primary_key = f'{PRIMARY_TOLERANCE:.2f}'
+    primary = pairs_by_tol[primary_key]
+    ignored = ignored_by_tol[primary_key]
     human_to_pred = dict(primary)
     matched_preds = {j for _, j in primary}
 
@@ -194,19 +253,22 @@ def score_rally(events, preds):
         counts[category] += 1
         rows.append({'event': event, 'pred': pred, 'category': category})
     for j, pred in enumerate(preds):
-        if j not in matched_preds:
+        if j in ignored:
+            rows.append({'event': None, 'pred': pred, 'category': 'ignored'})
+        elif j not in matched_preds:
             counts['false_detection'] += 1
             rows.append({'event': None, 'pred': pred, 'category': 'false_detection'})
     rows.sort(key=lambda r: (r['event'] or r['pred'])['t'])
 
     human_own = [i for i, e in enumerate(events) if e['team'] == 'own']
-    pred_own = [j for j, p in enumerate(preds) if p['team'] == 'own']
+    pred_own = [j for j, p in enumerate(preds) if p['team'] == 'own' and j not in ignored]
     count_equal = len(human_own) == len(pred_own)
     order_ok = count_equal and all(
         human_to_pred.get(i) == j for i, j in zip(human_own, pred_own, strict=True)
     )
     return {
         'pairs': pairs_by_tol,
+        'ignored': ignored_by_tol,
         'rows': rows,
         'counts': counts,
         'human_own': len(human_own),
@@ -233,7 +295,7 @@ def _aggregate(scored):
         for events, preds, result, _ in scored:
             pairs = result['pairs'][key]
             tp += len(pairs)
-            n_pred += len(preds)
+            n_pred += len(preds) - len(result['ignored'][key])
             n_human += len(events)
             errors += [abs(preds[j]['t'] - events[i]['t']) for i, j in pairs]
         detection[key] = {
@@ -256,14 +318,20 @@ def _aggregate(scored):
     jersey_n = committed = committed_ok = top1_ok = abstained = 0
     jersey_mismatch = 0
     dts, abs_frames = [], []
-    count_equal = order_ok = 0
+    count_equal = order_ok = ignored = token_hit = token_marked = 0
     for events, preds, result, fps in scored:
         for key in CATEGORIES:
             categories[key] += result['counts'][key]
         for event in events:
             human_team[event['team']] += 1
-        for pred in preds:
-            pred_team[pred['team']] += 1
+        skip = result['ignored'][primary]
+        ignored += len(skip)
+        for j, pred in enumerate(preds):
+            if j not in skip:
+                pred_team[pred['team']] += 1
+        hit, marked = result.get('tokens', (0, 0))
+        token_hit += hit
+        token_marked += marked
         for i, j in result['pairs'][primary]:
             event, pred = events[i], preds[j]
             matched += 1
@@ -332,7 +400,67 @@ def _aggregate(scored):
             'own_count_equal_share': _ratio(count_equal, len(scored)),
             'order_alignment_correct_share': _ratio(order_ok, len(scored)),
         },
+        'ignored_predictions': ignored,
+        'tokens': {
+            'marked': token_marked,
+            'hit': token_hit,
+            'accuracy': _ratio(token_hit, token_marked),
+        },
     }
+
+
+def token_hits(entry, preds, method):
+    """Own tokens whose assigned prediction is within the primary tolerance of their mark.
+
+    ``method`` ``'log_align'`` reads each prediction's ``token_index``; ``'count_order'`` is
+    the naive baseline that gives the i-th own prediction to the i-th logged token (purely
+    positional: gap-zone predictions are not removed, since the detector may have found the
+    touch the reviewer could not see). Skipped tokens are not counted.
+
+    Returns:
+        tuple[int, int]: ``(hit, marked)``.
+    """
+    if method == 'log_align':
+        assigned = {p['token_index']: p['t'] for p in preds if p.get('token_index') is not None}
+    else:
+        own = [p['t'] for p in preds if p['team'] == 'own']
+        assigned = dict(enumerate(own))
+    hit = marked = 0
+    for i, mark in enumerate(entry['own']):
+        if mark.get('t') is None:
+            continue
+        marked += 1
+        t = assigned.get(i)
+        hit += t is not None and abs(t - float(mark['t'])) <= PRIMARY_TOLERANCE + 1e-9
+    return hit, marked
+
+
+def aligned_predictions(contacts_doc, offset, rally_source):
+    """Run ``log_align`` on a rally's contacts; return its contacts as predictions.
+
+    Each prediction keeps the detector's ``jersey`` and ``candidates`` (so jersey metrics stay
+    the detector's), the aligned ``team`` and the ``token_index``.
+    """
+    contacts = [{**c, 't': _time(c['t'], offset)} for c in contacts_doc['contacts']]
+    result = align_rally(
+        contacts,
+        rally_source.get('tokens') or [],
+        rally_source.get('outcomes') or [],
+        rally_source.get('timestamps') or [],
+    )
+    preds = [
+        {
+            't': c['t'],
+            'team': c['team'],
+            'jersey': c['detector_jersey'],
+            'candidates': c['candidates'],
+            'token_index': c['token_index'],
+            'contact_confidence': c['contact_confidence'],
+            'source': c['source'],
+        }
+        for c in result['contacts']
+    ]
+    return preds
 
 
 def _event_row(rally_id, set_index, rally_index, row):
@@ -404,6 +532,7 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
         'buckets': {
             'valid': 0,
             'clean': 0,
+            'gap': 0,
             'scored': 0,
             'complete_with_skips': 0,
             'partial': 0,
@@ -421,7 +550,7 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
             'no_window': [],
         },
     }
-    scored = {which: [] for which in PREDICTION_SETS}
+    scored = {scope: {which: [] for which in PREDICTION_SETS} for scope in SCOPES}
     events_out = {which: [] for which in PREDICTION_SETS}
     buckets, lists = report['buckets'], report['lists']
     for set_index in sorted(valid):
@@ -465,6 +594,7 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
                 'own_extra': len(entry['own_extra']),
                 'rival': len(entry['rival']),
                 'bucket': None,
+                'scope': None,
             }
             report['rallies'].append(row)
             if entry['status'] == 'partial':
@@ -472,13 +602,15 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
                 buckets['partial'] += 1
                 lists['partial'].append(rally_id)
                 continue
-            if not _clean(entry):
+            kind = rally_kind(entry)
+            if kind == 'skips':
                 row['bucket'] = 'complete_with_skips'
                 buckets['complete_with_skips'] += 1
                 lists['complete_with_skips'].append(rally_id)
                 continue
-            row['bucket'] = 'clean'
-            buckets['clean'] += 1
+            row['bucket'] = kind
+            row['scope'] = kind
+            buckets[kind] += 1
             contacts_doc, error = load_rally(set_index, rally_index)
             if contacts_doc is None:
                 key = 'contacts_error' if error else 'no_detector_output'
@@ -496,22 +628,44 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
             buckets['scored'] += 1
             row['bucket'] = 'scored'
             row['window'] = window
+            zones = gap_zones(entry)
+            if zones:
+                # JSON has no infinity: an open end is null.
+                row['gap_zones'] = [
+                    [lo if math.isfinite(lo) else None, hi if math.isfinite(hi) else None]
+                    for lo, hi in zones
+                ]
+            rally_source = source_rallies[rally_index - 1]
             for which in PREDICTION_SETS:
-                preds = predictions(contacts_doc, manifest_offset, window, which)
-                result = score_rally(events, preds)
-                scored[which].append((events, preds, result, fps))
+                if which == 'aligned':
+                    preds = aligned_predictions(contacts_doc, manifest_offset, rally_source)
+                else:
+                    preds = predictions(contacts_doc, manifest_offset, window, which)
+                result = score_rally(events, preds, zones)
+                ignored = result['ignored'][f'{PRIMARY_TOLERANCE:.2f}']
+                method = 'log_align' if which == 'aligned' else 'count_order'
+                result['tokens'] = token_hits(entry, preds, method)
+                scored['clean+gap'][which].append((events, preds, result, fps))
+                if kind == 'clean':
+                    scored['clean'][which].append((events, preds, result, fps))
                 row[which] = {
-                    'predictions': len(preds),
+                    'predictions': len(preds) - len(ignored),
                     'pred_own': result['pred_own'],
                     'human_own': result['human_own'],
                     **result['counts'],
                     'own_count_equal': result['own_count_equal'],
                     'order_alignment_correct': result['order_alignment_correct'],
+                    'ignored': len(ignored),
+                    'token_hit': result['tokens'][0],
+                    'token_marked': result['tokens'][1],
                 }
                 events_out[which] += [
                     _event_row(rally_id, set_index, rally_index, r) for r in result['rows']
                 ]
-    report['metrics'] = {which: _aggregate(scored[which]) for which in PREDICTION_SETS}
+    report['metrics'] = {which: _aggregate(scored['clean+gap'][which]) for which in PREDICTION_SETS}
+    report['metrics_clean'] = {
+        which: _aggregate(scored['clean'][which]) for which in PREDICTION_SETS
+    }
     report['events'] = events_out
     return report
 
@@ -534,6 +688,42 @@ def manifest_offsets(dataset, match_file, manifests_dir=None, teams_dir=None):
         if type(index) is int:
             offsets[index] = float((get_set(manifest, index) or {}).get('t_offset_s') or 0.0)
     return offsets
+
+
+def load_rally_contacts(
+    dataset,
+    match_file,
+    set_index,
+    rally_index,
+    work_dir=None,
+    use_corrections=False,
+    teams_dir=None,
+):
+    """Load and check one rally's ``contacts.json``.
+
+    Returns:
+        tuple[dict | None, str | None]: ``(doc, None)``; ``(None, None)`` when there is no
+            file; ``(None, error)`` when it is unusable or names another dataset, match, set
+            or rally.
+    """
+    rally_id = f'{match_file}:s{set_index}-r{rally_index}'
+    path = rally_contacts_path(dataset, rally_id, work_dir)
+    if not path.is_file():
+        return None, None
+    doc, issues = load_contacts(path, use_corrections=use_corrections, teams_dir=teams_dir)
+    if doc is None or has_errors(issues):
+        errors = [msg for sev, _, msg in issues if sev == 'ERROR']
+        return None, f'unusable contacts {path.name}: {"; ".join(errors[:3])}'
+    if doc.get('dataset') != dataset:
+        return None, f'{path.name} is for dataset {doc.get("dataset")!r}, not {dataset!r}'
+    if doc.get('match_file') != match_file:
+        return None, f'{path.name} is for match_file {doc.get("match_file")!r}, not {match_file!r}'
+    if doc.get('set_index') != set_index:
+        return None, f'{path.name} is for set {doc.get("set_index")}, not set {set_index}'
+    doc_rally_id = (doc.get('rally') or {}).get('rally_id')
+    if doc_rally_id != rally_id:
+        return None, f'{path.name} is for rally {doc_rally_id!r}, not {rally_id!r}'
+    return doc, None
 
 
 def run_touch_review(
@@ -569,26 +759,9 @@ def run_touch_review(
     offsets = manifest_offsets(dataset, match_file, manifests_dir, teams_dir)
 
     def load_rally(set_index, rally_index):
-        path = rally_contacts_path(dataset, f'{match_file}:s{set_index}-r{rally_index}', work_dir)
-        if not path.is_file():
-            return None, None
-        doc, issues = load_contacts(path, use_corrections=use_corrections, teams_dir=teams_dir)
-        if doc is None or has_errors(issues):
-            errors = [msg for sev, _, msg in issues if sev == 'ERROR']
-            return None, f'unusable contacts {path.name}: {"; ".join(errors[:3])}'
-        rally_id = f'{match_file}:s{set_index}-r{rally_index}'
-        if doc.get('dataset') != dataset:
-            return None, f'{path.name} is for dataset {doc.get("dataset")!r}, not {dataset!r}'
-        if doc.get('match_file') != match_file:
-            return None, (
-                f'{path.name} is for match_file {doc.get("match_file")!r}, not {match_file!r}'
-            )
-        if doc.get('set_index') != set_index:
-            return None, f'{path.name} is for set {doc.get("set_index")}, not set {set_index}'
-        doc_rally_id = (doc.get('rally') or {}).get('rally_id')
-        if doc_rally_id != rally_id:
-            return None, f'{path.name} is for rally {doc_rally_id!r}, not {rally_id!r}'
-        return doc, None
+        return load_rally_contacts(
+            dataset, match_file, set_index, rally_index, work_dir, use_corrections, teams_dir
+        )
 
     report = evaluate_touch_review(
         review_doc, parse_log(log_text)['replay'], load_rally, offsets, match_file, dataset
@@ -599,8 +772,8 @@ def run_touch_review(
     report['warnings'] = [[msg, ''] for msg in load_warnings] + report['warnings']
     if not report['buckets']['scored']:
         raise TouchReviewError(
-            'no scorable rally: need a valid, complete review rally without skips that has '
-            'detector output',
+            'no scorable rally: need a valid, complete review rally (no unscorable skip) '
+            'that has detector output',
             report,
         )
     return report
@@ -615,9 +788,10 @@ def _fmt(value, digits=3):
 
 
 def _format_metrics(name, m):
+    ignored = f' ({m["ignored_predictions"]} in gaps ignored)' if m['ignored_predictions'] else ''
     lines = [
         f'[{name}] {m["rallies"]} rallies, {m["human_events"]} human contacts, '
-        f'{m["predictions"]} predictions'
+        f'{m["predictions"]} predictions{ignored}'
     ]
     for key, d in m['detection'].items():
         lines.append(
@@ -651,7 +825,24 @@ def _format_metrics(name, m):
         f'  rallies: own count equal {_fmt(r["own_count_equal_share"])}, '
         f'order alignment correct {_fmt(r["order_alignment_correct_share"])}'
     )
+    tk = m['tokens']
+    method = 'log alignment' if name == 'aligned' else 'count order'
+    lines.append(
+        f'  own tokens ({method}): {tk["hit"]}/{tk["marked"]} within '
+        f'{_fmt(PRIMARY_TOLERANCE, 2)}s = {_fmt(tk["accuracy"])}'
+    )
     return lines
+
+
+def _format_summary(name, m):
+    d = m['detection'][f'{PRIMARY_TOLERANCE:.2f}']
+    tk = m['tokens']
+    return (
+        f'  [{name}] {m["rallies"]} rallies, {m["human_events"]} human, '
+        f'{m["predictions"]} pred: P {_fmt(d["precision"])} R {_fmt(d["recall"])} '
+        f'F1 {_fmt(d["f1"])}; team accuracy {_fmt(m["teams"]["team_accuracy"])}; '
+        f'own tokens {tk["hit"]}/{tk["marked"]}'
+    )
 
 
 def format_touch_review_report(report):
@@ -661,16 +852,23 @@ def format_touch_review_report(report):
     lines = [
         f'eval-touch-review {report.get("dataset") or ""} {report["match_file"]} ({source})',
         f'review: {report.get("review", "-")}',
-        f'rallies: {b["valid"]} valid; clean {b["clean"]} (scored {b["scored"]}, no detector '
-        f'output {b["no_detector_output"]}, contacts errors {b["contacts_error"]}, no window '
-        f'{b["no_window"]}), complete with skips {b["complete_with_skips"]}, '
-        f'partial {b["partial"]}',
+        f'rallies: {b["valid"]} valid; clean {b["clean"]} + not_visible gaps {b["gap"]} '
+        f'(scored {b["scored"]}, no detector output {b["no_detector_output"]}, contacts errors '
+        f'{b["contacts_error"]}, no window {b["no_window"]}), complete with unscorable '
+        f'skips {b["complete_with_skips"]}, partial {b["partial"]}',
     ]
     if report['warnings']:
         lines.append(f'R15 warnings: {len(report["warnings"])} (see above)')
+    lines.append('scope clean+gap (gap rallies scored with "don\'t care" zones):')
     for which in PREDICTION_SETS:
         lines += _format_metrics(which, report['metrics'][which])
-    lines.append(f'per rally (@{_fmt(PRIMARY_TOLERANCE, 2)}s; all | court):')
+    lines.append(f'scope clean only (rallies without skips, @{PRIMARY_TOLERANCE:.2f}s):')
+    for which in PREDICTION_SETS:
+        lines.append(_format_summary(which, report['metrics_clean'][which]))
+    lines.append(
+        f'per rally (@{_fmt(PRIMARY_TOLERANCE, 2)}s; {" | ".join(PREDICTION_SETS)}; '
+        'tok = own tokens hit/marked):'
+    )
     for row in report['rallies']:
         head = (
             f'  {row["rally_id"]:<22} {row["status"]:<8} own {row["own_marked"]}/'
@@ -683,17 +881,19 @@ def format_touch_review_report(report):
         parts = []
         for which in PREDICTION_SETS:
             s = row[which]
+            ignored = f' ign {s["ignored"]}' if s['ignored'] else ''
             parts.append(
                 f'pred {s["predictions"]} (own {s["pred_own"]}) ok {s["correct"]} '
-                f'team {s["wrong_team"]} fd {s["false_detection"]} miss {s["missed"]} '
+                f'team {s["wrong_team"]} fd {s["false_detection"]}{ignored} miss {s["missed"]} '
                 f'count {"=" if s["own_count_equal"] else "!="} '
-                f'order {"ok" if s["order_alignment_correct"] else "no"}'
+                f'order {"ok" if s["order_alignment_correct"] else "no"} '
+                f'tok {s["token_hit"]}/{s["token_marked"]}'
             )
         lines.append(f'{head} | {" | ".join(parts)}')
     for skipped in report['skipped_sets']:
         lines.append(f'skipped {skipped["reason"]}')
     for key, label in (
-        ('complete_with_skips', 'complete with skips (not scored)'),
+        ('complete_with_skips', 'complete with unscorable skips (not scored)'),
         ('partial', 'partial (not scored)'),
         ('no_detector_output', 'no detector output'),
         ('contacts_error', 'contacts errors'),
