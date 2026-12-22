@@ -1607,9 +1607,7 @@ next();
                     p_sidecar = p_ds / 'video' / '04_cuervas.touch-review.json'
                     p_sidecar.write_text(p1_text, encoding='utf-8')
                     p1_r15 = [
-                        it
-                        for it in _vl.validate_file(p_txt, {'5', '7', '12'})
-                        if it[2] == 'R15'
+                        it for it in _vl.validate_file(p_txt, {'5', '7', '12'}) if it[2] == 'R15'
                     ]
                     assert not p1_r15, f'Unexpected R15 warnings on prefill v1 baseline: {p1_r15}'
                     if 2 in getattr(_analytics, 'TOUCH_REVIEW_SUPPORTED_SCHEMA_VERSIONS', (1,)):
