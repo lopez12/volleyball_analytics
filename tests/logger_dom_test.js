@@ -1846,6 +1846,8 @@
         assert(!el('analysis-touch-review-panel').textContent.includes('Propuestas'),
             'Undo restored proposals dropped by a sparse offset change');
         await importSet2Prefill(2.0, s2Pf.sets[0].rallies);
+        // Selecting rival:0 above seeked past the own proposal; ']' navigates from the playhead.
+        vid2.setTime(0);
         // Accept own proposal and reject rival proposal (pushes undo snapshots on old 2.0 base).
         document.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true }));
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', bubbles: true }));
