@@ -29,7 +29,10 @@ class AlignError(Exception):
 def aligned_path(contacts_path):
     """``.../sN-rM.contacts.json`` -> ``.../sN-rM.aligned.json``."""
     path = Path(contacts_path)
-    return path.with_name(path.name.replace('.contacts.json', '.aligned.json'))
+    suffix = '.contacts.json'
+    if not path.name.endswith(suffix):
+        raise ValueError(f'not a contacts file name: {path.name}')
+    return path.with_name(path.name[: -len(suffix)] + '.aligned.json')
 
 
 def _local(t, offset):
@@ -47,13 +50,16 @@ def aligned_document(contacts_doc, rally_source, offset, inputs):
     outcomes = rally_source.get('outcomes') or []
     timestamps = rally_source.get('timestamps') or []
     result = align_rally(contacts, tokens, outcomes, timestamps)
+    rally_id = contacts_doc['rally']['rally_id']
+    window = result['window']
     return {
         'kind': ALIGNED_KIND,
         'schema_version': ALIGNED_SCHEMA_VERSION,
         'dataset': contacts_doc['dataset'],
         'match_file': contacts_doc['match_file'],
         'set_index': contacts_doc['set_index'],
-        'rally_id': contacts_doc['rally']['rally_id'],
+        'rally_id': rally_id,
+        'rally_index': int(_LOCAL_ID.match(rally_id.rsplit(':', 1)[-1]).group(2)),
         'aligner': {'name': ALIGNER_NAME, 'version': ALIGNER_VERSION, 'params': PARAMS},
         'inputs': inputs,
         't_offset_s': offset,
@@ -62,7 +68,7 @@ def aligned_document(contacts_doc, rally_source, offset, inputs):
             'outcomes': [dict(o) for o in outcomes],
             'timestamps': [dict(s) for s in timestamps],
         },
-        'window_log': result['window'],
+        'window_log': window,
         'cost': result['cost'],
         'contacts': [
             {**c, 't': _local(c['t'], offset), 't_log': c['t']} for c in result['contacts']
@@ -155,6 +161,7 @@ def align_match(
             'corrections': corr.name if use_corr else None,
             'corrections_sha256': raw_file_sha256(corr) if use_corr else None,
         }
+        inputs['config_sha'] = (doc.get('generator') or {}).get('config_sha')
         offset = float(offsets.get(set_index, 0.0))
         aligned = aligned_document(doc, source[rally_index - 1], offset, inputs)
         write_json(out, aligned)

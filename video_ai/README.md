@@ -530,14 +530,16 @@ python -m video_ai eval-touch-review --dataset nova/atlas-chapalita-cup-2026 --m
 - **Buckets and scopes.** Scored rallies have `status: "complete"` and are either *clean* (no
   skipped own token) or *gap* rallies (every skip is `not_visible`). In a gap rally each skipped
   token's gap, the open interval between the previous and the next **marked own** touch
-  (open-ended when there is none), is a "don't care" zone: predictions are matched first as
+  (open-ended when there is none; identical zones from consecutive skips count once), is a
+  "don't care" zone: predictions are matched first as
   usual, and only the predictions left unpaired inside a zone are `ignored` (neither matched
   nor a false detection); the skipped token is not a missed event; marks inside the zone (e.g.
   rival touches) are still scored. Own marks bound the zone because the skipped touch's
   position among the rival marks is unknown. Headline metrics (`metrics` in `--json`) use
   scope `clean+gap`; `metrics_clean` (and the `scope clean only` summary) keeps the previous
-  clean-only behaviour. Complete rallies with a `log_mismatch` skip are still not scored, only
-  counted and listed (`complete_with_skips`); partial rallies are only listed. A scorable rally
+  clean-only behaviour. Complete rallies with a `log_mismatch` skip, or whose own tokens are
+  all skipped (nothing marked to bound a zone), are not scored, only counted and listed
+  (`complete_with_skips`, "complete with unscorable skips" in the text report); partial rallies are only listed. A scorable rally
   with neither an `@t:` timestamp nor any mark has no scoring window and is listed as
   `no_window`.
 - **Window and prediction sets.** Per rally, predictions are scored inside
@@ -566,11 +568,13 @@ python -m video_ai eval-touch-review --dataset nova/atlas-chapalita-cup-2026 --m
   `tokens` (per set, and per rally as `tok`): the share of marked own tokens (`own[i]` with a
   time) whose assigned prediction lies within 0.15 s of the mark. For `aligned` the assignment
   is the aligner's `token_index`; for `all` and `court` it is the naive count order (the i-th
-  own prediction is token i), the baseline the aligner must beat. `ignored_predictions` counts
-  the gap-zone predictions left out of `predictions`.
+  own prediction is token i, positional over every own prediction, including one the gap
+  ignores), the baseline the aligner must beat. `ignored_predictions` counts the gap-zone
+  predictions left out of `predictions` (totals and per-rally rows alike).
 - **Outputs.** A text report on stdout; `--json` writes the full report (including the per-event
   rows for every prediction set, gap-zone rows with category `ignored`, and per rally `scope`
-  and `gap_zones`, with `null` for an open end); `--csv` writes one row per event of the `all` set with
+  and `gap_zones`, with `null` for an open end; `scope` is `null` for unscored rallies);
+  `--csv` writes one row per event of the `all` set (gap-zone predictions as `category=ignored`) with
   `rally_id,set,rally,event,team_human,team_pred,t_human,t_pred,dt,category,token,jersey_pred`
   (`event` is `own`, `own_extra`, `rival` or `prediction`). Existing `--json`/`--csv` files are
   not overwritten without `--force`, and `--json` and `--csv` must name different files. The
@@ -582,7 +586,7 @@ Example (synthetic test data, abridged):
 ```text
 eval-touch-review demo/cup 01_alpha (raw model)
 review: teams/demo/cup/video/01_alpha.touch-review.json
-rallies: 6 valid; clean 4 + not_visible gaps 1 (scored 3, no detector output 2, contacts errors 0, no window 0), complete with log_mismatch skips 0, partial 1
+rallies: 6 valid; clean 4 + not_visible gaps 1 (scored 3, no detector output 2, contacts errors 0, no window 0), complete with unscorable skips 0, partial 1
 scope clean+gap (gap rallies scored with "don't care" zones):
 [all] 3 rallies, 11 human contacts, 11 predictions
   tol 0.05s: P 0.818  R 0.818  F1 0.818  (tp 9, fp 2, fn 2)
@@ -619,10 +623,13 @@ token instead of by count.
 
 - **Window.** Contacts outside `[@t: start - 6.0 s, @t: end + 0.3 s]` are dropped
   (`outside_window`): `@t:` timers often start late, so the first touch can be seconds earlier.
-  A rally without `@t:` keeps every contact.
-- **Expected sequence.** The tokens are split into possessions: a serve `S` alone; a new
-  possession starts at `R`/`D`/`B` (a dig right after our own block stays in the block's
-  possession) and closes after `A` or its third touch (a block does not count). Rival slots go
+  A rally without `@t:` keeps every contact; a point stamp (no end) leaves the window open
+  above, and an inverted stamp spans its smallest to largest time. A rally with neither tokens
+  nor an outcome has nothing to align: every contact is dropped with reason `no_log`.
+- **Expected sequence.** The tokens are split into possessions: a serve `S` alone and a
+  block `B` alone (a block sends the ball back over, so a following dig is a new possession,
+  normally with rival touches between); a new possession starts at `R`/`D` and closes after
+  `A` or its third touch. Rival slots go
   around them: the rival serve first when our first token is not `S` (plus up to two more rival
   touches unless we receive it with `R`); one required plus two optional rival touches between
   our possessions (zero required after our block); at the end, by outcome: lost on our `-`
@@ -635,9 +642,16 @@ token instead of by count.
   costs `0.1 + contact_confidence` (2.1 for a human-sourced contact, which also never changes
   team); an unmatched own token costs 1.0, a required rival slot 0.6; consecutive matched
   contacts closer than 0.5 s, or outside a plausible pace (same team 1.1-2.3 s, team change
-  0.6-2.4 s), pay a timing cost. No learning.
-- **Confidence.** For each matched contact the program is re-run with that pairing forbidden;
-  `cost_margin` is the extra cost and `alignment_confidence = 1 - exp(-cost_margin)`.
+  0.6-2.4 s, any pair with a block 0-2.4 s with no minimum gap: a block touches the attack
+  almost at once), pay a timing cost; the pace check also applies across skipped optional
+  rival slots (they are skipped in a canonical order, so leaving one out cannot hide a gap).
+  A total cost can be negative (agreeing jerseys earn a bonus). No learning.
+  `TEAM_COST` (own label to rival slot 0.6, the reverse 1.0) was set on Arcano dev: lowering
+  the first from 0.9 to 0.6 raised aligned team accuracy from 0.836 to 0.862 there. The block
+  pace is domain-based, not tuned: no second dev review exists to check it.
+- **Confidence.** For each matched contact the program is re-run with that pairing forbidden
+  (for a rival contact: every rival slot of the same group, so interchangeable sibling slots do
+  not give a zero margin); `cost_margin` is the extra cost and `alignment_confidence = 1 - exp(-cost_margin)`.
 
 All constants are module-level (`log_align.PARAMS`) and were **hand-set on the 03 Arcano
 development touch review only**; they are not an accuracy claim and must not be tuned on the
@@ -653,14 +667,17 @@ For every `<work>/<dataset>/<match>/rallies/<sN-rM>.contacts.json` (merging
 prints one line per rally. Existing files are kept without `--force` (exit 1); an unknown
 `--rally` exits 1. Format (`kind: "va-aligned-contacts"`, `schema_version: 1`):
 
-- `dataset`, `match_file`, `set_index`, `rally_id`; `aligner` (`name`, `version`, `params`);
-  `inputs` (`contacts` file name and `contacts_sha256`; `corrections` and its sha256, or null);
-  `t_offset_s` (manifest); `log` (`tokens`, `outcomes`, `timestamps`); `window_log`; `cost`.
+- `dataset`, `match_file`, `set_index`, `rally_index`, `rally_id`; `aligner` (`name`,
+  `version`, `params`); `inputs` (`contacts` file name and `contacts_sha256`; `corrections`
+  and its sha256, or null; the detector's `config_sha` from `contacts.json` `generator`, or
+  null); `t_offset_s` (manifest); `log` (`tokens`, `outcomes`, `timestamps`);
+  `window_log` (`[lo, hi]`, either may be null when open); `cost` (null for `no_log`).
 - `contacts`: the kept contacts in time order, each with `t` (local video time, like
   `contacts.json`), `t_log` (`@t:` base, `t - t_offset_s`), `contact_id`, `team` (from the
   alignment), `token_index` / `token` / `jersey` (own: from the log; otherwise null),
   `possession`, `detector_team`, `detector_jersey`, `candidates`, `contact_confidence`,
-  `cost_margin`, `alignment_confidence` and `source: "log_align"`.
+  `cost_margin`, `alignment_confidence`, `detector_source` (the contact's own `source`,
+  e.g. `model` or `human`) and `source: "log_align"`.
 - `tokens`: one row per logged token (`token_index`, `token`, `t`, `t_log`, `contact_id`,
   `alignment_confidence`); `t` and `contact_id` are null when the token was not found.
-- `dropped`: `contact_id`, `t`, `t_log`, `reason` (`outside_window` or `unaligned`).
+- `dropped`: `contact_id`, `t`, `t_log`, `reason` (`outside_window`, `unaligned` or `no_log`).

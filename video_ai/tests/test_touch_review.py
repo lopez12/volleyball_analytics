@@ -20,10 +20,12 @@ from video_ai.touch_review import (
     court_contact,
     evaluate_touch_review,
     format_touch_review_report,
+    gap_zones,
     human_events,
     manifest_offsets,
     run_touch_review,
     scoring_window,
+    token_hits,
     touch_review_csv,
 )
 
@@ -869,3 +871,126 @@ def test_cli_align_contacts_unknown_rally_exits_1(setup, monkeypatch):
     monkeypatch.setattr('video_ai.common.TEAMS_DIR', setup['teams'])
     code, _, err = _align_cli(setup, '--rally', 's9-r9')
     assert code == 1 and 'no contacts file for s9-r9' in err
+
+
+def test_count_order_token_hits_stay_positional_in_gap_rally():
+    # Regression (review of #101): the detector found the touch the reviewer could not see;
+    # count order must still give the i-th own prediction to token i.
+    entry = _r4_review([{'t': 40.5}, {'t': None, 'skip': 'not_visible'}, {'t': 42.0}])
+    entry = entry['sets'][0]['rallies'][0]
+    preds = [{'t': t, 'team': 'own'} for t in (40.5, 41.2, 42.02)]
+    assert token_hits(entry, preds, 'count_order') == (2, 2)
+    review = _r4_review([{'t': 40.5}, {'t': None, 'skip': 'not_visible'}, {'t': 42.0}])
+    docs = {
+        (1, 4): _contacts_doc(
+            f'{MATCH}:s1-r4',
+            [_contact(1, 40.5, 'own', '13'), _contact(2, 41.2, 'own'), _contact(3, 42.02, 'own')],
+        )
+    }
+    report = _evaluate_with(review, docs)
+    row = _row(report, f'{MATCH}:s1-r4')['all']
+    assert (row['token_hit'], row['token_marked'], row['ignored']) == (2, 2, 1)
+    assert row['predictions'] == 2  # the ignored gap prediction is not counted
+    assert report['metrics']['all']['predictions'] == 2
+
+
+def test_all_skipped_rally_is_not_scored():
+    review = _r4_review([{'t': None, 'skip': 'not_visible'}] * 3)
+    report = _evaluate_with(review, _gap_docs())
+    assert report['buckets']['gap'] == 0
+    assert report['buckets']['complete_with_skips'] == 1
+    assert report['buckets']['scored'] == 0
+    assert _row(report, f'{MATCH}:s1-r4')['scope'] is None
+
+
+def test_consecutive_and_trailing_skips_share_a_zone():
+    entry = {'own': [{'t': 40.5}, {'t': None, 'skip': 'not_visible'}] + [{'t': None}]}
+    entry['own'][2] = {'t': None, 'skip': 'not_visible'}
+    zones = gap_zones(entry)
+    assert len(zones) == 1 and zones[0][0] == 40.5 and zones[0][1] == float('inf')
+    review = _r4_review([{'t': 40.5}, {'t': None, 'skip': 'not_visible'}] * 1 + [entry['own'][2]])
+    report = _evaluate_with(review, _gap_docs())
+    row = _row(report, f'{MATCH}:s1-r4')
+    assert row['gap_zones'] == [[40.5, None]]
+    # Everything after the last marked own touch that the matcher leaves unpaired is ignored.
+    assert row['all']['false_detection'] == 0 and row['all']['ignored'] == 3
+
+
+def test_rival_and_extra_marks_inside_a_gap_are_scored():
+    review = _r4_review([{'t': 40.5}, {'t': None, 'skip': 'not_visible'}, {'t': 42.0}])
+    entry = review['sets'][0]['rallies'][0]
+    entry['rival'] = [{'t': 41.0}]
+    entry['own_extra'] = [{'t': 41.6}]
+    docs = {
+        (1, 4): _contacts_doc(
+            f'{MATCH}:s1-r4',
+            [
+                _contact(1, 40.5, 'own', '13'),
+                _contact(2, 41.0, 'opponent'),
+                _contact(3, 42.0, 'own', '7'),
+            ],
+        )
+    }
+    report = _evaluate_with(review, docs)
+    row = _row(report, f'{MATCH}:s1-r4')['all']
+    # The rival mark in the gap is matched; the extra own mark in the gap is a miss.
+    assert (row['correct'], row['missed'], row['ignored']) == (3, 1, 0)
+
+
+def test_metrics_clean_excludes_gap_rally_in_mixed_report(setup, dataset):
+    rally_id = f'{MATCH}:s1-r4'
+    write_json(rally_contacts_path(dataset, rally_id, setup['work']), _gap_docs()[(1, 4)])
+    report = _run(setup)
+    assert report['buckets']['scored'] == 4
+    assert report['metrics']['all']['human_events'] == 11 + 2
+    assert report['metrics_clean']['all']['human_events'] == 11
+    assert report['metrics']['all']['ignored_predictions'] == 1
+    assert report['metrics_clean']['all']['ignored_predictions'] == 0
+    rows = list(csv.reader(io.StringIO(touch_review_csv(report))))
+    category = CSV_COLUMNS.index('category')
+    assert [r[category] for r in rows[1:]].count('ignored') == 1
+
+
+def test_cli_align_contacts_offset_and_corrections(setup, dataset, monkeypatch):
+    monkeypatch.setattr('video_ai.common.TEAMS_DIR', setup['teams'])
+    # Manifest validation still rejects non-zero offsets, so feed one through the lookup
+    # to cover the local -> log time-base conversion.
+    monkeypatch.setattr('video_ai.align_contacts.manifest_offsets', lambda *a, **k: {1: 2.0})
+    contacts = rally_contacts_path(dataset, f'{MATCH}:s1-r3', setup['work'])
+    doc = _contacts_doc(f'{MATCH}:s1-r3', [{**c, 't': c['t'] + 2.0} for c in CONTACTS[(1, 3)]])
+    doc['generator'] = {'version': 'test', 'config_sha': 'abc123'}
+    write_json(contacts, doc)
+    write_json(
+        corrections_path(contacts),
+        {'schema_version': 1, 'corrections': [{'id': 1, 'delete': True}]},
+    )
+    out_path = contacts.with_name('s1-r3.aligned.json')
+
+    code, _, err = _align_cli(setup, '--rally', 's1-r3')
+    assert code == 0, err
+    aligned = json.loads(out_path.read_text(encoding='utf-8'))
+    assert aligned['t_offset_s'] == 2.0
+    assert aligned['rally_index'] == 3 and aligned['set_index'] == 1
+    assert aligned['inputs']['config_sha'] == 'abc123'
+    assert aligned['inputs']['corrections'] == corrections_path(contacts).name
+    assert all(abs(c['t'] - c['t_log'] - 2.0) < 1e-6 for c in aligned['contacts'])
+    assert all(c['detector_source'] == 'model' for c in aligned['contacts'])
+    ids = {c['contact_id'] for c in aligned['contacts']} | {
+        d['contact_id'] for d in aligned['dropped']
+    }
+    assert 1 not in ids  # deleted by the correction
+
+    code, _, err = _align_cli(setup, '--rally', 's1-r3', '--no-corrections', '--force')
+    assert code == 0, err
+    aligned = json.loads(out_path.read_text(encoding='utf-8'))
+    assert aligned['inputs']['corrections'] is None
+    ids = {c['contact_id'] for c in aligned['contacts']} | {
+        d['contact_id'] for d in aligned['dropped']
+    }
+    assert 1 in ids
+
+
+def test_cli_align_contacts_bad_dataset_exits_1(setup, monkeypatch):
+    monkeypatch.setattr('video_ai.common.TEAMS_DIR', setup['teams'])
+    code, _, err = _align_cli({**setup, 'dataset': '../escape'})
+    assert code == 1 and err.startswith('align-contacts:')

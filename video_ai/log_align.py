@@ -17,18 +17,20 @@ converts ``t_local - t_offset_s``).
 import math
 
 from analytics import _RE_ANY
+from video_ai.common import is_number
 
 ALIGNER_NAME = 'log_align'
-ALIGNER_VERSION = '0.1.0'
+ALIGNER_VERSION = '0.2.0'
 
-# Detections kept for the alignment: [@t start - PRE_ROLL_S, @t end + POST_S]. On the Arcano
-# development review the first marked contact was up to 5.55 s before the @t: start (the
-# timer started late), and the @t: end was always after the last contact.
+# Detections kept for the alignment: [@t start - PRE_ROLL_S, @t end + POST_S] (no upper
+# bound for a point stamp without an end). On the Arcano development review the first marked
+# contact was up to 5.55 s before the @t: start (the timer started late), and the @t: end was
+# always after the last contact.
 PRE_ROLL_S = 6.0
 POST_S = 0.3
 
 # Expected structure.
-OWN_MAX_TOUCHES = 3  # touches per possession, a block touch not counted
+OWN_MAX_TOUCHES = 3  # touches per possession (a block is a possession of its own)
 RIVAL_MAX_TOUCHES = 3  # rival touches between our possessions
 
 # Costs (dimensionless). A detection costs DROP_BASE + contact_confidence to drop, so weak
@@ -40,6 +42,8 @@ MISS_OWN = 1.0
 MISS_RIVAL = 0.6
 RIVAL_OPTIONAL = 0.25
 RIVAL_END_OPTIONAL = 0.6
+# Detector team label -> slot team. Hand-set; the own->opponent value (0.6, first 0.9) was
+# lowered after the Arcano development sensitivity check (team accuracy .836 -> .862 there).
 TEAM_COST = {
     ('own', 'own'): 0.0,
     ('unknown', 'own'): 0.4,
@@ -57,16 +61,21 @@ JERSEY_CONFLICT_COST = 0.2  # another jersey committed, the token's not a candid
 # GAP_COST * (1 - gap / MIN_GAP_S).
 MIN_GAP_S = 0.5
 GAP_COST = 1.0
-# Pace of consecutive contacts in the expected sequence (both matched, nothing skipped
-# between): same team within [1.1, 2.3] s, a change of side within [0.6, 2.4] s; outside
-# that, PACE_COST per second, at most PACE_CAP. On the Arcano review consecutive marked
-# contacts were 0.70-3.15 s apart (median 1.53 s). PACE_COST and the own->opponent team cost
-# were chosen from a small sensitivity check on that review (development data only).
+# Pace of consecutive contacts in the expected sequence (both matched, no expected contact
+# missed between them; unused optional rival slots do not break the chain): same team within
+# [1.1, 2.3] s, a change of side within [0.6, 2.4] s; outside that, PACE_COST per second, at
+# most PACE_CAP. On the Arcano review consecutive marked contacts were 0.70-3.15 s apart
+# (median 1.53 s). PACE_COST and the own->opponent team cost were chosen from a small
+# sensitivity check on that review (development data only).
 PACE_SAME_S = (1.1, 2.3)
 PACE_CROSS_S = (0.6, 2.4)
+# A pair that involves our block (rival attack -> block 0.05-0.2 s, block -> dig 0.5-0.9 s)
+# only has the upper bound, and no MIN_GAP_S cost. Set from volleyball timing, not tuned:
+# the Arcano review has too few blocks to fit it.
+PACE_BLOCK_S = (0.0, 2.4)
 PACE_COST = 2.0
 PACE_CAP = 1.0
-FAR = -1  # state marker: the last match is beyond the pace horizon
+FAR = 'far'  # state marker: the last match is beyond the pace horizon (never an index)
 
 PARAMS = {
     'pre_roll_s': PRE_ROLL_S,
@@ -85,8 +94,10 @@ PARAMS = {
     'gap_cost': GAP_COST,
     'pace_same_s': list(PACE_SAME_S),
     'pace_cross_s': list(PACE_CROSS_S),
+    'pace_block_s': list(PACE_BLOCK_S),
     'pace_cost': PACE_COST,
     'pace_cap': PACE_CAP,
+    'team_cost': {f'{det}->{slot}': cost for (det, slot), cost in TEAM_COST.items()},
 }
 
 
@@ -100,30 +111,24 @@ def _token_parts(token):
 def possessions(tokens):
     """Split our tokens into possessions (lists of token indices), conservatively.
 
-    A serve is alone. A block starts a possession and does not count as a touch; ``R``/``D``
-    start a possession unless they follow our own block in the same one. A possession closes
-    after an attack or its third touch; any later token starts a new one.
+    A serve and a block are each alone: after our block the ball may stay on our side or go
+    back to the rival, so the rival slots that follow it are all optional. ``R``/``D`` start
+    a possession. A possession closes after an attack or its third touch; any later token
+    starts a new one.
     """
     groups, current, touches, closed = [], None, 0, True
     for i, token in enumerate(tokens):
         _, action, _ = _token_parts(token)
-        if action == 'S':
+        if action in 'SB':
             groups.append([i])
             current, closed = None, True
             continue
-        if current is None or closed or action == 'B':
-            new = True
-        elif action in 'RD':
-            new = not all(_token_parts(tokens[k])[1] == 'B' for k in current)
-        else:
-            new = False
-        if new:
+        if current is None or closed or action in 'RD':
             current, touches = [i], 0
             groups.append(current)
         else:
             current.append(i)
-        if action != 'B':
-            touches += 1
+        touches += 1
         closed = action == 'A' or touches >= OWN_MAX_TOUCHES
     return groups
 
@@ -150,9 +155,12 @@ def expected_slots(tokens, outcomes):
     Own slots are ``{'kind': 'own', 'token_index', 'token', 'jersey', 'action', 'group'}``;
     rival slots are ``{'kind': 'rival', 'group', 'required'}`` (a required rival slot left
     unmatched costs ``MISS_RIVAL``, an optional one costs to fill instead). ``group`` numbers
-    the possessions in order, ours and theirs.
+    the possessions in order, ours and theirs. A rally with neither tokens nor an outcome
+    (timestamp only, not logged yet) has no expected sequence: ``[]``.
     """
     result, cause = _outcome(outcomes)
+    if not tokens and result is None:
+        return []
     groups = possessions(tokens)
     slots = []
     group_no = 0
@@ -197,13 +205,23 @@ def expected_slots(tokens, outcomes):
 
 
 def rally_window(timestamps):
-    """``[@t start - PRE_ROLL_S, @t end + POST_S]`` of a rally, or None without a start."""
-    starts = [float(s['start']) for s in timestamps or () if s.get('start') is not None]
+    """``[@t start - PRE_ROLL_S, @t end + POST_S]`` of a rally, or None without a start.
+
+    The upper bound is None (open) when no stamp has an end (a point stamp ``@t:120``); an
+    inverted stamp (end before start) never gives an empty window.
+    """
+    starts = [float(s['start']) for s in timestamps or () if is_number(s.get('start'))]
     if not starts:
         return None
-    ends = [float(s['end']) for s in timestamps if s.get('end') is not None]
-    hi = max(ends) if ends else max(starts)
-    return [round(min(starts) - PRE_ROLL_S, 3), round(hi + POST_S, 3)]
+    ends = [float(s['end']) for s in timestamps if is_number(s.get('end'))]
+    hi = round(max(starts + ends) + POST_S, 3) if ends else None
+    return [round(min(starts) - PRE_ROLL_S, 3), hi]
+
+
+def _in_window(t, window):
+    if window is None:
+        return True
+    return window[0] <= t and (window[1] is None or t <= window[1])
 
 
 def _candidate_jerseys(contact):
@@ -237,7 +255,7 @@ def _drop_cost(det):
     if det.get('source') == 'human':
         return DROP_BASE + 2 * MISS_OWN  # keep reviewer contacts unless impossible
     conf = det.get('contact_confidence')
-    conf = float(conf) if isinstance(conf, (int, float)) else 0.5
+    conf = float(conf) if is_number(conf) else 0.5
     return DROP_BASE + conf
 
 
@@ -252,38 +270,62 @@ def _gap_cost(t_prev, t):
     return GAP_COST * (1.0 - gap / MIN_GAP_S) if gap < MIN_GAP_S else 0.0
 
 
-def _pace_cost(gap, same_team):
-    lo, hi = PACE_SAME_S if same_team else PACE_CROSS_S
+def _pace_cost(gap, same_team, block=False):
+    lo, hi = PACE_BLOCK_S if block else PACE_SAME_S if same_team else PACE_CROSS_S
     outside = lo - gap if gap < lo else gap - hi if gap > hi else 0.0
     return min(PACE_CAP, PACE_COST * outside)
 
 
-def _solve(dets, slots, forbid=None):
+def _run_end(slots):
+    """For each optional rival slot, the index after its run of optional slots (same group)."""
+    end = [None] * len(slots)
+    for j in range(len(slots) - 1, -1, -1):
+        slot = slots[j]
+        if slot['kind'] != 'rival' or slot['required']:
+            continue
+        nxt = slots[j + 1] if j + 1 < len(slots) else None
+        same_run = (
+            nxt is not None
+            and nxt['kind'] == 'rival'
+            and not nxt['required']
+            and nxt['group'] == slot['group']
+        )
+        end[j] = end[j + 1] if same_run else j + 1
+    return end
+
+
+def _solve(dets, slots, forbid=frozenset()):
     """Minimum-cost monotone alignment; returns ``(cost, pairs)`` with ``pairs[i] = j|None``.
 
     A state ``(i, j, key)`` has consumed ``i`` detections and ``j`` slots. ``key`` is
-    ``(last, team, adjacent)``: ``adjacent`` is True when slot ``j - 1`` was just matched
-    (then ``team`` is its team and the next match pays the pace cost), and ``last`` is the
-    index of the last matched detection while it still matters for the next detection (the
-    pace horizon when adjacent, else ``MIN_GAP_S``), ``FAR`` past the pace horizon, or None.
-    ``forbid`` excludes one ``(detection, slot)`` pair (used for the confidence margin).
+    ``(last, tag, adjacent)``: ``adjacent`` is True while no expected contact was missed
+    since the last match (then ``tag`` is that slot's ``(team, is_block)`` and the next match
+    pays the pace cost); ``last`` is the index of the last matched detection while it still
+    matters for the next detection (the pace horizon when adjacent, else ``MIN_GAP_S``),
+    ``FAR`` past the pace horizon, or None. Optional rival slots of a group are filled in
+    order: skipping one skips the rest of its run, without breaking ``adjacent``. ``forbid``
+    is a set of ``(detection, slot)`` pairs that may not be matched (the confidence margin).
+    Jersey bonuses can make the total cost negative.
     """
     n, m = len(dets), len(slots)
     times = [d['t'] for d in dets]
     skip = [_skip_cost(s) for s in slots]
-    teams = [_slot_team(s) for s in slots]
+    tags = [(_slot_team(s), s['kind'] == 'own' and s['action'] == 'B') for s in slots]
+    run_end = _run_end(slots)
     match = [[_match_cost(d, s) for s in slots] for d in dets]
     drop = [_drop_cost(d) for d in dets]
-    horizon = max(PACE_SAME_S[1], PACE_CROSS_S[1]) + PACE_CAP / PACE_COST
+    horizon = max(PACE_SAME_S[1], PACE_CROSS_S[1], PACE_BLOCK_S[1]) + PACE_CAP / PACE_COST
 
     def carry(key, i):
         # Forget what no longer matters for detection ``i`` (the next to place).
-        last, team, adjacent = key
-        if last is None or last == FAR or i >= n:
-            return (None if i >= n else last, team, adjacent)
+        last, tag, adjacent = key
+        if i >= n:
+            return (None, None, False)
+        if last is None or last == FAR:
+            return key if adjacent else (None, None, False)
         gap = times[i] - times[last]
         if adjacent:
-            return (last if gap < horizon else FAR, team, True)
+            return (last if gap < horizon else FAR, tag, True)
         return (last if gap < MIN_GAP_S else None, None, False)
 
     states = [[{} for _ in range(m + 1)] for _ in range(n + 1)]
@@ -297,22 +339,25 @@ def _solve(dets, slots, forbid=None):
     for i in range(n + 1):
         for j in range(m + 1):
             for key, (cost, _) in list(states[i][j].items()):
-                last, team, adjacent = key
+                last, tag, adjacent = key
                 if j < m:
-                    relax(i, j + 1, carry((last, None, False), i), cost + skip[j], (i, j, key))
+                    if run_end[j] is not None:  # unused optional rival touches
+                        relax(i, run_end[j], key, cost, (i, j, key))
+                    else:  # a missed expected contact breaks the pace chain
+                        relax(i, j + 1, carry((last, None, False), i), cost + skip[j], (i, j, key))
                 if i < n:
                     relax(i + 1, j, carry(key, i + 1), cost + drop[i], (i, j, key))
-                if i < n and j < m and forbid != (i, j) and match[i][j] < math.inf:
+                if i < n and j < m and (i, j) not in forbid and match[i][j] < math.inf:
                     step = match[i][j]
-                    if adjacent:
-                        if last == FAR:
-                            step += PACE_CAP
-                        elif last is not None:
-                            gap = times[i] - times[last]
-                            step += _pace_cost(gap, team == teams[j])
-                    elif last is not None:
+                    block = tags[j][1] or (adjacent and tag is not None and tag[1])
+                    if adjacent and last == FAR:
+                        step += PACE_CAP
+                    elif adjacent and last is not None:
+                        gap = times[i] - times[last]
+                        step += _pace_cost(gap, tag[0] == tags[j][0], block)
+                    if last is not None and last != FAR and not block:
                         step += _gap_cost(times[last], times[i])
-                    nxt = carry((i, teams[j], True), i + 1)
+                    nxt = carry((i, tags[j], True), i + 1)
                     relax(i + 1, j + 1, nxt, cost + step, (i, j, key))
     final = states[n][m]
     if not final:
@@ -340,27 +385,37 @@ def align_rally(contacts, tokens, outcomes, timestamps, window=None):
         tokens (list[str]): The rally's play tokens (``replay`` ``source.rallies[i].tokens``).
         outcomes (list[dict]): Its outcome tokens (``{'result', 'cause'}``).
         timestamps (list[dict]): Its ``@t:`` stamps (``{'start', 'end'}``).
-        window (list[float] | None): Override the ``[lo, hi]`` window (default: from the
-            ``@t:`` stamps; every contact when there is no stamp).
+        window (list | None): Override the ``[lo, hi]`` window (default: from the ``@t:``
+            stamps; ``hi`` None is open; every contact when there is no stamp).
 
     Returns:
         dict: ``window``; ``contacts`` (the matched detections, time-sorted, each with
             ``t``, ``contact_id``, ``team`` from the alignment, ``token_index``/``token``/
             ``jersey`` for own contacts, ``detector_team``, ``detector_jersey``,
-            ``contact_confidence``, ``cost_margin``, ``alignment_confidence``, ``possession``
-            and ``source: "log_align"``); ``tokens`` (one entry per own token, ``t`` None when
-            unmatched); ``dropped`` (contact ids and reasons); and the total ``cost``.
+            ``detector_source``, ``contact_confidence``, ``cost_margin``,
+            ``alignment_confidence``, ``possession`` and ``source: "log_align"``); ``tokens``
+            (one entry per own token, ``t`` None when unmatched); ``dropped`` (contact ids and
+            reasons ``outside_window``, ``unaligned`` or ``no_log``); and the total ``cost``
+            (None without a log; can be negative through jersey bonuses).
+
+    The margin of a match is the extra cost of the best alignment that does not use it: for
+    an own token the detection may not take that token; for a rival slot it may not take any
+    rival slot of the same possession (sibling slots are interchangeable).
     """
     if window is None:
         window = rally_window(timestamps)
     ordered = sorted(contacts, key=lambda c: (c['t'], c.get('id') or 0))
     inside, dropped = [], []
     for c in ordered:
-        if window is not None and not window[0] <= c['t'] <= window[1]:
+        if not _in_window(c['t'], window):
             dropped.append({'contact_id': c.get('id'), 't': c['t'], 'reason': 'outside_window'})
         else:
             inside.append(c)
     slots = expected_slots(tokens, outcomes)
+    if not slots:  # nothing logged yet: no sequence to align with
+        dropped += [{'contact_id': c.get('id'), 't': c['t'], 'reason': 'no_log'} for c in inside]
+        dropped.sort(key=lambda d: d['t'])
+        return {'window': window, 'contacts': [], 'tokens': [], 'dropped': dropped, 'cost': None}
     cost, pairs = _solve(inside, slots)
     aligned = []
     by_token = {}
@@ -369,9 +424,18 @@ def align_rally(contacts, tokens, outcomes, timestamps, window=None):
         if j is None:
             dropped.append({'contact_id': det.get('id'), 't': det['t'], 'reason': 'unaligned'})
             continue
-        alt_cost, _ = _solve(inside, slots, forbid=(i, j))
-        margin = None if math.isinf(alt_cost) else round(max(0.0, alt_cost - cost), 3)
         slot = slots[j]
+        if slot['kind'] == 'own':
+            forbid = {(i, j)}
+        else:
+            forbid = {
+                (i, k)
+                for k, other in enumerate(slots)
+                if other['kind'] == 'rival' and other['group'] == slot['group']
+            }
+        # Dropping is always allowed, so the alternative cost is finite.
+        alt_cost, _ = _solve(inside, slots, forbid=frozenset(forbid))
+        margin = round(max(0.0, alt_cost - cost), 3)
         own = slot['kind'] == 'own'
         item = {
             't': det['t'],
@@ -382,11 +446,12 @@ def align_rally(contacts, tokens, outcomes, timestamps, window=None):
             'jersey': slot['jersey'] if own else None,
             'detector_team': det.get('team'),
             'detector_jersey': det.get('jersey'),
-            'candidates': det.get('candidates') or [],
+            'candidates': [dict(c) for c in det.get('candidates') or ()],
             'contact_confidence': det.get('contact_confidence'),
             'cost_margin': margin,
-            'alignment_confidence': 1.0 if margin is None else round(1.0 - math.exp(-margin), 3),
+            'alignment_confidence': round(1.0 - math.exp(-margin), 3),
             'possession': slot['group'],
+            'detector_source': det.get('source'),
             'source': ALIGNER_NAME,
         }
         aligned.append(item)
@@ -410,5 +475,5 @@ def align_rally(contacts, tokens, outcomes, timestamps, window=None):
         'contacts': aligned,
         'tokens': token_rows,
         'dropped': dropped,
-        'cost': round(cost, 3) if math.isfinite(cost) else None,
+        'cost': round(cost, 3),
     }

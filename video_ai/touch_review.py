@@ -10,9 +10,9 @@ Complete rallies are scored. A *clean* rally has no skipped own token; a *gap* r
 own tokens only as ``not_visible``: each skipped token's gap (between the neighbouring marked
 own touches) is a "don't care" zone, where predictions the matcher leaves unpaired are
 ignored rather than counted as false detections, and the skipped token is not a miss. Rallies
-with a ``log_mismatch`` skip are counted and listed, and partial rallies are only listed, so
-missing marks never inflate false detections. Metrics are reported for ``clean+gap`` (the
-headline) and for ``clean`` only (the previous behaviour).
+with a ``log_mismatch`` skip (or no marked own touch) are counted and listed, and partial
+rallies are only listed, so missing marks never inflate false detections. Metrics are
+reported for ``clean+gap`` (the headline) and for ``clean`` only (the previous behaviour).
 
 Matching reuses ``evaluation.match_events`` (optimal, one-to-one, order-preserving by time,
 team-agnostic), so these numbers are comparable with the gold-CSV evaluation. Three prediction
@@ -95,14 +95,17 @@ def court_contact(contact, review_threshold):
 
 
 def rally_kind(entry):
-    """``'partial'``, ``'clean'`` (no skip), ``'gap'`` (only ``not_visible`` skips) or
-    ``'skips'`` (a ``log_mismatch`` skip) for a validated review rally."""
+    """``'partial'``, ``'clean'`` (no skip), ``'gap'`` (only ``not_visible`` skips and at
+    least one marked own touch) or ``'skips'`` (a ``log_mismatch`` skip, or every own token
+    skipped: its gap would be the whole rally) for a validated review rally."""
     if entry['status'] != 'complete':
         return 'partial'
     skips = [m.get('skip') for m in entry['own'] if m.get('skip') is not None]
     if not skips:
         return 'clean'
-    return 'gap' if all(s == 'not_visible' for s in skips) else 'skips'
+    if not all(s == 'not_visible' for s in skips):
+        return 'skips'
+    return 'gap' if any(m.get('t') is not None for m in entry['own']) else 'skips'
 
 
 def gap_zones(entry):
@@ -111,6 +114,8 @@ def gap_zones(entry):
     A skipped token lies between the previous and the next marked own touch (by token
     order); without one of them the zone is open-ended (``-inf``/``inf``). Marks inside a zone
     are still scored; only the predictions the matcher leaves unpaired there are ignored.
+    Consecutive skipped tokens give one zone. ``rally_kind`` keeps rallies without any marked
+    own touch out of gap scoring, so a zone is never ``(-inf, inf)`` for a scored rally.
     """
     own = entry['own']
     zones = []
@@ -121,7 +126,8 @@ def gap_zones(entry):
         after = [own[k]['t'] for k in range(i + 1, len(own)) if own[k].get('t') is not None]
         lo = float(before[-1]) if before else -math.inf
         hi = float(after[0]) if after else math.inf
-        zones.append((lo, hi))
+        if (lo, hi) not in zones:  # consecutive skips share one gap
+            zones.append((lo, hi))
     return zones
 
 
@@ -403,12 +409,13 @@ def _aggregate(scored):
     }
 
 
-def token_hits(entry, preds, method, ignored=()):
+def token_hits(entry, preds, method):
     """Own tokens whose assigned prediction is within the primary tolerance of their mark.
 
     ``method`` ``'log_align'`` reads each prediction's ``token_index``; ``'count_order'`` is
-    the naive baseline that gives the i-th own prediction (ignoring ``ignored`` indices) to
-    the i-th logged token. Skipped tokens are not counted.
+    the naive baseline that gives the i-th own prediction to the i-th logged token (purely
+    positional: gap-zone predictions are not removed, since the detector may have found the
+    touch the reviewer could not see). Skipped tokens are not counted.
 
     Returns:
         tuple[int, int]: ``(hit, marked)``.
@@ -416,7 +423,7 @@ def token_hits(entry, preds, method, ignored=()):
     if method == 'log_align':
         assigned = {p['token_index']: p['t'] for p in preds if p.get('token_index') is not None}
     else:
-        own = [p['t'] for j, p in enumerate(preds) if p['team'] == 'own' and j not in ignored]
+        own = [p['t'] for p in preds if p['team'] == 'own']
         assigned = dict(enumerate(own))
     hit = marked = 0
     for i, mark in enumerate(entry['own']):
@@ -587,6 +594,7 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
                 'own_extra': len(entry['own_extra']),
                 'rival': len(entry['rival']),
                 'bucket': None,
+                'scope': None,
             }
             report['rallies'].append(row)
             if entry['status'] == 'partial':
@@ -636,12 +644,12 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
                 result = score_rally(events, preds, zones)
                 ignored = result['ignored'][f'{PRIMARY_TOLERANCE:.2f}']
                 method = 'log_align' if which == 'aligned' else 'count_order'
-                result['tokens'] = token_hits(entry, preds, method, ignored)
+                result['tokens'] = token_hits(entry, preds, method)
                 scored['clean+gap'][which].append((events, preds, result, fps))
                 if kind == 'clean':
                     scored['clean'][which].append((events, preds, result, fps))
                 row[which] = {
-                    'predictions': len(preds),
+                    'predictions': len(preds) - len(ignored),
                     'pred_own': result['pred_own'],
                     'human_own': result['human_own'],
                     **result['counts'],
@@ -764,7 +772,7 @@ def run_touch_review(
     report['warnings'] = [[msg, ''] for msg in load_warnings] + report['warnings']
     if not report['buckets']['scored']:
         raise TouchReviewError(
-            'no scorable rally: need a valid, complete review rally (no log_mismatch skip) '
+            'no scorable rally: need a valid, complete review rally (no unscorable skip) '
             'that has detector output',
             report,
         )
@@ -846,7 +854,7 @@ def format_touch_review_report(report):
         f'review: {report.get("review", "-")}',
         f'rallies: {b["valid"]} valid; clean {b["clean"]} + not_visible gaps {b["gap"]} '
         f'(scored {b["scored"]}, no detector output {b["no_detector_output"]}, contacts errors '
-        f'{b["contacts_error"]}, no window {b["no_window"]}), complete with log_mismatch '
+        f'{b["contacts_error"]}, no window {b["no_window"]}), complete with unscorable '
         f'skips {b["complete_with_skips"]}, partial {b["partial"]}',
     ]
     if report['warnings']:
@@ -854,7 +862,7 @@ def format_touch_review_report(report):
     lines.append('scope clean+gap (gap rallies scored with "don\'t care" zones):')
     for which in PREDICTION_SETS:
         lines += _format_metrics(which, report['metrics'][which])
-    lines.append('scope clean only (rallies without skips, @0.15s):')
+    lines.append(f'scope clean only (rallies without skips, @{PRIMARY_TOLERANCE:.2f}s):')
     for which in PREDICTION_SETS:
         lines.append(_format_summary(which, report['metrics_clean'][which]))
     lines.append(
@@ -885,7 +893,7 @@ def format_touch_review_report(report):
     for skipped in report['skipped_sets']:
         lines.append(f'skipped {skipped["reason"]}')
     for key, label in (
-        ('complete_with_skips', 'complete with log_mismatch skips (not scored)'),
+        ('complete_with_skips', 'complete with unscorable skips (not scored)'),
         ('partial', 'partial (not scored)'),
         ('no_detector_output', 'no detector output'),
         ('contacts_error', 'contacts errors'),

@@ -49,8 +49,9 @@ def test_possessions_split_on_attack_third_touch_and_block():
         [4, 5, 6],
     ]
     assert possessions(['13R+', '12E#', '7A!']) == [[0, 1, 2]]
-    # A block does not count as a touch: up to three more in the same possession.
-    assert possessions(['22B-', '12D!', '2E+', '8A#']) == [[0, 1, 2, 3]]
+    # A block is a possession of its own: the ball may go back to the rival before our dig.
+    assert possessions(['22B-', '12D!', '2E+', '8A#']) == [[0], [1, 2, 3]]
+    assert possessions(['22B-', '12R!']) == [[0], [1]]
     # A third touch closes the possession even without an attack.
     assert possessions(['2R!', '12E!', '8E!', '5D+']) == [[0, 1, 2], [3]]
     assert possessions([]) == []
@@ -78,6 +79,18 @@ def test_expected_slots_shapes(tokens, outcomes, shape):
 def test_rally_window_uses_pre_roll_and_post():
     assert rally_window([{'start': 10.0, 'end': 20.0}]) == [10.0 - PRE_ROLL_S, 20.0 + POST_S]
     assert rally_window([]) is None
+    # A point stamp has no end: the window is open above, so later contacts are kept.
+    assert rally_window([{'start': 120.0, 'end': None}]) == [120.0 - PRE_ROLL_S, None]
+    # An inverted stamp never gives an empty window.
+    lo, hi = rally_window([{'start': 20.0, 'end': 10.0}])
+    assert lo < 20.0 < hi
+
+
+def test_point_stamp_keeps_late_contacts():
+    contacts = [_c(1, 120.5, 'own', jersey='2'), _c(2, 125.0, 'opponent')]
+    out = align_rally(contacts, ['2S+'], _lost(), [{'start': 120.0, 'end': None}])
+    assert out['window'] == [114.0, None]
+    assert all(d['reason'] != 'outside_window' for d in out['dropped'])
 
 
 def test_align_relabels_teams_and_drops_out_of_window():
@@ -158,3 +171,76 @@ def test_confident_alignment_has_higher_margin_than_ambiguous():
     )
     best = lambda out: max(c['cost_margin'] for c in out['contacts'] if c['team'] == 'own')  # noqa: E731
     assert best(clear) > best(ambiguous)
+
+
+def test_far_gap_with_skipped_slot_keeps_every_token():
+    # Regression (review of #101): matches >= 2.9 s apart with a skipped rival slot between
+    # them used to compare against the rally's last detection and dropped the serve.
+    contacts = [_c('c1', 10.0, 'own', jersey='5'), _c('c2', 15.0, 'own', jersey='12')]
+    contacts.append(_c('c3', 25.0, 'own', jersey='8'))
+    out = align_rally(contacts, ['5S+', '12D#', '8A#'], _won(), [])
+    assert [(t['token'], t['contact_id']) for t in out['tokens']] == [
+        ('5S+', 'c1'),
+        ('12D#', 'c2'),
+        ('8A#', 'c3'),
+    ]
+    assert out['dropped'] == []
+    assert all(c['cost_margin'] > 0 for c in out['contacts'])
+
+
+def test_skipping_optional_rival_slot_does_not_dodge_pace():
+    # After an ace, an out-of-pace rival detection 2.8 s later must not slide into the 2nd
+    # optional slot for free: it is dropped.
+    contacts = [_c(1, 10.0, 'own', jersey='2'), _c(2, 12.8, 'opponent')]
+    out = align_rally(contacts, ['2S#'], _won(), [])
+    assert [c['contact_id'] for c in out['contacts']] == [1]
+    assert [(d['contact_id'], d['reason']) for d in out['dropped']] == [(2, 'unaligned')]
+
+
+def test_rival_margin_is_not_zero_between_sibling_slots():
+    contacts = [
+        _c(1, 10.0, 'own', jersey='5'),
+        _c(2, 11.2, 'opponent'),
+        _c(3, 12.6, 'opponent'),
+        _c(4, 14.0, 'own', jersey='12'),
+        _c(5, 15.5, 'own', jersey='2'),
+        _c(6, 17.0, 'own', jersey='8'),
+    ]
+    out = align_rally(contacts, ['5S+', '12D#', '2E#', '8A#'], _won(), [])
+    rivals = [c for c in out['contacts'] if c['team'] == 'opponent']
+    assert [c['contact_id'] for c in rivals] == [2, 3]
+    assert all(c['cost_margin'] > 0 and c['alignment_confidence'] > 0 for c in rivals)
+
+
+def test_block_then_dig_allows_rival_touch_and_fast_pace():
+    # Rival attack -> our block 0.1 s later -> the ball goes back, rival touches it -> our dig.
+    contacts = [
+        _c(1, 20.0, 'opponent'),
+        _c(2, 20.1, 'own', jersey='22'),
+        _c(3, 21.0, 'opponent'),
+        _c(4, 22.4, 'own', jersey='12'),
+    ]
+    out = align_rally(contacts, ['22B+', '12D+'], _lost(), [])
+    assert [(t['token'], t['contact_id']) for t in out['tokens']] == [('22B+', 2), ('12D+', 4)]
+    assert [(c['contact_id'], c['team']) for c in out['contacts']][:3] == [
+        (1, 'opponent'),
+        (2, 'own'),
+        (3, 'opponent'),
+    ]
+
+
+def test_unlogged_rally_aligns_nothing():
+    out = align_rally([_c(1, 5.0, 'own')], [], [], [{'start': 5.0, 'end': 9.0}])
+    assert expected_slots([], []) == []
+    assert out['contacts'] == [] and out['cost'] is None
+    assert [d['reason'] for d in out['dropped']] == ['no_log']
+
+
+def test_aligned_item_keeps_detector_source_and_copies_candidates():
+    cand = [{'jersey': '2', 'score': 0.8}]
+    contact = {**_c(1, 10.0, 'own', jersey='2'), 'candidates': cand}
+    item = align_rally([contact], ['2S#'], _won(), [])['contacts'][0]
+    assert item['detector_source'] == 'model' and item['source'] == 'log_align'
+    assert item['candidates'] == cand and item['candidates'] is not cand
+    item['candidates'][0]['score'] = 0.0
+    assert cand[0]['score'] == 0.8

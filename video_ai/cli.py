@@ -736,7 +736,7 @@ def cmd_align_contacts(args):
             rallies=args.rally,
             force=args.force,
         )
-    except AlignError as exc:
+    except (AlignError, ValueError, OSError) as exc:
         print(f'align-contacts: {exc}', file=sys.stderr)
         return 1
     if not rows:
