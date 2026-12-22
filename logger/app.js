@@ -112,7 +112,10 @@
   var vaAddDraft = null;         // transient: { jersey, t, note, error }
   var vaNotice = null;           // transient: { kind: 'error'|'warn'|'info', lines: [] }
   var vaEditorError = '';        // transient: inline error inside chip editor
-  var localVideos = {};          // transient: setIdx -> { url, name, width, height }
+  var localVideos = {};          // transient: setIdx -> { url, name, width, height, state, errorMsg }
+  var pendingImport = null;      // { kind, filename, matchStem, dataset, text } (mirrored on draft)
+  var pendingImportMismatch = false;  // transient: awaiting confirm/discard on #setup
+  var pendingLocalVideoSetIdx = null; // transient: target set for #review-tr-guide video picker
   var landingPickMode = false;   // transient: click-capture overlay armed
   var landingPanelOpen = false;  // transient: manual landing panel toggle outside grading
   var landingError = '';         // transient: inline error inside landing panel
@@ -121,6 +124,8 @@
   var trUndoStack = [];          // transient: snapshots of previous rally.touchReview
   var trError = '';              // transient: inline error inside touch-review panel
   var trAutoPaused = false;      // transient: auto-pause fired for current rally end+2s
+  var trTimingPromptOpen = false; // transient: inline per-set offset/fps confirmation form
+  var trTimingError = '';        // transient: inline validation error for offset/fps form
 
   // Video controller state (local <video> file or YouTube IFrame API).
   // Playback/capture/landing logic goes exclusively through `videoController`.
@@ -207,6 +212,9 @@
         touchReviewMode = false;
         trResetTransient();
       }
+      trTimingPromptOpen = false;
+      trTimingError = '';
+      if (active === 'setup') renderSetupPendingBanner();
       if (active === 'review') { ensureAnalysis(); renderReview(); }
     }
 
@@ -794,10 +802,14 @@
     video.el = el;
     video.mountedId = entry.url;
     video.ready = false;
+    entry.state = 'loading';
+    entry.errorMsg = '';
     el.src = entry.url;
     el.addEventListener('loadedmetadata', function () {
       if (video.el !== el) return;
       video.ready = true;
+      entry.state = 'ready';
+      entry.errorMsg = '';
       if (el.videoWidth > 0 && el.videoHeight > 0) {
         entry.width = el.videoWidth;
         entry.height = el.videoHeight;
@@ -821,7 +833,23 @@
       renderVideoOverlay();
       renderLandingPanel();
       renderTouchReviewPanel();
+      renderTouchReviewGuide();
       renderCapture();
+    });
+    el.addEventListener('error', function () {
+      if (video.el !== el) return;
+      video.ready = false;
+      entry.state = 'error';
+      entry.errorMsg = 'El video aún no carga (¿formato no compatible? usa H.264 MP4).';
+      if (touchReviewMode) {
+        touchReviewMode = false;
+        trResetTransient();
+      }
+      trTimingPromptOpen = false;
+      trTimingError = '';
+      renderVideoBar();
+      renderTouchReviewPanel();
+      renderTouchReviewGuide();
     });
     ['timeupdate', 'seeked', 'play', 'pause'].forEach(function (ev) {
       el.addEventListener(ev, function () {
@@ -1213,6 +1241,10 @@
     var r = set.rallies[idx];
     if (touchReviewMode && r.start == null) {
       touchReviewMode = false;
+      vaNotice = {
+        kind: 'info',
+        lines: ['Se salió de Marcar toques porque este rally no tiene marcas @t:.']
+      };
     }
     analysis.entry = {
       tokens: r.tokens.slice(), outcome: r.outcome,
@@ -1258,10 +1290,24 @@
   }
 
   function nextRally() {
-    if (!analysis || !vaCanAdvance()) return;
+    if (!analysis) return;
+    if (touchReviewMode) {
+      var nIdx = trFindNextTimestampedIdx(currentSet(), gradingActive() ? analysis.cursor : -1);
+      if (nIdx >= 0) gotoRally(nIdx);
+      return;
+    }
+    if (!vaCanAdvance()) return;
     gotoRally((gradingActive() ? analysis.cursor : -1) + 1);
   }
-  function prevRally() { if (gradingActive() && analysis.cursor > 0) gotoRally(analysis.cursor - 1); }
+  function prevRally() {
+    if (!gradingActive()) return;
+    if (touchReviewMode) {
+      var pIdx = trFindPrevTimestampedIdx(currentSet(), analysis.cursor);
+      if (pIdx >= 0) gotoRally(pIdx);
+      return;
+    }
+    if (analysis.cursor > 0) gotoRally(analysis.cursor - 1);
+  }
   function startReplay() { loadCursor(0); }
 
   function renderReplay() {
@@ -1277,12 +1323,14 @@
       return;
     }
     var i = analysis.cursor, n = set.rallies.length, r = set.rallies[i] || {};
+    var prevDisabled = touchReviewMode ? (trFindPrevTimestampedIdx(set, i) < 0) : (i <= 0);
+    var nextDisabled = touchReviewMode ? (trFindNextTimestampedIdx(set, i) < 0) : false;
     var time = (r.start != null)
       ? (fmtClock(r.start) + (r.end != null ? '–' + fmtClock(r.end) : '')) : '—';
     bar.innerHTML =
-      '<button type="button" id="replay-prev" class="lg-btn-ghost"' + (i <= 0 ? ' disabled' : '') + '>◀ Anterior</button>' +
+      '<button type="button" id="replay-prev" class="lg-btn-ghost"' + (prevDisabled ? ' disabled' : '') + '>◀ Anterior</button>' +
       '<span class="lg-replay__pos">Rally ' + (i + 1) + ' / ' + n + ' · ⏱ ' + esc(time) + '</span>' +
-      '<button type="button" id="replay-next" class="lg-btn-ghost">Siguiente ▶</button>';
+      '<button type="button" id="replay-next" class="lg-btn-ghost"' + (nextDisabled ? ' disabled' : '') + '>Siguiente ▶</button>';
   }
 
   // -- entry state machine: player -> action -> grade -> token --
@@ -1421,6 +1469,8 @@
     if (!analysis || idx < 0 || idx >= analysis.sets.length) return;
     saveCursor();
     touchReviewMode = false;
+    trTimingPromptOpen = false;
+    trTimingError = '';
     trResetTransient();
     analysis.currentSet = idx;
     ralliesExpanded = false;   // each set view starts compact
@@ -1511,12 +1561,30 @@
     };
   }
 
+  function setHasImportedTiming(set) {
+    return !!(set && set.vaSet && vaIsFiniteNum(set.vaSet.t_offset_s));
+  }
+
+  function setHasConfirmedTiming(set) {
+    return setHasImportedTiming(set) || !!(set && set.trTiming && set.trTiming.confirmed);
+  }
+
+  function getSetExplicitFps(set) {
+    if (set && set.vaSet && isPosFinite(set.vaSet.fps)) return set.vaSet.fps;
+    if (set && set.trTiming && isPosFinite(set.trTiming.fps)) return set.trTiming.fps;
+    return null;
+  }
+
   function getSetFps(set) {
-    return (set && set.vaSet && isPosFinite(set.vaSet.fps)) ? set.vaSet.fps : DEFAULT_VIDEO_FPS;
+    return getSetExplicitFps(set) || DEFAULT_VIDEO_FPS;
   }
 
   function getSetTimeOffset(set) {
-    return (set && set.vaSet && vaIsFiniteNum(set.vaSet.t_offset_s)) ? set.vaSet.t_offset_s : 0;
+    if (setHasImportedTiming(set)) return set.vaSet.t_offset_s;
+    if (set && set.trTiming && vaIsFiniteNum(set.trTiming.t_offset_s)) {
+      return set.trTiming.t_offset_s;
+    }
+    return 0;
   }
 
   function getSetAspectMismatch(set, setIdx) {
@@ -1682,6 +1750,17 @@
           '<button type="button" class="lg-btn-ghost lg-video-bar__btn" data-video-action="clear-local" aria-label="Quitar video local">✕</button>' +
         '</span>'
       : '<button type="button" id="video-load-local" class="lg-btn-ghost lg-video-bar__btn" data-video-action="pick-local">🎬 Video local</button>';
+    var trDisabledReason = touchReviewMode ? '' : getTouchReviewDisabledReason();
+    var trToggle = analysis
+      ? '<button type="button" id="video-touch-mode-toggle" class="lg-btn-ghost lg-video-bar__btn' +
+          (touchReviewMode ? ' is-active' : '') + '" data-tr-action="toggle-mode" aria-pressed="' +
+          (touchReviewMode ? 'true' : 'false') + '"' +
+          (trDisabledReason ? (' disabled title="' + esc(trDisabledReason) + '" aria-describedby="video-touch-mode-reason"') : '') +
+          '>' + (touchReviewMode ? '✕ Salir de toques' : '👆 Marcar toques') + '</button>'
+      : '';
+    var trReasonHtml = (!touchReviewMode && trDisabledReason)
+      ? '<span id="video-touch-mode-reason" class="lg-video-bar__hint">' + esc(trDisabledReason) + '</span>'
+      : '';
     var controlsHtml = '';
     if (videoActive()) {
       var paused = videoController.isPaused();
@@ -1695,15 +1774,6 @@
         ? '<button type="button" class="lg-btn-ghost lg-video-bar__btn' + (landingPanelOpen ? ' is-active' : '') +
           '" data-landing-action="toggle-panel" aria-pressed="' + (landingPanelOpen ? 'true' : 'false') + '">📍 Caída</button>'
         : '';
-      var canTr = canEnterTouchReview();
-      var trToggle =
-        '<button type="button" id="video-touch-mode-toggle" class="lg-btn-ghost lg-video-bar__btn' +
-          (touchReviewMode ? ' is-active' : '') + '" data-tr-action="toggle-mode" aria-pressed="' +
-          (touchReviewMode ? 'true' : 'false') + '"' + (canTr || touchReviewMode ? '' : ' disabled') +
-          '>' + (touchReviewMode ? '✕ Salir de toques' : '👆 Marcar toques') + '</button>';
-      var ytTrHint = (!local && videoEmbedActive() && !touchReviewMode)
-        ? '<span class="lg-video-bar__hint">Carga el video local para marcar toques con precisión de cuadro.</span>'
-        : '';
       controlsHtml =
         '<span class="lg-video-bar__group">' +
           '<button type="button" id="video-play-toggle" class="lg-btn-ghost lg-video-bar__btn" data-video-action="toggle-play" aria-label="' + (paused ? 'Reproducir video' : 'Pausar video') + '">' + (paused ? '▶' : '⏸') + '</button>' +
@@ -1713,7 +1783,9 @@
         '<span class="lg-video-bar__group" role="group" aria-label="Velocidad">' + rateBtns + '</span>' +
         landingToggle + trToggle +
         '<span id="video-time-readout" class="lg-video-bar__time" aria-live="off">' + esc(fmtClockDec2(nowVideoTime())) + '</span>' +
-        ytTrHint;
+        trReasonHtml;
+    } else {
+      controlsHtml = trToggle + trReasonHtml;
     }
     bar.innerHTML = fileHtml + controlsHtml;
   }
@@ -1891,21 +1963,66 @@
       sizeWarnHtml + hintHtml + detailHtml + errHtml;
   }
 
-  function handleLocalVideoFile(file) {
+  function probeDetachedLocalVideo(entry) {
+    if (!entry || typeof document === 'undefined' || !document.createElement) return;
+    try {
+      var v = document.createElement('video');
+      v.preload = 'metadata';
+      v.addEventListener('loadedmetadata', function () {
+        if (localVideos[entry.setIdx] !== entry) return;
+        entry.width = v.videoWidth || 0;
+        entry.height = v.videoHeight || 0;
+        entry.state = 'pending';
+        entry.errorMsg = '';
+        var st = analysis && analysis.sets[entry.setIdx];
+        if (st && entry.width > 0 && entry.height > 0) {
+          st.landingImageSize = [entry.width, entry.height];
+        }
+        renderTouchReviewGuide();
+      });
+      v.addEventListener('error', function () {
+        if (localVideos[entry.setIdx] !== entry) return;
+        entry.state = 'error';
+        entry.errorMsg = 'El video aún no carga (¿formato no compatible? usa H.264 MP4).';
+        renderTouchReviewGuide();
+      });
+      v.src = entry.url;
+    } catch (e) {}
+  }
+
+  function handleLocalVideoFile(file, targetSetIdx) {
     if (!file || !analysis) return;
-    var idx = analysis.currentSet;
+    var idx = (typeof targetSetIdx === 'number' && !isNaN(targetSetIdx) &&
+        targetSetIdx >= 0 && targetSetIdx < analysis.sets.length)
+      ? targetSetIdx : analysis.currentSet;
     revokeLocalVideo(idx);
     var url = URL.createObjectURL(file);
-    localVideos[idx] = { url: url, name: file.name || 'video', width: 0, height: 0 };
+    var entry = {
+      setIdx: idx,
+      url: url,
+      name: file.name || 'video',
+      width: 0,
+      height: 0,
+      state: idx === analysis.currentSet ? 'loading' : 'pending',
+      errorMsg: ''
+    };
+    localVideos[idx] = entry;
     landingError = '';
-    renderVideo();
-    renderVideoBar();
-    renderCapture();
-    renderLandingPanel();
+    if (idx === analysis.currentSet) {
+      renderVideo();
+      renderVideoBar();
+      renderCapture();
+      renderLandingPanel();
+      renderTouchReviewPanel();
+    } else {
+      probeDetachedLocalVideo(entry);
+    }
+    renderTouchReviewGuide();
   }
 
   function handleVideoAction(action) {
     if (action === 'pick-local') {
+      pendingLocalVideoSetIdx = null;
       var input = byId('lg-local-video-input');
       if (input) input.click();
       return;
@@ -1913,10 +2030,13 @@
     if (action === 'clear-local') {
       if (!analysis) return;
       touchReviewMode = false;
+      trTimingPromptOpen = false;
+      trTimingError = '';
       trResetTransient();
       revokeLocalVideo(analysis.currentSet);
       destroyPlayer();
       renderAnalysis();
+      renderTouchReviewGuide();
       return;
     }
     if (action === 'toggle-play') {
@@ -2216,15 +2336,48 @@
     return !trTokensEqual(r.touchReview.tokens, r.tokens || []);
   }
 
+  function setHasTimestampsFor(set) {
+    return !!(set && Array.isArray(set.rallies) && set.rallies.some(function (r) {
+      return r && r.start != null;
+    }));
+  }
+
+  function getTouchReviewDisabledReason(setIdx, allowPending) {
+    var idx = (typeof setIdx === 'number') ? setIdx : (analysis ? analysis.currentSet : 0);
+    var set = (analysis && analysis.sets[idx]) || null;
+    if (!analysis || !set) return 'Configura el partido y carga un registro primero.';
+    if (!setHasTimestampsFor(set)) return 'El set no tiene marcas @t:.';
+    var local = localVideos[idx];
+    if (!local) return 'Carga el video local de este set para marcar toques.';
+    if (local.state === 'error') {
+      return local.errorMsg || 'El video aún no carga (¿formato no compatible? usa H.264 MP4).';
+    }
+    if (allowPending && local.state === 'pending' && idx !== analysis.currentSet) {
+      return '';
+    }
+    if (idx === analysis.currentSet &&
+        (videoController.getProvider() !== 'local' || !videoController.isReady() ||
+         local.state !== 'ready')) {
+      return 'Cargando video local de este set…';
+    }
+    return '';
+  }
+
   function canEnterTouchReview() {
-    return !!(analysis && localVideoForCurrentSet() &&
-        videoController.getProvider() === 'local' && videoController.isReady() &&
-        setHasTimestamps());
+    return !getTouchReviewDisabledReason();
   }
 
   function trFindNextTimestampedIdx(set, afterIdx) {
     var rallies = (set && set.rallies) || [];
     for (var i = afterIdx + 1; i < rallies.length; i++) {
+      if (rallies[i] && rallies[i].start != null) return i;
+    }
+    return -1;
+  }
+
+  function trFindPrevTimestampedIdx(set, beforeIdx) {
+    var rallies = (set && set.rallies) || [];
+    for (var i = beforeIdx - 1; i >= 0; i--) {
       if (rallies[i] && rallies[i].start != null) return i;
     }
     return -1;
@@ -2254,6 +2407,15 @@
 
   function enterTouchReviewMode() {
     if (!canEnterTouchReview()) return;
+    var curSet = currentSet();
+    if (!setHasConfirmedTiming(curSet)) {
+      trTimingPromptOpen = true;
+      trTimingError = '';
+      renderTouchReviewPanel();
+      return;
+    }
+    trTimingPromptOpen = false;
+    trTimingError = '';
     if (gradingActive()) {
       saveCursor();
       resetSelection();
@@ -2262,7 +2424,6 @@
     touchReviewMode = true;
     trResetTransient();
     videoController.setPlaybackRate(TR_ENTRY_RATE);
-    var curSet = currentSet();
     if (gradingActive()) {
       var curR = activeRallyObject();
       if (curR && curR.start != null &&
@@ -2604,7 +2765,56 @@
     gotoRally((curSet && curSet.rallies.length) || 0);
   }
 
+  function trConfirmTiming() {
+    var curSet = currentSet();
+    if (!curSet) return;
+    var offEl = byId('tr-timing-offset');
+    var fpsEl = byId('tr-timing-fps');
+    var offRaw = offEl ? String(offEl.value || '').trim() : '0';
+    var off = offRaw === '' ? 0 : parseFloat(offRaw);
+    if (!vaIsFiniteNum(off)) {
+      trTimingError = 'Introduce un offset numérico válido en segundos.';
+      renderTouchReviewPanel();
+      return;
+    }
+    var fpsRaw = fpsEl ? String(fpsEl.value || '').trim() : '';
+    var fpsVal = null;
+    if (fpsRaw !== '') {
+      var parsedFps = parseFloat(fpsRaw);
+      if (!isPosFinite(parsedFps)) {
+        trTimingError = 'Los FPS deben ser un número positivo (o déjalo vacío).';
+        renderTouchReviewPanel();
+        return;
+      }
+      fpsVal = vaRound3(parsedFps);
+    }
+    curSet.trTiming = { t_offset_s: vaRound3(off), fps: fpsVal, confirmed: true };
+    trTimingPromptOpen = false;
+    trTimingError = '';
+    saveDraftNow();
+    renderTouchReviewGuide();
+    enterTouchReviewMode();
+  }
+
   function handleTouchReviewAction(action) {
+    if (action === 'confirm-timing') { trConfirmTiming(); return; }
+    if (action === 'cancel-timing') {
+      trTimingPromptOpen = false;
+      trTimingError = '';
+      renderTouchReviewPanel();
+      return;
+    }
+    if (action === 'edit-timing') {
+      if (setHasImportedTiming(currentSet())) return;
+      if (touchReviewMode) {
+        touchReviewMode = false;
+        trResetTransient();
+      }
+      trTimingPromptOpen = true;
+      trTimingError = '';
+      renderAnalysis();
+      return;
+    }
     if (action === 'toggle-mode') {
       if (touchReviewMode) exitTouchReviewMode();
       else enterTouchReviewMode();
@@ -2627,6 +2837,32 @@
   function renderTouchReviewPanel() {
     var host = byId('analysis-touch-review-panel');
     if (!host || !analysis) return;
+    var curSet = currentSet();
+    if (trTimingPromptOpen && !touchReviewMode) {
+      var curOff = getSetTimeOffset(curSet);
+      var curFps = getSetExplicitFps(curSet);
+      var fpsInputVal = curFps != null ? String(curFps) : String(DEFAULT_VIDEO_FPS);
+      host.hidden = false;
+      host.innerHTML =
+        '<div class="lg-tr-timing">' +
+          '<p class="lg-tr-timing__title">Sincronización del Set ' + (analysis.currentSet + 1) + '</p>' +
+          '<p class="lg-tr-timing__desc">Este set no tiene sugerencias importadas. Confirma el desfase respecto a YouTube (t_local = t_youtube + offset) y los FPS antes de marcar.</p>' +
+          '<div class="lg-tr-timing__fields">' +
+            '<label class="lg-tr-timing__field">Offset (s)' +
+              '<input type="number" id="tr-timing-offset" step="0.01" inputmode="decimal" value="' + esc(String(curOff)) + '">' +
+            '</label>' +
+            '<label class="lg-tr-timing__field">FPS (opcional, defecto 30)' +
+              '<input type="number" id="tr-timing-fps" step="0.01" min="1" inputmode="decimal" value="' + esc(fpsInputVal) + '">' +
+            '</label>' +
+          '</div>' +
+          (trTimingError ? '<p class="lg-error" role="alert" style="display:block">' + esc(trTimingError) + '</p>' : '') +
+          '<div class="lg-tr-panel__actions">' +
+            '<button type="button" id="tr-timing-confirm" class="btn-primary lg-tr-btn" data-tr-action="confirm-timing">✓ Confirmar y marcar</button>' +
+            '<button type="button" id="tr-timing-cancel" class="lg-btn-ghost lg-tr-btn" data-tr-action="cancel-timing">Cancelar</button>' +
+          '</div>' +
+        '</div>';
+      return;
+    }
     var r = activeRallyObject();
     var show = gradingActive() && (touchReviewMode || !!(r && r.touchReview));
     host.hidden = !show;
@@ -2654,11 +2890,20 @@
       ' · Extra: ' + tr.own_extra.length +
       ' · Rival: ' + tr.rival.length;
 
-    var curSet = currentSet();
-    var hasManifestOffset = !!(curSet && curSet.vaSet && vaIsFiniteNum(curSet.vaSet.t_offset_s));
-    var offsetHintHtml = (touchReviewMode && !hasManifestOffset)
-      ? '<p class="lg-tr-hint">Sin t_offset_s del manifiesto: se asume 0 s; verifica que el video local coincida con YouTube.</p>'
-      : '';
+    var offsetHintHtml = '';
+    if (touchReviewMode) {
+      var curOffsetVal = getSetTimeOffset(curSet);
+      var curFpsVal = getSetExplicitFps(curSet);
+      var timingText = 'Offset: ' + curOffsetVal + ' s · FPS: ' + (curFpsVal != null ? curFpsVal : '—') +
+        (setHasImportedTiming(curSet) ? ' (sugerencias)' : (setHasConfirmedTiming(curSet) ? ' (confirmado)' : ' (asumido)'));
+      offsetHintHtml =
+        '<div class="lg-tr-panel__head">' +
+          '<p class="lg-tr-hint">' + esc(timingText) + '</p>' +
+          (setHasImportedTiming(curSet)
+            ? ''
+            : '<button type="button" class="lg-btn-ghost lg-tr-btn" data-tr-action="edit-timing">⏱ Ajustar</button>') +
+        '</div>';
+    }
 
     var staleHtml = stale
       ? '<div class="lg-tr-stale"><span>Los tokens del rally cambiaron después de marcar. Esta revisión no se exportará.</span>' +
@@ -2805,7 +3050,7 @@
       if (!outRallies.length) return;
       outSets.push({
         set_index: si + 1,
-        fps: (set.vaSet && isPosFinite(set.vaSet.fps)) ? set.vaSet.fps : null,
+        fps: getSetExplicitFps(set),
         t_offset_s: getSetTimeOffset(set),
         rallies: outRallies
       });
@@ -2875,17 +3120,136 @@
     return null;
   }
 
-  function handleImportTouchReview(file) {
-    if (!file) return;
-    if (!session) {
-      window.alert('Primero configura el equipo y el partido en Configuración.');
-      window.location.hash = '#setup';
+  function stripPendingStem(filename) {
+    return String(filename || '')
+      .replace(/\.(touch-review|suggestions)\.json$/i, '')
+      .replace(/\.(txt|json)$/i, '')
+      .trim();
+  }
+
+  function parseMatchStemParts(stem) {
+    var m = /^(\d+)_(.+)$/.exec(String(stem || '').trim());
+    if (!m) return null;
+    return { order: m[1], opponent: titleFromSlug(m[2]) };
+  }
+
+  function inferDatasetKeyFromSets(sets) {
+    var keys = Object.keys(datasetIndex);
+    if (keys.length === 1) return keys[0];
+    if (!keys.length) return '';
+    var nums = {};
+    (sets || []).forEach(function (s) {
+      (s.rallies || []).forEach(function (r) {
+        (r.tokens || []).forEach(function (tok) {
+          var m = RE_PLAY.exec(tok);
+          if (m && m[1]) nums[m[1]] = true;
+        });
+      });
+    });
+    var numList = Object.keys(nums);
+    if (!numList.length) return '';
+    var matches = keys.filter(function (k) {
+      var roster = (datasetIndex[k] && datasetIndex[k].roster) || {};
+      return numList.every(function (n) { return !!roster[n]; });
+    });
+    return matches.length === 1 ? matches[0] : '';
+  }
+
+  function prefillDraftFromLog(filename, text) {
+    if (!draft) draft = newDraft();
+    var sets = parseLogToSets(text);
+    if (!draft.datasetKey) draft.datasetKey = inferDatasetKeyFromSets(sets);
+    var parts = parseMatchStemParts(stripPendingStem(filename));
+    if (parts) {
+      draft.order = parts.order;
+      draft.opponent = parts.opponent;
+    }
+    var dm = /^@date:\s*(\d{4}-\d{2}-\d{2})\s*$/im.exec(String(text || ''));
+    if (dm) draft.date = normalizeDate(dm[1]);
+    if (sets.length) {
+      draft.sets = sets.map(function (s) {
+        var finalScore = (s.score || '-').split('-');
+        var initScore = (s.start_score || '-').split('-');
+        return {
+          v: finalScore[0] || '',
+          r: finalScore[1] || '',
+          sv: initScore[0] || '',
+          sr: initScore[1] || '',
+          video: s.video_url || ''
+        };
+      });
+    }
+    draft.updatedAt = Date.now();
+  }
+
+  function prefillDraftFromJsonSidecar(filename, data) {
+    if (!draft) draft = newDraft();
+    if (data && typeof data.dataset === 'string' && datasetIndex[data.dataset]) {
+      draft.datasetKey = data.dataset;
+    }
+    var stem = (data && typeof data.match_file === 'string' && data.match_file)
+      ? data.match_file
+      : stripPendingStem(filename);
+    var parts = parseMatchStemParts(stem);
+    if (parts) {
+      draft.order = parts.order;
+      draft.opponent = parts.opponent;
+    }
+    draft.updatedAt = Date.now();
+  }
+
+  function queuePendingImport(kind, file, text, meta) {
+    pendingImport = {
+      kind: kind,
+      filename: file.name || kind,
+      matchStem: (meta && meta.matchStem) || stripPendingStem(file.name),
+      dataset: (meta && meta.dataset) || '',
+      text: text
+    };
+    pendingImportMismatch = false;
+    if (!draft) draft = newDraft();
+    draft.pendingImport = pendingImport;
+    draftToForm();
+    saveDraftNow();
+    renderSetupPendingBanner();
+    window.location.hash = '#setup';
+  }
+
+  function renderSetupPendingBanner() {
+    var host = byId('setup-pending-import');
+    if (!host) return;
+    if (!pendingImport) {
+      host.hidden = true;
+      host.innerHTML = '';
+      host.className = 'lg-notice lg-pending-import';
       return;
     }
-    var reader = new FileReader();
-    reader.onload = function () {
+    host.hidden = false;
+    if (pendingImportMismatch) {
+      var cfgLabel = (draft && draft.order ? draft.order + '_' : '') + (draft ? (draft.opponent || '') : '');
+      host.className = 'lg-notice lg-pending-import lg-pending-import--warn';
+      host.innerHTML =
+        '<p class="lg-pending-import__text">Aviso: el archivo pendiente (' + esc(pendingImport.filename) +
+          ') no coincide con el partido configurado (' + esc(cfgLabel || '—') +
+          '). ¿Aplicarlo de todos modos?</p>' +
+        '<div class="lg-pending-import__actions">' +
+          '<button type="button" class="btn-primary lg-tr-btn" data-pending-action="apply-force">Aplicar de todos modos</button>' +
+          '<button type="button" class="lg-btn-ghost lg-tr-btn" data-pending-action="discard-continue">Descartar y continuar</button>' +
+        '</div>';
+      return;
+    }
+    host.className = 'lg-notice lg-pending-import';
+    host.innerHTML =
+      '<p class="lg-pending-import__text">Archivo pendiente: <strong>' + esc(pendingImport.filename) +
+        '</strong>. Confirma Configuración y pulsa «Comenzar análisis» para cargarlo automáticamente.</p>' +
+      '<div class="lg-pending-import__actions">' +
+        '<button type="button" class="lg-btn-ghost lg-tr-btn" data-pending-action="clear">✕ Descartar archivo</button>' +
+      '</div>';
+  }
+
+  function applyImportedTouchReviewText(text) {
       var data;
-      try { data = JSON.parse(String(reader.result || '')); }
+      try { data = JSON.parse(String(text || '')); }
       catch (err) { showVaError('El archivo touch-review.json no es JSON válido.'); return; }
       if (!data || typeof data !== 'object' || Array.isArray(data)) {
         showVaError('El archivo touch-review.json debe ser un objeto JSON.');
@@ -3074,11 +3438,132 @@
       saveDraftNow();
       renderAnalysis();
       vaRenderReview();
+  }
+
+  function handleImportTouchReview(file) {
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+      var text = String(reader.result || '');
+      if (!session) {
+        var parsed = null;
+        try { parsed = JSON.parse(text); } catch (e) {}
+        prefillDraftFromJsonSidecar(file.name, parsed);
+        queuePendingImport('touch-review', file, text, {
+          matchStem: (parsed && typeof parsed.match_file === 'string') ? parsed.match_file : stripPendingStem(file.name),
+          dataset: (parsed && typeof parsed.dataset === 'string') ? parsed.dataset : ''
+        });
+        return;
+      }
+      applyImportedTouchReviewText(text);
     };
     reader.readAsText(file);
   }
 
+  function renderTouchReviewGuide() {
+    var host = byId('review-tr-guide');
+    if (!host) return;
+    if (!analysis || !Array.isArray(analysis.sets)) {
+      host.hidden = true;
+      host.innerHTML = '';
+      return;
+    }
+    host.hidden = false;
+    var totalTs = 0;
+    analysis.sets.forEach(function (s) {
+      (s.rallies || []).forEach(function (r) { if (r && r.start != null) totalTs += 1; });
+    });
+    var logOk = totalTs > 0;
+    var logStatus = logOk
+      ? ('✓ Registro cargado (' + analysis.sets.length + ' set(s), ' + totalTs + ' rally(s) con @t:)')
+      : '○ Falta un registro con marcas @t:';
+
+    var setVideoRows = analysis.sets.map(function (s, si) {
+      var local = localVideos[si];
+      var tsCount = 0;
+      (s.rallies || []).forEach(function (r) { if (r && r.start != null) tsCount += 1; });
+      var vCls = 'lg-tr-guide__status';
+      var vLabel = '○ Sin video local';
+      if (local) {
+        if (local.state === 'error') {
+          vCls += ' lg-tr-guide__status--err';
+          vLabel = '⚠ Error de formato (usa H.264 MP4)';
+        } else if (local.state === 'loading') {
+          vCls += ' lg-tr-guide__status--warn';
+          vLabel = '⏳ Cargando: ' + local.name;
+        } else {
+          vCls += ' lg-tr-guide__status--ok';
+          vLabel = '✓ ' + local.name;
+        }
+      }
+      var tsNote = tsCount ? (tsCount + ' @t:') : 'sin @t:';
+      return '<div class="lg-tr-guide__set-row">' +
+        '<span class="' + vCls + '">Set ' + (si + 1) + ' (' + esc(tsNote) + '): ' + esc(vLabel) + '</span>' +
+        '<div class="lg-tr-guide__actions">' +
+          '<button type="button" class="lg-btn-ghost lg-tr-btn" data-guide-pick-video="' + si + '">' +
+            (local ? 'Cambiar' : ('🎬 Video Set ' + (si + 1))) + '</button>' +
+          (local
+            ? '<button type="button" class="lg-btn-ghost lg-tr-btn" data-guide-clear-video="' + si + '" aria-label="Quitar video del Set ' + (si + 1) + '">✕</button>'
+            : '') +
+        '</div>' +
+      '</div>';
+    }).join('');
+
+    var setTimingRows = analysis.sets.map(function (s, si) {
+      var hasImp = setHasImportedTiming(s);
+      var hasConf = setHasConfirmedTiming(s);
+      var off = getSetTimeOffset(s);
+      var fps = getSetExplicitFps(s);
+      var tCls = 'lg-tr-guide__status';
+      var tText;
+      if (hasImp) {
+        tCls += ' lg-tr-guide__status--ok';
+        tText = '✓ sugerencias (' + off + ' s, ' + (fps != null ? fps + ' fps' : 'fps —') + ')';
+      } else if (hasConf) {
+        tCls += ' lg-tr-guide__status--ok';
+        tText = '✓ confirmado (' + off + ' s, ' + (fps != null ? fps + ' fps' : 'fps —') + ')';
+      } else {
+        tCls += ' lg-tr-guide__status--warn';
+        tText = '○ pendiente (defecto 0 s, 30 fps)';
+      }
+      var launchReason = getTouchReviewDisabledReason(si, true);
+      return '<div class="lg-tr-guide__set-row">' +
+        '<span class="' + tCls + '">Set ' + (si + 1) + ': ' + esc(tText) + '</span>' +
+        '<div class="lg-tr-guide__actions">' +
+          (hasImp ? '' : ('<button type="button" class="lg-btn-ghost lg-tr-btn" data-guide-timing="' + si + '">⏱ Offset/FPS</button>')) +
+          '<button type="button" class="btn-primary lg-tr-btn" data-guide-start-tr="' + si + '"' +
+            (launchReason ? (' disabled title="' + esc(launchReason) + '"') : '') + '>👆 Marcar Set ' + (si + 1) + '</button>' +
+        '</div>' +
+        (launchReason ? ('<p class="lg-tr-guide__reason">' + esc(launchReason) + '</p>') : '') +
+      '</div>';
+    }).join('');
+
+    host.innerHTML =
+      '<h2 id="review-tr-guide-title" class="lg-panel__title">Guía para marcar toques</h2>' +
+      '<p class="lg-tr-guide__note">Los archivos de video local se cargan por set (un archivo distinto para cada set).</p>' +
+      '<ul class="lg-tr-guide__list">' +
+        '<li class="lg-tr-guide__item">' +
+          '<div class="lg-tr-guide__row">' +
+            '<span class="lg-tr-guide__status ' + (logOk ? 'lg-tr-guide__status--ok' : 'lg-tr-guide__status--warn') + '">' + esc(logStatus) + '</span>' +
+            (logOk ? '' : '<button type="button" class="lg-btn-ghost lg-tr-btn" data-guide-action="import-log">📄 Importar .txt</button>') +
+          '</div>' +
+        '</li>' +
+        '<li class="lg-tr-guide__item">' +
+          '<span class="lg-tr-guide__status">2 · Video local por set</span>' +
+          '<div class="lg-tr-guide__sets">' + setVideoRows + '</div>' +
+        '</li>' +
+        '<li class="lg-tr-guide__item">' +
+          '<div class="lg-tr-guide__row">' +
+            '<span class="lg-tr-guide__status">3 · Offset y FPS por set</span>' +
+            '<button type="button" class="lg-btn-ghost lg-tr-btn" data-guide-action="import-suggestions">🤖 Importar sugerencias</button>' +
+          '</div>' +
+          '<div class="lg-tr-guide__sets">' + setTimingRows + '</div>' +
+        '</li>' +
+      '</ul>';
+  }
+
   function renderTouchReviewSummary() {
+    renderTouchReviewGuide();
     var summaryEl = byId('review-tr-summary');
     var btn = byId('review-export-touch-review');
     var stats = trCollectStats();
@@ -3973,18 +4458,10 @@
     vaRenderReview();
   }
 
-  function handleImportSuggestions(file) {
-    if (!file) return;
-    if (!session) {
-      window.alert('Primero configura el equipo y el partido en Configuración.');
-      window.location.hash = '#setup';
-      return;
-    }
-    var reader = new FileReader();
-    reader.onload = function () {
+  function applyImportedSuggestionsText(text) {
       var data;
       try {
-        data = JSON.parse(String(reader.result || ''));
+        data = JSON.parse(String(text || ''));
       } catch (err) {
         showVaError('El archivo de sugerencias no es JSON válido.');
         return;
@@ -4134,6 +4611,24 @@
         renderAnalysis();
       }
       vaRenderReview();
+  }
+
+  function handleImportSuggestions(file) {
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+      var text = String(reader.result || '');
+      if (!session) {
+        var parsed = null;
+        try { parsed = JSON.parse(text); } catch (e) {}
+        prefillDraftFromJsonSidecar(file.name, parsed);
+        queuePendingImport('suggestions', file, text, {
+          matchStem: (parsed && typeof parsed.match_file === 'string') ? parsed.match_file : stripPendingStem(file.name),
+          dataset: (parsed && typeof parsed.dataset === 'string') ? parsed.dataset : ''
+        });
+        return;
+      }
+      applyImportedSuggestionsText(text);
     };
     reader.readAsText(file);
   }
@@ -4398,26 +4893,20 @@
     return sets;
   }
 
-  function handleImportFile(file) {
-    if (!file) return;
-    if (!session) {
-      window.alert('Primero configura el equipo y el partido en Configuración.');
-      window.location.hash = '#setup';
-      return;
-    }
-    var reader = new FileReader();
-    reader.onload = function () {
+  function applyImportedLogText(text) {
       ensureAnalysis();
-      var text = String(reader.result || '');
-      analysis.sets = parseLogToSets(text);
+      var body = String(text || '');
+      analysis.sets = parseLogToSets(body);
       if (!analysis.sets.length) analysis.sets = newAnalysis(session).sets;
-      var dm = /^@date:\s*(\d{4}-\d{2}-\d{2})\s*$/im.exec(text);
+      var dm = /^@date:\s*(\d{4}-\d{2}-\d{2})\s*$/im.exec(body);
       analysis.date = dm ? normalizeDate(dm[1]) : null;
       analysis.currentSet = 0;
       analysis.entry = emptyEntry();
       analysis.cursor = -1;
       analysis.vaMeta = null;
       touchReviewMode = false;
+      trTimingPromptOpen = false;
+      trTimingError = '';
       revokeAllLocalVideos();
       vaResetTransient();
       resetLandingTransient();
@@ -4440,6 +4929,22 @@
       window.location.hash = '#analysis';
       // A file carrying pre-marked segments drops straight into grading at rally 1.
       if (setHasTimestamps()) startReplay();
+  }
+
+  function handleImportFile(file) {
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+      var text = String(reader.result || '');
+      if (!session) {
+        prefillDraftFromLog(file.name, text);
+        queuePendingImport('log', file, text, {
+          matchStem: stripPendingStem(file.name),
+          dataset: draft ? (draft.datasetKey || '') : ''
+        });
+        return;
+      }
+      applyImportedLogText(text);
     };
     reader.readAsText(file);
   }
@@ -4640,6 +5145,7 @@
     byId('setup-date').value = draft.date || '';
     updateManualVisibility(draft.datasetKey);
     renderSets();
+    renderSetupPendingBanner();
     refresh();
   }
 
@@ -4777,6 +5283,8 @@
       draft = normalizeDraft(found);
       session = draft.session || null;
       analysis = draft.analysis || null;
+      pendingImport = draft.pendingImport || null;
+      pendingImportMismatch = false;
       draftToForm();
       window.location.hash = '#setup';
     }).catch(noop);
@@ -4808,10 +5316,32 @@
     if (setupScreen) {
       var onChange = function (e) {
         if (e.target && e.target.id === 'setup-dataset') onDatasetPicked();
+        pendingImportMismatch = false;
+        renderSetupPendingBanner();
         refresh();
       };
       setupScreen.addEventListener('input', onChange);
       setupScreen.addEventListener('change', onChange);
+    }
+
+    var pendingBanner = byId('setup-pending-import');
+    if (pendingBanner) {
+      pendingBanner.addEventListener('click', function (e) {
+        var btn = e.target.closest ? e.target.closest('[data-pending-action]') : null;
+        if (!btn) return;
+        var act = btn.getAttribute('data-pending-action');
+        if (act === 'clear') {
+          pendingImport = null;
+          pendingImportMismatch = false;
+          if (draft) delete draft.pendingImport;
+          saveDraftNow();
+          renderSetupPendingBanner();
+        } else if (act === 'apply-force') {
+          completeSetup('apply-force');
+        } else if (act === 'discard-continue') {
+          completeSetup('discard-continue');
+        }
+      });
     }
 
     var addBtn = byId('setup-add-set');
@@ -4844,28 +5374,56 @@
         draft = newDraft();
         session = null;
         analysis = null;
+        pendingImport = null;
+        pendingImportMismatch = false;
         draftToForm();
         saveDraftNow();
       });
     }
 
+    function completeSetup(pendingMode) {
+      formToDraft();
+      var v = computeValidity(draft);
+      if (!v.ok) { refresh(); return; }
+      var nextSession = buildSession(draft, v);
+      if (pendingImport && !pendingMode) {
+        var cfgStem = stripPendingStem(nextSession.filename || '');
+        var cfgDs = (nextSession.team_slug && nextSession.tournament_slug)
+          ? (nextSession.team_slug + '/' + nextSession.tournament_slug) : '';
+        var stemDiff = !!(pendingImport.matchStem && cfgStem &&
+          pendingImport.matchStem.toLowerCase() !== cfgStem.toLowerCase());
+        var dsDiff = !!(pendingImport.dataset && cfgDs && pendingImport.dataset !== cfgDs);
+        if (stemDiff || dsDiff) {
+          pendingImportMismatch = true;
+          renderSetupPendingBanner();
+          return;
+        }
+      }
+      session = nextSession;
+      window.RegistroSession = session;    // handoff for Analysis (Brief 3)
+      draft.session = session;
+      ensureAnalysis();
+      syncAnalysisMeta(session);
+      draft.analysis = analysis;
+      var toApply = (pendingMode === 'discard-continue') ? null : pendingImport;
+      pendingImport = null;
+      pendingImportMismatch = false;
+      delete draft.pendingImport;
+      renderSetupPendingBanner();
+      saveDraftNow();
+      renderDrafts();
+      renderAnalysis();
+      window.location.hash = '#analysis';
+      if (toApply) {
+        if (toApply.kind === 'log') applyImportedLogText(toApply.text);
+        else if (toApply.kind === 'suggestions') applyImportedSuggestionsText(toApply.text);
+        else if (toApply.kind === 'touch-review') applyImportedTouchReviewText(toApply.text);
+      }
+    }
+
     var startBtn = byId('setup-start');
     if (startBtn) {
-      startBtn.addEventListener('click', function () {
-        formToDraft();
-        var v = computeValidity(draft);
-        if (!v.ok) { refresh(); return; }
-        session = buildSession(draft, v);
-        window.RegistroSession = session;    // handoff for Analysis (Brief 3)
-        draft.session = session;
-        ensureAnalysis();
-        syncAnalysisMeta(session);
-        draft.analysis = analysis;
-        saveDraftNow();
-        renderDrafts();
-        renderAnalysis();
-        window.location.hash = '#analysis';
-      });
+      startBtn.addEventListener('click', function () { completeSetup(null); });
     }
 
     var newBtn = byId('home-new');
@@ -4874,9 +5432,76 @@
         draft = newDraft();
         session = null;
         analysis = null;
+        pendingImport = null;
+        pendingImportMismatch = false;
         draftToForm();
         saveDraftNow();
         // the anchor's href="#setup" performs the navigation
+      });
+    }
+
+    var trGuide = byId('review-tr-guide');
+    if (trGuide) {
+      trGuide.addEventListener('click', function (e) {
+        var btn = e.target.closest ? e.target.closest('button') : null;
+        if (!btn) return;
+        var gAct = btn.getAttribute('data-guide-action');
+        if (gAct === 'import-log') {
+          var logIn = byId('lg-import-file');
+          if (logIn) logIn.click();
+          return;
+        }
+        if (gAct === 'import-suggestions') {
+          var sgIn = byId('lg-import-suggestions');
+          if (sgIn) sgIn.click();
+          return;
+        }
+        var pickIdx = btn.getAttribute('data-guide-pick-video');
+        if (pickIdx != null) {
+          pendingLocalVideoSetIdx = parseInt(pickIdx, 10);
+          var vidIn = byId('lg-local-video-input');
+          if (vidIn) vidIn.click();
+          return;
+        }
+        var clrIdx = btn.getAttribute('data-guide-clear-video');
+        if (clrIdx != null) {
+          var ci = parseInt(clrIdx, 10);
+          if (!isNaN(ci)) {
+            revokeLocalVideo(ci);
+            if (analysis && ci === analysis.currentSet) {
+              touchReviewMode = false;
+              trTimingPromptOpen = false;
+              trTimingError = '';
+              trResetTransient();
+              destroyPlayer();
+            }
+            renderReview();
+            renderAnalysis();
+          }
+          return;
+        }
+        var timIdx = btn.getAttribute('data-guide-timing');
+        if (timIdx != null) {
+          var ti = parseInt(timIdx, 10);
+          if (analysis && !isNaN(ti) && ti >= 0 && ti < analysis.sets.length) {
+            if (analysis.currentSet !== ti) switchSet(ti);
+            trTimingPromptOpen = true;
+            trTimingError = '';
+            window.location.hash = '#analysis';
+            renderTouchReviewPanel();
+          }
+          return;
+        }
+        var startIdx = btn.getAttribute('data-guide-start-tr');
+        if (startIdx != null) {
+          var si = parseInt(startIdx, 10);
+          if (analysis && !isNaN(si) && si >= 0 && si < analysis.sets.length) {
+            if (analysis.currentSet !== si) switchSet(si);
+            window.location.hash = '#analysis';
+            if (canEnterTouchReview()) enterTouchReviewMode();
+            else renderAnalysis();
+          }
+        }
       });
     }
 
@@ -4915,8 +5540,10 @@
     if (localVideoIn) {
       localVideoIn.addEventListener('change', function () {
         var vf = localVideoIn.files && localVideoIn.files[0];
+        var targetIdx = pendingLocalVideoSetIdx;
+        pendingLocalVideoSetIdx = null;
         localVideoIn.value = '';
-        handleLocalVideoFile(vf);
+        handleLocalVideoFile(vf, targetIdx);
       });
     }
     var importFile = byId('lg-import-file');
@@ -4973,6 +5600,8 @@
         draft = normalizeDraft(list[0]);
         session = draft.session || null;
         analysis = draft.analysis || null;
+        pendingImport = draft.pendingImport || null;
+        pendingImportMismatch = false;
       } else {
         draft = newDraft();
       }
