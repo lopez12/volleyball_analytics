@@ -831,6 +831,12 @@ window.addEventListener('load', function () {
             .replace('src="watch.html"', 'src="logger/index.html?guided=1"'),
             encoding='utf-8',
         )
+        (root / 'logger-prefill-mobile.html').write_text(
+            (root / 'mobile.html')
+            .read_text(encoding='utf-8')
+            .replace('src="watch.html"', 'src="logger/index.html?prefill=1"'),
+            encoding='utf-8',
+        )
         (root / 'layout-matrix.html').write_text(
             """<!DOCTYPE html><html><meta charset="utf-8"><title>Responsive matrix</title>
 <body><p id="browser-smoke-result">RUNNING</p><pre id="measurements"></pre>
@@ -1251,6 +1257,13 @@ next();
                     '<p id="browser-smoke-result">PASS</p>',
                 ),
                 ('logger-guided-mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                ('logger/index.html?prefill=1', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                (
+                    'logger/index.html?prefill=1&theme=dark',
+                    1440,
+                    '<p id="browser-smoke-result">PASS</p>',
+                ),
+                ('logger-prefill-mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
                 ('layout-matrix.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
             ):
                 url = f'http://127.0.0.1:{server.server_port}/{path}'
@@ -1272,7 +1285,7 @@ next();
                             if path == 'chart-test.html'
                             else (
                                 '--virtual-time-budget=15000'
-                                if ('touchreview' in path or 'guided' in path)
+                                if ('touchreview' in path or 'guided' in path or 'prefill' in path)
                                 else '--virtual-time-budget=5000'
                             )
                         ),
@@ -1540,6 +1553,74 @@ next();
                     gr15 = [it for it in g_issues if it[2] == 'R15']
                     assert not gr15, f'Unexpected R15 warnings on guided export: {gr15}'
                     print('PASS: guided setup JS -> Python R15 validation round-trip.')
+                if path == 'logger/index.html?prefill=1':
+                    import html as _html
+
+                    import analytics as _analytics
+                    import validate_logs as _vl
+
+                    p1_match = re.search(
+                        r'<pre id="prefill-v1-baseline-json">(.*?)</pre>',
+                        result.stdout,
+                        re.S,
+                    )
+                    p2_match = re.search(
+                        r'<pre id="prefill-touch-review-export-json">(.*?)</pre>',
+                        result.stdout,
+                        re.S,
+                    )
+                    if not p1_match or not p2_match:
+                        raise SystemExit('Prefill logger test did not dump v1/v2 JSON exports.')
+                    p1_text = _html.unescape(p1_match.group(1))
+                    p2_text = _html.unescape(p2_match.group(1))
+                    p1_doc = json.loads(p1_text)
+                    p2_doc = json.loads(p2_text)
+                    assert p1_doc['schema_version'] == 1, p1_doc
+                    assert p2_doc['schema_version'] == 2, p2_doc
+                    assert p2_doc['match_file'] == '04_cuervas', p2_doc
+                    pr1 = next(r for r in p2_doc['sets'][0]['rallies'] if r['rally_index'] == 1)
+                    assert pr1['own'][0] == {'t': 11, 'source': 'prefill', 'contact_id': 1}, pr1
+                    assert pr1['own'][1] == {'t': 13}, pr1
+                    assert pr1['own'][2] == {
+                        't': 14.18,
+                        'source': 'prefill_adjusted',
+                        'contact_id': 3,
+                    }, pr1
+                    assert pr1['rival'] == [
+                        {'t': 12.15, 'source': 'prefill_adjusted', 'contact_id': 2}
+                    ], pr1
+                    p_ds = root / 'prefill_ds'
+                    (p_ds / 'matches').mkdir(parents=True)
+                    (p_ds / 'video').mkdir(parents=True)
+                    p_txt = p_ds / 'matches' / '04_cuervas.txt'
+                    p_txt.write_text(
+                        '@date: 2026-12-01\n'
+                        '@set: 25-20\n@youtube: https://youtu.be/abcdefghijk\n'
+                        '7S+ 12E# 5A# @won @t:10-20\n'
+                        '7R+ 12E+ 5A- @lost @t:25-35\n'
+                        '7S+ @won @t:40-48\n'
+                        '---\n'
+                        '@set: 20-25\n'
+                        '7R+ @lost @t:10-15\n',
+                        encoding='utf-8',
+                    )
+                    p_sidecar = p_ds / 'video' / '04_cuervas.touch-review.json'
+                    p_sidecar.write_text(p1_text, encoding='utf-8')
+                    p1_r15 = [
+                        it
+                        for it in _vl.validate_file(p_txt, {'5', '7', '12'})
+                        if it[2] == 'R15'
+                    ]
+                    assert not p1_r15, f'Unexpected R15 warnings on prefill v1 baseline: {p1_r15}'
+                    if 2 in getattr(_analytics, 'TOUCH_REVIEW_SUPPORTED_SCHEMA_VERSIONS', (1,)):
+                        p_sidecar.write_text(p2_text, encoding='utf-8')
+                        p2_r15 = [
+                            it
+                            for it in _vl.validate_file(p_txt, {'5', '7', '12'})
+                            if it[2] == 'R15'
+                        ]
+                        assert not p2_r15, f'Unexpected R15 warnings on prefill v2 export: {p2_r15}'
+                    print('PASS: prefill JS -> Python R15 validation round-trip.')
                 if path == 'layout-matrix.html':
                     print('PASS: responsive matrix, 170 view/viewport/theme combinations.')
                 actual = re.search(r'data-test-viewport="(\d+)"', result.stdout)

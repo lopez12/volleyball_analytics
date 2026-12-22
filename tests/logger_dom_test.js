@@ -1466,10 +1466,415 @@
         sessionStorage.setItem('logger-guided-phase', 'reload');
         location.reload();
     }
+    async function runPrefillTests(query) {
+        var logTxt = '@date: 2026-12-01\n' +
+            '@set: 25-20\n@youtube: https://youtu.be/abcdefghijk\n' +
+            '7S+ 12E# 5A# @won @t:10-20\n' +
+            '7R+ 12E+ 5A- @lost @t:25-35\n' +
+            '7S+ @won @t:40-48\n' +
+            '---\n' +
+            '@set: 20-25\n' +
+            '7R+ @lost @t:10-15\n';
+        var baseTrV1 = {
+            kind: 'va-touch-review',
+            schema_version: 1,
+            dataset: 'test/test',
+            match_file: '04_cuervas',
+            sets: [{
+                set_index: 1,
+                fps: 29.97,
+                t_offset_s: 1.5,
+                rallies: [{
+                    rally_index: 3,
+                    tokens: ['7S+'],
+                    status: 'complete',
+                    own: [{ t: 41.5 }],
+                    own_extra: [],
+                    rival: [],
+                    note: null
+                }]
+            }]
+        };
+        var prefillDoc = {
+            kind: 'va-touch-prefill',
+            schema_version: 1,
+            dataset: 'test/test',
+            match_file: '04_cuervas',
+            generator: { aligner: 'log_align', aligner_version: '0.2.0', config_sha: 'sha256:test' },
+            sets: [
+                {
+                    set_index: 1,
+                    t_offset_s: 1.5,
+                    rallies: [
+                        {
+                            rally_index: 1,
+                            tokens: ['7S+', '12E#', '5A#'],
+                            own: [
+                                { t: 11.0, contact_id: 1, confidence: 0.85 },
+                                null,
+                                { t: 14.0, contact_id: 3, confidence: 0.40 }
+                            ],
+                            rival: [
+                                { t: 12.0, contact_id: 2, confidence: 0.75 },
+                                { t: 15.2, contact_id: 5, confidence: 0.35 }
+                            ],
+                            unassigned: [{ t: 16.5, contact_id: 9 }]
+                        },
+                        {
+                            rally_index: 2,
+                            tokens: ['7R+', '99A-'],
+                            own: [
+                                { t: 26.0, contact_id: 10, confidence: 0.9 },
+                                { t: 28.0, contact_id: 11, confidence: 0.9 }
+                            ],
+                            rival: [],
+                            unassigned: []
+                        },
+                        {
+                            rally_index: 3,
+                            tokens: ['7S+'],
+                            own: [{ t: 43.0, contact_id: 12, confidence: 0.95 }],
+                            rival: [],
+                            unassigned: []
+                        }
+                    ]
+                },
+                {
+                    set_index: 2,
+                    t_offset_s: 5.0,
+                    rallies: [{
+                        rally_index: 1,
+                        tokens: ['7R+'],
+                        own: [{ t: 11.0, contact_id: 20, confidence: 0.9 }],
+                        rival: [],
+                        unassigned: []
+                    }]
+                }
+            ]
+        };
+        function checkNoOverflowAndTargets(selector) {
+            assert(document.documentElement.scrollWidth <= window.innerWidth + 1,
+                'Prefill view overflows viewport: ' + document.documentElement.scrollWidth + ' > ' + window.innerWidth);
+            document.querySelectorAll(selector).forEach(function (b) {
+                if (b.hidden || b.offsetParent === null) return;
+                var rect = b.getBoundingClientRect();
+                assert(rect.width >= 43.5 && rect.height >= 43.5,
+                    'Button below 44x44: ' + b.textContent.trim() + ' ' + rect.width + 'x' + rect.height);
+            });
+        }
+        function stubLocal(name, w, h, dur) {
+            var dt = new DataTransfer();
+            dt.items.add(new File([''], name, {type: 'video/mp4'}));
+            el('lg-local-video-input').files = dt.files;
+            el('lg-local-video-input').dispatchEvent(new Event('change'));
+            return waitFor(function () { return !!el('lg-local-video'); }, 'local video ' + name).then(function () {
+                var v = el('lg-local-video');
+                var cur = 0, paused = true;
+                Object.defineProperty(v, 'videoWidth', {configurable: true, get: function () { return w; }});
+                Object.defineProperty(v, 'videoHeight', {configurable: true, get: function () { return h; }});
+                Object.defineProperty(v, 'duration', {configurable: true, get: function () { return dur; }});
+                Object.defineProperty(v, 'paused', {configurable: true, get: function () { return paused; }});
+                Object.defineProperty(v, 'currentTime', {
+                    configurable: true,
+                    get: function () { return cur; },
+                    set: function (val) { cur = val; }
+                });
+                v.play = function () { paused = false; v.dispatchEvent(new Event('play')); return Promise.resolve(); };
+                v.pause = function () { paused = true; v.dispatchEvent(new Event('pause')); };
+                v.addEventListener('error', function (ev) {
+                    ev.stopImmediatePropagation();
+                }, true);
+                v.dispatchEvent(new Event('loadedmetadata'));
+                return {
+                    setTime: function (val) { cur = val; v.dispatchEvent(new Event('timeupdate')); },
+                    isPaused: function () { return paused; },
+                    rawTime: function () { return cur; }
+                };
+            });
+        }
+        function captureDownload(btnId) {
+            var captured = '';
+            var origCreate = URL.createObjectURL;
+            var origClick = HTMLAnchorElement.prototype.click;
+            URL.createObjectURL = function (blob) {
+                blob.text().then(function (txt) { captured = txt; });
+                return 'blob:prefill-test';
+            };
+            HTMLAnchorElement.prototype.click = function () {};
+            el(btnId).click();
+            return waitFor(function () { return !!captured; }, 'export ' + btnId).then(function () {
+                URL.createObjectURL = origCreate;
+                HTMLAnchorElement.prototype.click = origClick;
+                return captured;
+            });
+        }
+
+        if (sessionStorage.getItem('logger-prefill-phase') === 'reload') {
+            sessionStorage.removeItem('logger-prefill-phase');
+            await waitFor(function () {
+                return !!document.querySelector('#lg-drafts .lg-draft__open');
+            }, 'prefill draft listed');
+            document.querySelector('#lg-drafts .lg-draft__open').click();
+            await waitFor(function () { return location.hash === '#setup' && !el('setup-start').disabled; }, 'prefill draft loaded');
+            el('setup-start').click();
+            await waitFor(function () { return location.hash === '#analysis'; }, 'prefill analysis loaded');
+            location.hash = '#review';
+            window.dispatchEvent(new Event('hashchange'));
+            await waitFor(function () { return !el('review-export-touch-review').hidden; }, 'prefill review export visible');
+            var exportedV2 = await captureDownload('review-export-touch-review');
+            var v2Doc = JSON.parse(exportedV2);
+            assert(v2Doc.schema_version === 2, 'Expected schema_version 2, got ' + v2Doc.schema_version);
+            assert(v2Doc.match_file === '04_cuervas', 'Expected 04_cuervas, got ' + v2Doc.match_file);
+            var r1 = v2Doc.sets[0].rallies.filter(function (x) { return x.rally_index === 1; })[0];
+            var r3 = v2Doc.sets[0].rallies.filter(function (x) { return x.rally_index === 3; })[0];
+            assert(r1 && r1.status === 'complete', 'Rally 1 should be complete');
+            assert(JSON.stringify(r1.own[0]) === JSON.stringify({ t: 11, source: 'prefill', contact_id: 1 }),
+                'own[0] mismatch: ' + JSON.stringify(r1.own[0]));
+            assert(JSON.stringify(r1.own[1]) === JSON.stringify({ t: 13 }),
+                'own[1] should be plain human: ' + JSON.stringify(r1.own[1]));
+            assert(JSON.stringify(r1.own[2]) === JSON.stringify({ t: 14.18, source: 'prefill_adjusted', contact_id: 3 }),
+                'own[2] mismatch: ' + JSON.stringify(r1.own[2]));
+            assert(JSON.stringify(r1.rival) === JSON.stringify([{ t: 12.15, source: 'prefill_adjusted', contact_id: 2 }]),
+                'rival mismatch (rejected proposal must be absent): ' + JSON.stringify(r1.rival));
+            assert(r3 && JSON.stringify(r3.own[0]) === JSON.stringify({ t: 41.5 }),
+                'Human mark on Rally 3 must remain untouched: ' + JSON.stringify(r3));
+            assert(el('review-log').textContent === sessionStorage.getItem('logger-prefill-txt'),
+                'Prefill flow mutated exported .txt log');
+
+            // Re-import the v2 export and confirm round-trip preserves source/contact_id byte-identically.
+            var reDt = new DataTransfer();
+            reDt.items.add(new File([exportedV2], '04_cuervas.touch-review.json', {type: 'application/json'}));
+            el('lg-import-touch-review').files = reDt.files;
+            el('lg-import-touch-review').dispatchEvent(new Event('change'));
+            await waitFor(function () {
+                return el('analysis-va-banner').textContent.includes('Se importaron 2 rally(s)');
+            }, 'v2 touch-review re-imported');
+            location.hash = '#review';
+            window.dispatchEvent(new Event('hashchange'));
+            var exportedV2Again = await captureDownload('review-export-touch-review');
+            assert(exportedV2Again === exportedV2, 'v2 round-trip export differed');
+
+            var preV1 = document.createElement('pre');
+            preV1.id = 'prefill-v1-baseline-json';
+            preV1.textContent = sessionStorage.getItem('logger-prefill-v1') || '';
+            document.body.appendChild(preV1);
+            var preV2 = document.createElement('pre');
+            preV2.id = 'prefill-touch-review-export-json';
+            preV2.textContent = exportedV2;
+            document.body.appendChild(preV2);
+            finish('PASS');
+            return;
+        }
+
+        // Phase 1: pre-setup 4th pending slot (touch-prefill) + mismatch guard.
+        el('home-new').click();
+        var logDt = new DataTransfer();
+        logDt.items.add(new File([logTxt], '04_cuervas.txt', {type: 'text/plain'}));
+        el('lg-import-file').files = logDt.files;
+        el('lg-import-file').dispatchEvent(new Event('change'));
+        await waitFor(function () {
+            return location.hash === '#setup' && el('setup-opponent').value === 'Cuervas' &&
+                !el('setup-start').disabled;
+        }, 'pending 04_cuervas.txt');
+        var badPf = JSON.parse(JSON.stringify(prefillDoc));
+        badPf.match_file = '99_otro';
+        var badPfDt = new DataTransfer();
+        badPfDt.items.add(new File([JSON.stringify(badPf)], '99_otro.touch-prefill.json', {type: 'application/json'}));
+        el('lg-import-touch-prefill').files = badPfDt.files;
+        el('lg-import-touch-prefill').dispatchEvent(new Event('change'));
+        await waitFor(function () {
+            return el('setup-pending-import').textContent.includes('99_otro.touch-prefill.json');
+        }, 'pending mismatched touch-prefill queued');
+        input('#setup-order', '04');
+        input('#setup-opponent', 'Cuervas');
+        el('setup-start').click();
+        await waitFor(function () {
+            return el('setup-pending-import').className.includes('lg-pending-import--warn');
+        }, 'touch-prefill mismatch banner');
+        assert(!document.querySelector('[data-pending-action="apply-force"]'),
+            'touch-prefill mismatch must not offer apply-force');
+        document.querySelector('[data-pending-clear-kind="touch-prefill"]').click();
+        await waitFor(function () {
+            return !el('setup-pending-import').textContent.includes('99_otro.touch-prefill.json') &&
+                el('setup-pending-import').textContent.includes('04_cuervas.txt');
+        }, 'cleared mismatched touch-prefill slot');
+        // Queue matching touch-review + touch-prefill so completeSetup applies log -> touch-review -> touch-prefill.
+        var v1PendDt = new DataTransfer();
+        v1PendDt.items.add(new File([JSON.stringify(baseTrV1)], '04_cuervas.touch-review.json', {type: 'application/json'}));
+        el('lg-import-touch-review').files = v1PendDt.files;
+        el('lg-import-touch-review').dispatchEvent(new Event('change'));
+        await waitFor(function () {
+            return el('setup-pending-import').textContent.includes('04_cuervas.touch-review.json');
+        }, 'pending matching touch-review queued');
+        var pfPendDt = new DataTransfer();
+        pfPendDt.items.add(new File([JSON.stringify(prefillDoc)], '04_cuervas.touch-prefill.json', {type: 'application/json'}));
+        el('lg-import-touch-prefill').files = pfPendDt.files;
+        el('lg-import-touch-prefill').dispatchEvent(new Event('change'));
+        await waitFor(function () {
+            return el('setup-pending-import').textContent.includes('04_cuervas.touch-prefill.json');
+        }, 'pending matching touch-prefill queued');
+        el('setup-start').click();
+        await waitFor(function () {
+            return location.hash === '#analysis' &&
+                document.querySelectorAll('#analysis-rallies .lg-rally').length === 3 &&
+                el('analysis-va-banner').textContent.includes('omitido(s) por tokens obsoletos');
+        }, '04_cuervas log + review + prefill auto-applied');
+
+        location.hash = '#review';
+        window.dispatchEvent(new Event('hashchange'));
+        sessionStorage.setItem('logger-prefill-txt', el('review-log').textContent);
+
+        // Without accepting any proposal, export MUST be v1 and stay byte-identical across re-import.
+        await waitFor(function () { return !el('review-export-touch-review').hidden; }, 'baseline v1 ready');
+        var v1Json = await captureDownload('review-export-touch-review');
+        assert(JSON.parse(v1Json).schema_version === 1, 'Baseline must be v1');
+        sessionStorage.setItem('logger-prefill-v1', v1Json);
+        var pfDt = new DataTransfer();
+        pfDt.items.add(new File([JSON.stringify(prefillDoc)], '04_cuervas.touch-prefill.json', {type: 'application/json'}));
+        el('lg-import-touch-prefill').files = pfDt.files;
+        el('lg-import-touch-prefill').dispatchEvent(new Event('change'));
+        await waitFor(function () {
+            return el('analysis-va-banner').textContent.includes('omitido(s) por tokens obsoletos');
+        }, 'stale rally skipped notice');
+        location.hash = '#review';
+        window.dispatchEvent(new Event('hashchange'));
+        var v1AfterPrefill = await captureDownload('review-export-touch-review');
+        assert(v1AfterPrefill === v1Json, 'Importing prefill without accepting changed v1 export');
+
+        // Confirm Set 2 offset = 2.0, re-import prefill -> confirmed offset mismatch skips Set 2.
+        location.hash = '#analysis';
+        window.dispatchEvent(new Event('hashchange'));
+        document.querySelector('[data-set="1"]').click();
+        var vid2 = await stubLocal('s2.mp4', 1280, 720, 120);
+        assert(!!vid2, 'set2 stub');
+        document.querySelector('[data-tr-action="toggle-mode"]').click();
+        await waitFor(function () { return !!el('tr-timing-offset'); }, 'set2 timing prompt');
+        el('tr-timing-offset').value = '2.0';
+        el('tr-timing-confirm').click();
+        await waitFor(function () {
+            return el('screen-analysis').classList.contains('is-touch-review');
+        }, 'set2 touch mode');
+        document.querySelector('[data-tr-action="toggle-mode"]').click();
+        var pfDt2 = new DataTransfer();
+        pfDt2.items.add(new File([JSON.stringify(prefillDoc)], '04_cuervas.touch-prefill.json', {type: 'application/json'}));
+        el('lg-import-touch-prefill').files = pfDt2.files;
+        el('lg-import-touch-prefill').dispatchEvent(new Event('change'));
+        await waitFor(function () {
+            return el('analysis-va-banner').textContent.includes('Set 2: offset del pre-llenado (5 s) difiere');
+        }, 'set2 offset mismatch warning');
+
+        // Switch back to Set 1: unconfirmed timing prompt pre-fills offset 1.5 from prefill.
+        document.querySelector('[data-set="0"]').click();
+        var vid1 = await stubLocal('s1.mp4', 1280, 720, 120);
+        document.querySelector('[data-tr-action="toggle-mode"]').click();
+        await waitFor(function () { return !!el('tr-timing-offset'); }, 'set1 timing prompt');
+        assert(el('tr-timing-offset').value === '1.5',
+            'Timing prompt should pre-fill 1.5 from prefill, got: ' + el('tr-timing-offset').value);
+        el('tr-timing-fps').value = '29.97';
+        el('tr-timing-confirm').click();
+        await waitFor(function () {
+            return el('screen-analysis').classList.contains('is-touch-review') &&
+                !!document.querySelector('.lg-tr-timeline');
+        }, 'set1 touch mode with mini-timeline');
+
+        // Verify proposal visuals: counter bar, missing badge, low-conf, unassigned tick.
+        var panel = el('analysis-touch-review-panel');
+        assert(panel.textContent.includes('Propuestas 2/3 · faltan 1 · rivales 2 · pistas 1'),
+            'Unexpected prefill counter: ' + panel.textContent);
+        assert(!!panel.querySelector('.lg-tr-chip--missing') && panel.textContent.includes('falta marcar'),
+            'Missing own token must show falta marcar');
+        assert(panel.querySelectorAll('.lg-tr-chip--low-conf').length === 2,
+            'Expected 2 low-confidence chips');
+        assert(panel.querySelectorAll('.lg-tr-tl__tick--unassigned').length === 1,
+            'Expected 1 unassigned hint tick');
+        checkNoOverflowAndTargets('#analysis-touch-review-panel button, #analysis-touch-review-panel .lg-tr-chip');
+
+        // Early exit on mobile iframe / dark layout smoke passes with full proposal UI rendered.
+        if (query.has('layout') || window.parent !== window || query.get('theme') === 'dark') {
+            finish('PASS');
+            return;
+        }
+
+        // Rally with only proposals must NOT complete on Enter.
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await waitFor(function () {
+            return panel.textContent.includes('Quedan 3 toque(s) propio(s) pendiente(s)');
+        }, 'Enter refused on proposals-only rally');
+
+        // Bulk accept high-confidence (>= 0.5) accepts own:0 + rival:0, then Backspace undoes both.
+        document.querySelector('[data-tr-action="accept-high-conf"]').click();
+        await waitFor(function () {
+            return panel.textContent.includes('Propuestas 1/3 · faltan 1 · rivales 1') &&
+                panel.textContent.includes('Propios: 1/3');
+        }, 'bulk accept high conf');
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
+        await waitFor(function () {
+            return panel.textContent.includes('Propuestas 2/3 · faltan 1 · rivales 2') &&
+                panel.textContent.includes('Propios: 0/3');
+        }, 'undo bulk accept');
+
+        // ']' jumps directly to first proposal (11.0, paused, no pre-roll rewind).
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true }));
+        await waitFor(function () {
+            return Math.abs(vid1.rawTime() - 12.5) < 0.05 && vid1.isPaused();
+        }, '] seeks directly to 11.0 + offset 1.5');
+        // Y accepts own:0 as prefill.
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', bubbles: true }));
+        await waitFor(function () { return panel.textContent.includes('Propios: 1/3'); }, 'Y accepted own:0');
+        // K at 12.15 (local 13.65, within 0.30 s of rival 12.0) adjusts rival:0.
+        vid1.setTime(13.65);
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true }));
+        await waitFor(function () { return panel.textContent.includes('Rival: 1'); }, 'K adjusted rival:0');
+        // J at 13.0 (local 14.5) marks missing own:1 as plain human mark.
+        vid1.setTime(14.5);
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+        await waitFor(function () { return panel.textContent.includes('Propios: 2/3'); }, 'J marked missing own:1');
+        // J at 14.18 (local 15.68, within 0.30 s of own:2 14.0) adjusts own:2 keeping contact_id 3.
+        vid1.setTime(15.68);
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+        await waitFor(function () { return panel.textContent.includes('Propios: 3/3'); }, 'J adjusted own:2');
+
+        // Enter with unreviewed rival:1 remaining shows inline confirm (no window.confirm).
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await waitFor(function () { return !!panel.querySelector('.lg-tr-confirm'); }, 'inline confirm shown');
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await waitFor(function () { return !panel.querySelector('.lg-tr-confirm'); }, 'inline confirm cancelled');
+        // Select rival:1 via ']' and reject via 'U' (leaves no trace in export).
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true }));
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'u', bubbles: true }));
+        await waitFor(function () {
+            return panel.textContent.includes('rivales 0');
+        }, 'U rejected rival:1');
+        // Now Enter completes Rally 1 and advances cleanly.
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await waitFor(function () {
+            return el('analysis-rallies').querySelectorAll('.lg-rally__tr').length === 2;
+        }, 'Rally 1 completed');
+
+        // Persist to IndexedDB and reload to verify durability + v2 export.
+        var savedPf = false;
+        await waitFor(function () {
+            records().then(function (list) {
+                savedPf = list.some(function (d) {
+                    var r1 = d.analysis && d.analysis.sets[0] && d.analysis.sets[0].rallies[0];
+                    return r1 && r1.touchReview && r1.touchReview.status === 'complete' &&
+                        r1.touchReview.own[0] && r1.touchReview.own[0].source === 'prefill';
+                });
+            });
+            return savedPf;
+        }, 'prefill IndexedDB save');
+        sessionStorage.setItem('logger-prefill-phase', 'reload');
+        location.reload();
+    }
+
     window.addEventListener('DOMContentLoaded', function () {
         var query = new URLSearchParams(location.search);
         if (query.has('theme')) document.documentElement.dataset.theme = query.get('theme');
         waitFor(function () { return document.querySelector('.lg-set__start-v'); }, 'initial render').then(async function () {
+            if (query.has('prefill')) {
+                await runPrefillTests(query);
+                return;
+            }
             if (query.has('guided')) {
                 await runGuidedSetupTests(query);
                 return;

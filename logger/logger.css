@@ -1210,6 +1210,272 @@
   color: var(--pos-text);
 }
 
+/* ----- F2 touch-prefill proposals & rally mini-timeline (#94) ----- */
+.lg-tr-prefill-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px dashed var(--primary);
+  border-radius: 10px;
+  background: var(--primary-soft);
+  color: var(--text-main);
+  font-size: 0.78rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.lg-tr-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--regular-border);
+  border-radius: 10px;
+  background: var(--regular-bg);
+  color: var(--regular-text);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.lg-tr-chip--proposal {
+  border-style: dashed;
+  border-color: var(--primary);
+  background: transparent;
+  color: var(--primary);
+}
+
+.lg-tr-chip--proposal .lg-tr-chip__state {
+  color: var(--primary);
+}
+
+.lg-tr-chip--low-conf {
+  opacity: 0.58;
+}
+
+.lg-tr-chip--missing {
+  border-style: dashed;
+  border-color: var(--regular-border);
+  background: var(--regular-bg);
+  color: var(--regular-text);
+}
+
+.lg-tr-chip--missing .lg-tr-chip__state {
+  color: var(--regular-text);
+}
+
+.lg-tr-hint-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 4px 10px;
+  border: 1px dotted var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface-3);
+  color: var(--text-muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.lg-tr-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.lg-tr-timeline__labels {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.7rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.lg-tr-timeline__track {
+  position: relative;
+  height: 44px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--card-bg);
+  overflow: hidden;
+}
+
+.lg-tr-tl__rail {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 2px;
+  background: var(--border-strong);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.lg-tr-tl__playhead {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  width: 2px;
+  background: var(--primary);
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.lg-tr-tl__marker {
+  position: absolute;
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--card-bg);
+  transform: translate(-50%, -50%);
+  padding: 0;
+  z-index: 2;
+  cursor: pointer;
+}
+
+.lg-tr-tl__marker--own {
+  background: var(--good-text);
+}
+
+.lg-tr-tl__marker--extra {
+  background: var(--pos-text);
+}
+
+.lg-tr-tl__marker--rival {
+  background: var(--text-muted);
+}
+
+.lg-tr-tl__marker--proposal {
+  width: 16px;
+  height: 16px;
+  background: transparent;
+  border: 2px dashed var(--primary);
+  z-index: 4;
+}
+
+.lg-tr-tl__marker--proposal.lg-tr-tl__marker--rival-p {
+  border-color: var(--text-muted);
+}
+
+.lg-tr-tl__marker--proposal.is-low-conf {
+  opacity: 0.45;
+}
+
+.lg-tr-tl__marker--proposal.is-selected {
+  box-shadow: 0 0 0 3px var(--primary-soft);
+  opacity: 1;
+}
+
+.lg-tr-tl__tick--unassigned {
+  position: absolute;
+  bottom: 3px;
+  width: 6px;
+  height: 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 2px;
+  background: var(--surface-3);
+  transform: translateX(-50%);
+  padding: 0;
+  cursor: pointer;
+  z-index: 1;
+}
+
+.lg-tr-btn--tight {
+  min-height: 44px;
+  min-width: 44px;
+}
+
+.lg-tr-panel button,
+.lg-tr-panel .lg-tr-chip {
+  min-height: 44px;
+  min-width: 44px;
+}
+
+.lg-tr-timeline__track .lg-tr-tl__marker {
+  min-width: 44px;
+  min-height: 44px;
+  background: transparent;
+  padding: 14px;
+  border: 0;
+}
+
+.lg-tr-timeline__track .lg-tr-tl__marker--readonly {
+  cursor: default;
+  pointer-events: none;
+}
+
+.lg-tr-timeline__track .lg-tr-tl__marker::after {
+  content: '';
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  box-sizing: border-box;
+}
+
+.lg-tr-timeline__track .lg-tr-tl__marker--own::after {
+  background: var(--good-text);
+  border: 2px solid var(--card-bg);
+}
+
+.lg-tr-timeline__track .lg-tr-tl__marker--extra::after {
+  background: var(--pos-text);
+  border: 2px solid var(--card-bg);
+}
+
+.lg-tr-timeline__track .lg-tr-tl__marker--rival::after {
+  background: var(--text-muted);
+  border: 2px solid var(--card-bg);
+}
+
+.lg-tr-timeline__track .lg-tr-tl__marker--proposal::after {
+  background: transparent;
+  border: 2px dashed var(--primary);
+}
+
+.lg-tr-timeline__track .lg-tr-tl__marker--proposal.lg-tr-tl__marker--rival-p::after {
+  border-color: var(--text-muted);
+}
+
+.lg-tr-timeline__track .lg-tr-tl__marker--proposal.is-selected {
+  box-shadow: none;
+}
+
+.lg-tr-timeline__track .lg-tr-tl__marker--proposal.is-selected::after {
+  box-shadow: 0 0 0 3px var(--primary-soft);
+}
+
+.lg-tr-timeline__track .lg-tr-tl__tick--unassigned {
+  min-width: 44px;
+  min-height: 44px;
+  bottom: 0;
+  border: 0;
+  background: transparent;
+  padding: 28px 19px 4px;
+}
+
+.lg-tr-timeline__track .lg-tr-tl__tick--unassigned::after {
+  content: '';
+  display: block;
+  width: 6px;
+  height: 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 2px;
+  background: var(--surface-3);
+}
+
 .lg-rally__tr {
   flex-shrink: 0;
   font-size: 0.78rem;
