@@ -5,6 +5,7 @@ import pytest
 from video_ai.log_align import (
     POST_S,
     PRE_ROLL_S,
+    SERVE_PRE_ROLL_S,
     align_rally,
     expected_slots,
     possessions,
@@ -89,8 +90,41 @@ def test_rally_window_uses_pre_roll_and_post():
 def test_point_stamp_keeps_late_contacts():
     contacts = [_c(1, 120.5, 'own', jersey='2'), _c(2, 125.0, 'opponent')]
     out = align_rally(contacts, ['2S+'], _lost(), [{'start': 120.0, 'end': None}])
-    assert out['window'] == [114.0, None]
+    assert out['window'] == [120.0 - SERVE_PRE_ROLL_S, None]
     assert all(d['reason'] != 'outside_window' for d in out['dropped'])
+
+
+def test_late_serve_can_use_extended_window_without_shifting_later_slots():
+    contacts = [
+        _c(1, 3.733, 'own', jersey='12'),
+        _c(2, 3.9, 'opponent'),
+        _c(3, 4.2, 'opponent'),
+        _c(4, 5.5, 'own', jersey='2'),
+    ]
+    out = align_rally(
+        contacts,
+        ['12S+', '2A#'],
+        _won(),
+        [{'start': 10.0, 'end': 15.0}],
+    )
+    by_id = {c['contact_id']: c for c in out['contacts']}
+    assert out['window'] == [round(10.0 - SERVE_PRE_ROLL_S, 3), 15.0 + POST_S]
+    assert by_id[1]['token_index'] == 0
+    assert by_id[3]['token'] is None
+    assert by_id[4]['token_index'] == 1
+    assert {d['contact_id']: d['reason'] for d in out['dropped']}[2] == 'unaligned'
+
+
+def test_non_serve_first_token_keeps_standard_pre_roll():
+    contacts = [_c(1, 3.733, 'opponent'), _c(2, 4.2, 'own', jersey='22')]
+    out = align_rally(
+        contacts,
+        ['22R!', '2E+'],
+        _won(),
+        [{'start': 10.0, 'end': 15.0}],
+    )
+    assert out['window'] == [10.0 - PRE_ROLL_S, 15.0 + POST_S]
+    assert {d['contact_id']: d['reason'] for d in out['dropped']}[1] == 'outside_window'
 
 
 def test_align_relabels_teams_and_drops_out_of_window():
