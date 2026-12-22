@@ -173,23 +173,23 @@
           "tokens": [
             "2S+",
             "2D#",
+            "12E+",
             "11A#"
           ],
           "status": "complete",
           "own": [
             {"t": 631.533, "source": "prefill", "contact_id": 1},
             {"t": 636.6},
+            {"t": 638.217},
             {"t": 639.517}
           ],
-          "own_extra": [
-            {"t": 638.217}
-          ],
+          "own_extra": [],
           "rival": [
             {"t": 632.733, "source": "prefill", "contact_id": 2},
             {"t": 634.333},
             {"t": 635.923}
           ],
-          "note": null
+          "note": "12E+ was missing from the log at review time (marked as own_extra 638.217); log fixed and mark moved to its slot."
         },
         {
           "rally_index": 22,
