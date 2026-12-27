@@ -34,19 +34,28 @@
         var counts = {own: 0, opponent: 0, unknown: 0};
         markers.forEach(function (marker) {
             if (Object.prototype.hasOwnProperty.call(counts, marker.team)) counts[marker.team]++;
+            else counts.unknown++;
         });
         var tokens = rally && Array.isArray(rally.tokens) ? rally.tokens : null;
+        var available = tokens !== null;
         var outcome = rally && rally.outcome;
-        var serveError = outcome && outcome.result === 'won' && outcome.cause === 'se';
-        var expected = tokens ? (serveError ? 0 : tokens.length) : null;
-        var consistent = serveError ?
-            counts.own === 0 && counts.opponent === 1 && counts.unknown === 0 :
-            tokens !== null && tokens.length > 0 && counts.own === expected && counts.unknown === 0;
-        var aligned = !serveError && consistent;
+        var serveError = !!(outcome && outcome.result === 'won' && outcome.cause === 'se');
+        var expected = available ? (serveError ? 0 : tokens.length) : null;
+        var consistent = false;
+        if (available) {
+            if (serveError) {
+                consistent = counts.own === 0 && counts.opponent === 1 && counts.unknown === 0;
+            } else if (expected === 0) {
+                consistent = counts.own === 0 && counts.unknown === 0;
+            } else {
+                consistent = counts.own === expected && counts.unknown === 0;
+            }
+        }
+        var aligned = available && !serveError && expected > 0 && consistent;
         return {
             aligned: aligned,
-            available: tokens !== null,
-            serveError: !!serveError,
+            available: available,
+            serveError: serveError,
             consistent: consistent,
             expected: expected,
             counts: counts,
@@ -326,6 +335,7 @@
                     !Array.isArray(item.touches) || !Array.isArray(item.net_crossings) ||
                     !item.players.every(function (player) {
                         return player && (player.team === 'own' || player.team === 'opponent') &&
+                            (player.jersey === null || typeof player.jersey === 'string') &&
                             Array.isArray(player.xy_dm) && player.xy_dm.every(function (p) {
                                 return p === null || points(p, 2);
                             });
@@ -333,15 +343,17 @@
                         return piece && inWindow(piece.from_t) && inWindow(piece.to_t) &&
                             piece.from_t < piece.to_t && piece.fit && finite(piece.fit.t0) &&
                             points(piece.fit.p0_m, 3) && points(piece.fit.v0_mps, 3);
-                    }) || !item.touches.every(function (mark) {
+                    }) || !item.touches.every(function (mark, index) {
                         return mark && inWindow(mark.t) &&
+                            (index === 0 || mark.t >= item.touches[index - 1].t) &&
                             (mark.team === 'own' || mark.team === 'opponent' || mark.team === 'unknown') &&
                             (mark.jersey === null || typeof mark.jersey === 'string') &&
                             (mark.court_xy_m === null || points(mark.court_xy_m, 2));
                     }) || !item.net_crossings.every(function (mark) {
                         return mark && inWindow(mark.t) && finite(mark.x_m);
                     }) || (item.landing !== null && (!item.landing || !inWindow(item.landing.t) ||
-                        !points(item.landing.court_xy_m, 2)))) throw new Error('Invalid court rally');
+                        !points(item.landing.court_xy_m, 2) ||
+                        (item.landing.source !== 'human' && item.landing.source !== 'model')))) throw new Error('Invalid court rally');
             result.set(source.id, {item: item});
         });
         return result;
@@ -400,15 +412,15 @@
         function comparisonMessage(comparison, rally, time, latestOwnTouchIndex) {
             if (!comparison.available) return 'Toques detectados sin comparar con el registro.';
             if (comparison.serveError) {
+                if (time <= rally.end) {
+                    return 'Comparación con el registro disponible al terminar la jugada.';
+                }
                 if (comparison.consistent) {
                     return 'Saque errado rival: un contacto rival detectado; sin toque propio.';
                 }
-                if (time > rally.end) {
-                    return 'Diferencia: saque errado rival, se esperaba 1 contacto rival y 0 propios; detección ' +
-                        comparison.counts.own + ' equipo, ' + comparison.counts.opponent +
-                        ' rival, ' + comparison.counts.unknown + ' sin identificar. Revisar.';
-                }
-                return 'El registro indica saque errado rival; no se asignan toques propios.';
+                return 'Diferencia: saque errado rival, se esperaba 1 contacto rival y 0 propios; detección ' +
+                    comparison.counts.own + ' equipo, ' + comparison.counts.opponent +
+                    ' rival, ' + comparison.counts.unknown + ' sin identificar. Revisar.';
             }
             if (comparison.aligned) {
                 if (latestOwnTouchIndex >= 0) {
@@ -418,8 +430,10 @@
                 return 'Etiquetas del registro alineadas por orden; falta confirmación visual.';
             }
             if (time > rally.end) {
-                return 'Diferencia: registro ' + comparison.expected +
-                    ' toques propios; detección ' + comparison.counts.own + ' equipo, ' +
+                var expectedLabel = comparison.expected === 1 ? '1 toque propio' :
+                    comparison.expected + ' toques propios';
+                return 'Diferencia: registro ' + expectedLabel +
+                    '; detección ' + comparison.counts.own + ' equipo, ' +
                     comparison.counts.opponent + ' rival, ' + comparison.counts.unknown +
                     ' sin identificar. Revisar; no se asignan jugadores.';
             }
@@ -451,7 +465,7 @@
                     var point = playerPoint(player.xy_dm, (time - item.t0) * 5, stepped);
                     if (!point) return;
                     circle(group, 'replay-court-' + player.team, point.slice(0, 2), 0.38, point[2]);
-                    if (player.team === 'own' && typeof player.jersey === 'string') {
+                    if (comparison.aligned && player.team === 'own' && typeof player.jersey === 'string') {
                         svg(group, 'text', 'replay-court-jersey',
                             {x: point[0], y: 18 - point[1], opacity: point[2]}, player.jersey);
                     }
@@ -463,18 +477,16 @@
                         transform: 'rotate(45 ' + mark.x_m + ' 9)'
                     });
                 });
-                var touch = null;
                 var ownTouchIndex = 0;
                 var latestOwnTouchIndex = -1;
                 item.touches.forEach(function (mark) {
                     if (mark.t > time) return;
-                    touch = mark;
                     var touchIndex = mark.team === 'own' ? ownTouchIndex++ : -1;
                     if (touchIndex >= 0) latestOwnTouchIndex = touchIndex;
                     if (!mark.court_xy_m) return;
                     var klass = 'replay-court-contact replay-court-contact-' + mark.team;
-                    if (!comparison.consistent) klass += ' replay-court-contact-review';
-                    else if (touchIndex >= 0) klass += ' replay-court-contact-aligned';
+                    if (comparison.available && !comparison.consistent) klass += ' replay-court-contact-review';
+                    else if (comparison.aligned && touchIndex >= 0) klass += ' replay-court-contact-aligned';
                     circle(group, klass, mark.court_xy_m, 0.18, 1);
                     if (comparison.aligned && touchIndex >= 0) {
                         svg(group, 'text', 'replay-court-contact-label', {
@@ -491,7 +503,8 @@
                     var faded = piece.needs_review ? 0.55 : 1;
                     if (!stepped) {
                         var tail = ballPoint(piece, Math.max(piece.from_t, time - 0.45));
-                        if (tail.every(finite) && point.every(finite)) {
+                        if (tail.every(finite) && point.every(finite) &&
+                                (tail[0] !== point[0] || tail[1] !== point[1])) {
                             svg(group, 'line', 'replay-court-trail', {
                                 x1: tail[0], y1: 18 - tail[1], x2: point[0], y2: 18 - point[1],
                                 opacity: faded
@@ -501,7 +514,7 @@
                     circle(group, 'replay-court-ball', point, 0.22, faded);
                 }
             } else {
-                setText(latestTouch, '');
+                setText(latestTouch, comparisonMessage(comparison, active, time, -1));
             }
             if (item.landing && item.landing.t <= time) {
                 var floor = item.landing.court_xy_m;

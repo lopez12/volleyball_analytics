@@ -169,10 +169,17 @@ def load_court_sidecar(path, replay, match_stem, roster):
         or court['net_height_m'] <= 0
     ):
         return {}, ['expected a 9 × 18 m court, own half at the bottom, and positive net height']
+    warnings = []
+    root_extra = set(data) - {'schema_version', 'kind', 'match', 'court', 'sets'}
+    if root_extra:
+        warnings.append(f'court sidecar has unexpected keys: {", ".join(sorted(root_extra))}')
+    court_extra = set(court) - {'length_m', 'width_m', 'own_half', 'net_height_m'}
+    if court_extra:
+        warnings.append(f'court geometry has unexpected keys: {", ".join(sorted(court_extra))}')
     court = {key: court[key] for key in ('length_m', 'width_m', 'own_half', 'net_height_m')}
 
     source_sets = {s['number']: s for s in replay['sets'] if s['eligible']}
-    sets, warnings, seen_sets = {}, [], set()
+    sets, seen_sets = {}, set()
     for entry in data['sets']:
         number = entry.get('set') if isinstance(entry, dict) else None
         if not _id(number) or number not in source_sets:
@@ -183,6 +190,11 @@ def load_court_sidecar(path, replay, match_stem, roster):
             warnings.append(f'duplicate court set {number}; ignored')
             continue
         seen_sets.add(number)
+        set_extra = set(entry) - {'set', 'video_id', 'hz', 'rallies'}
+        if set_extra:
+            warnings.append(
+                f'court set {number} has unexpected keys: {", ".join(sorted(set_extra))}'
+            )
         source = source_sets[number]
         if (
             entry.get('video_id') != source['video_id']
@@ -206,6 +218,19 @@ def load_court_sidecar(path, replay, match_stem, roster):
                 continue
             seen_rallies.add(rid)
             rally = source_rallies[rid]
+            rally_extra = set(item) - {
+                'rally_id',
+                't0',
+                'players',
+                'ball',
+                'touches',
+                'net_crossings',
+                'landing',
+            }
+            if rally_extra:
+                warnings.append(
+                    f'court rally {rid} has unexpected keys: {", ".join(sorted(rally_extra))}'
+                )
             error = _rally_error(item, rally, roster)
             if error:
                 warnings.append(f'court rally {rid}: {error}')

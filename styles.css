@@ -255,7 +255,7 @@
 .replay-court-contact-opponent { stroke: var(--text-main); }
 .replay-court-contact-unknown { stroke: var(--text-soft); }
 .replay-court-contact-aligned { fill: var(--primary-soft); }
-.replay-court-contact-review { stroke: var(--warning); stroke-width: 0.15; stroke-dasharray: 0.08 0.04; }
+.replay-court-contact-review { stroke: var(--rating-mid-text); stroke-width: 0.15; stroke-dasharray: 0.08 0.04; }
 .replay-court-contact-label {
     fill: var(--text-main);
     stroke: var(--surface-2);

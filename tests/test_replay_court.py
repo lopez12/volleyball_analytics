@@ -106,3 +106,24 @@ def test_build_publishes_lazy_asset_and_cleans_up_when_invalid(tmp_path, monkeyp
     sidecar.rename(sidecar.with_name('orphan.court.json'))
     assert validate_logs.main([str(dataset)]) == 0
     assert 'court sidecar has no matching' in capsys.readouterr().out
+
+
+def test_unexpected_keys_emit_r14_warnings_at_all_levels(tmp_path):
+    sidecar = tmp_path / '01_test.court.json'
+    doc = _court_doc()
+    doc['outcome'] = 'won'
+    doc['court']['score'] = '1-1'
+    doc['sets'][0]['grade'] = '#'
+    doc['sets'][0]['rallies'][0]['won'] = True
+    sidecar.write_text(court_json(doc), encoding='utf-8')
+    replay = parse_log(LOG)['replay']
+
+    sets, warnings = load_court_sidecar(sidecar, replay, '01_test', {'7'})
+
+    joined = '\n'.join(warnings)
+    assert 'outcome' in joined
+    assert 'score' in joined
+    assert 'grade' in joined
+    assert 'won' in joined
+    assert 1 in sets
+    assert 'won' not in sets[1]['rallies'][0]

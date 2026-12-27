@@ -57,7 +57,7 @@ jobs:
             DIFF=$(git diff --name-only --diff-filter=d \
               "origin/${{ github.base_ref }}...HEAD")
             # A grammar change can break every log: validate the whole repo.
-            if echo "$DIFF" | grep -qE '^(analytics|validate_logs)\.py$'; then
+            if echo "$DIFF" | grep -qE '^(analytics|validate_logs|replay_court)\.py$'; then
               echo "Grammar/validator changed - validating the whole repository."
               python validate_logs.py
               exit 0

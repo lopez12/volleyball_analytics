@@ -56,6 +56,22 @@ comparison = viewer.reconcileCourtTouches(
     {tokens: [], outcome: {result: 'won', cause: 'se'}}
 );
 assert.strictEqual(comparison.consistent, false);
+comparison = viewer.reconcileCourtTouches(
+    [{team: 'own'}, {team: 'opponent'}, {team: 'other'}, {team: 'own'}],
+    loggedRally
+);
+assert.strictEqual(comparison.aligned, false);
+assert.strictEqual(comparison.counts.unknown, 1);
+comparison = viewer.reconcileCourtTouches(
+    [{team: 'opponent'}],
+    {tokens: null, outcome: {result: 'won', cause: 'se'}}
+);
+assert.strictEqual(comparison.available, false);
+assert.strictEqual(comparison.consistent, false);
+assert.strictEqual(comparison.aligned, false);
+comparison = viewer.reconcileCourtTouches([], {tokens: [], outcome: {result: 'lost'}});
+assert.strictEqual(comparison.consistent, true);
+assert.strictEqual(comparison.aligned, false);
 
 var invalid = JSON.parse(JSON.stringify(payload));
 invalid.sets[0].rallies[0].end = Infinity;

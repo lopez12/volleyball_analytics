@@ -115,7 +115,17 @@
             'Court does not draw the current frame or reveals future markers');
         assert(Math.abs(Number(mark('own').getAttribute('cx')) - (reduced ? 1 : 2)) < 0.001,
             'Court player is not sampled at the video clock');
+        assert(!mark('trail'), 'Zero-length trail emitted at flight start');
+        seek(10.2);
+        assert(Math.abs(Number(mark('ball').getAttribute('cx')) - 1.3) < 0.001 &&
+            Math.abs(Number(mark('ball').getAttribute('cy')) - 15.5) < 0.001,
+            'Ball flight did not interpolate horizontally from p0_m + v0_mps * dt');
         assert(Boolean(mark('trail')) !== reduced, 'Trail disagrees with reduced-motion preference');
+        if (!reduced) {
+            assert(Math.abs(Number(mark('trail').getAttribute('x1')) - 1) < 0.001 &&
+                Math.abs(Number(mark('trail').getAttribute('x2')) - 1.3) < 0.001,
+                'Trail endpoints do not span [from_t, time]');
+        }
         seek(10.4);
         assert(!mark('own') && mark('contact') && !mark('crossing'), 'Gap filled or touch not revealed');
         assert(mark('contact-label') && mark('contact-label').textContent === '7A#' &&
@@ -126,6 +136,15 @@
             'Automatic touch alignment was presented as visually verified');
         seek(10.84);
         assert(mark('crossing') && mark('floor-human') && !mark('ball'), 'Landing/crossing did not reveal');
+        // Live rewind while the panel remains open must clear future markers immediately.
+        seek(10.05);
+        assert(!mark('floor-human') && !mark('crossing') && !mark('contact'),
+            'Live rewind left future markers visible');
+        seek(10.84);
+        assert(mark('floor-human'), 'Seeking forward again did not restore landing');
+        seek(15.5);
+        assert(document.getElementById('replay-court-touch').textContent.includes('falta confirmación visual'),
+            'Court comparison blanked during post-rally landing linger');
         seek(20);
         assert(!mark('contact') && status.textContent.includes('reproducción finalizada') &&
             document.getElementById('replay-court-touch').textContent.includes('falta confirmación visual'),
@@ -137,7 +156,7 @@
         seek(40);
         assert(!mark('contact-review') &&
             document.getElementById('replay-court-touch').textContent.includes(
-                'Diferencia: registro 1 toques propios; detección 2 equipo'),
+                'Diferencia: registro 1 toque propio; detección 2 equipo'),
             'Touch-count mismatch was not reported after the rally');
         summary.click();
         await waitFor(function () { return !panel.open && !mark('floor-human'); }, 'Closing did not clear the court');
@@ -190,6 +209,8 @@
         if (innerWidth <= 375) {
             document.body.style.zoom = '2';
             summary.click();
+            await waitFor(function () { return panel.open && status.textContent.length > 0; },
+                'Court did not reopen for zoom check');
             assert(document.documentElement.scrollWidth <= innerWidth, 'Court overflows at 200% zoom');
         }
     }

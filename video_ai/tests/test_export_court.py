@@ -310,3 +310,36 @@ def test_export_checks_camera_provenance_and_reprojects_human_click(
         assert rally['ball'][0]['to_t'] == (10.55 if kind == 'floor' else 10.6)
         assert rally['touches'][0]['jersey'] == rally['players'][1]['jersey'] == '2'
         assert warnings == []
+
+
+def test_next_contact_with_floor_contact_clamps_to_supported_evidence():
+    # Post-rally pickup after floor contact: unflagged floor clamps to floor['t'] (12.0),
+    # while extrapolated/flagged floor clamps to last_inlier_t (11.6).
+    clean = _segment(destination='next_contact', end=13.0, extrapolated=False)
+    timeline = build_ball_timeline([clean], (10.0, 13.0), 'near')
+    assert timeline['ball'][0]['to_t'] == 12.0
+
+    extrap = _segment(
+        destination='next_contact',
+        end=13.0,
+        last_observed=11.6,
+        extrapolated=True,
+        reasons=['extrapolated_landing'],
+    )
+    timeline_extrap = build_ball_timeline([extrap], (10.0, 13.0), 'near')
+    assert timeline_extrap['ball'][0]['to_t'] == 11.6
+
+
+def test_build_players_uses_nearest_frame_when_frame_step_gt_1():
+    near = [100, 400, 120, 470, 0.9, 0.0]
+    far = [140, 180, 160, 230, 0.9, 0.0]
+    frames = [{'f': f, 'p': [near, far]} for f in (100, 102, 104, 106)]
+    # Retimed contact lands on odd frame 103 (between sampled 102 and 104, within step=2).
+    contacts = {'review_threshold': 0.6, 'contacts': [_contact(1, 103, '2')]}
+    segments = [{'contact_id': 1, 'origin': {'court_xy_m': [3.0, 14.0]}}]
+    detections = {'frames': frames, 'fps': 10.0, 'frame_step': 2}
+    players, marker_points = build_players(
+        detections, Court(_calibration()), contacts, segments, (10.0, 10.6), 'far'
+    )
+    assert 1 in marker_points
+    assert any(p['team'] == 'own' and p['jersey'] == '2' for p in players)

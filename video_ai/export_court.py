@@ -1,6 +1,7 @@
 """Export an approximate court reconstruction from cached Phase 1/2 evidence (#78 M2)."""
 
 import math
+import zlib
 from bisect import bisect_left
 from collections import defaultdict
 from pathlib import Path
@@ -75,15 +76,28 @@ def _model_floor(segment):
 
 def _supported_end(segment, final, model_floor, offset):
     kind = segment['destination']['kind']
+    last_t = segment['fit'].get('last_inlier_t')
     if kind == 'next_contact':
-        return _time(segment['t_end'], offset), kind
+        t_end = segment['t_end']
+        floor = segment.get('floor_contact')
+        if floor is not None:
+            if (
+                not segment['needs_review']
+                and not floor.get('extrapolated')
+                and is_number(floor.get('t'))
+                and segment['t_start'] <= floor['t'] <= t_end
+            ):
+                return _time(min(t_end, floor['t']), offset), 'floor'
+            if is_number(last_t):
+                return _time(min(t_end, last_t), offset), 'unknown'
+            return None, 'unknown'
+        return _time(t_end, offset), kind
     if kind == 'net' and segment.get('net_crossing') is not None:
         return _time(segment['net_crossing']['t'], offset), kind
     if final and model_floor is not None:
         return _time(model_floor['t'], offset), 'floor'
     # Older trajectory files do not record the last inlier. Do not extend these
     # unresolved flights into the post-rally window on the strength of the fit alone.
-    last_t = segment['fit'].get('last_inlier_t')
     if is_number(last_t):
         return _time(last_t, offset), 'unknown'
     return None, 'unknown'
@@ -238,7 +252,7 @@ def build_players(detections, court, contacts_doc, segments, window, own_side, o
     tracks = track_players(frames)
     grounded = ground_all(tracks, court, court.image_size[1], fps, step, params)
     sample = _sample_records(frames, window, fps, step, offset_s)
-    by_frame = {record['f']: index for index, record in enumerate(frames)}
+    frame_numbers = [record['f'] for record in frames]
     by_track = defaultdict(list)
     segments_by_id = {s['contact_id']: s for s in segments}
     for contact in contacts_doc['contacts']:
@@ -256,7 +270,17 @@ def build_players(detections, court, contacts_doc, segments, window, own_side, o
             from_i, to_i = min(points), max(points)
             claims, matches = set(), []
             for c in by_track[track['id']]:
-                index = by_frame.get(c['frame'])
+                pos = bisect_left(frame_numbers, c['frame'])
+                candidates = [
+                    i
+                    for i in (pos - 1, pos)
+                    if 0 <= i < len(frame_numbers) and abs(frame_numbers[i] - c['frame']) <= step
+                ]
+                index = (
+                    min(candidates, key=lambda i: abs(frame_numbers[i] - c['frame']))
+                    if candidates
+                    else None
+                )
                 if index is None or not from_i <= index <= to_i:
                     continue
                 jersey = _confirmed_jersey(c, contacts_doc['review_threshold'])
@@ -557,7 +581,7 @@ def export_court(
                     min_flight_confidence,
                     log,
                 )
-            except (OSError, EOFError, ValueError) as exc:
+            except (OSError, EOFError, ValueError, zlib.error) as exc:
                 log(f'[WARN] {rally["id"]}: skipping unusable rally evidence: {exc}')
                 continue
             if any(item[key] for key in ('players', 'touches', 'ball', 'landing')):
