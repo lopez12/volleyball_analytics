@@ -386,9 +386,13 @@ Check 10 seeded random rallies against the footage before exporting a whole matc
 
 1. **Contacts.** One open model, RAVEL-VB-013 (see [MODELS.md](MODELS.md)), runs on 9-frame clips
    of the rally window and returns player boxes, the ball and a per-player touch score. Players
-   are tracked across frames (`tracking.py`), touch-score peaks become contact candidates,
-   candidates off the court (referee, benches) are dropped, and each score is scaled by how well
-   the apparent ball size fits a ball at that player's distance.
+   are tracked across frames (`tracking.py`), grounded with a continuity-guarded `p90` box bottom
+   (`ground_jump_ratio` stops cross-net track swaps from pulling a far-side player onto the near
+   half), and touch-score peaks become contact candidates. Candidates off the court (referee,
+   benches) are dropped, each score is scaled by how well the apparent ball size fits a ball at
+   that player's distance, and for non-serve candidates the median ball width against the
+   calibrated net-plane scale (`ball_side_at`) corrects near-net side/team mis-assignments caused
+   by foreground parallax or landing/swap grounding errors.
 2. **Serve and sequence.** The serve is the serving team's last touch at its end line before the
    first reply. After it, the decoder keeps the best sequence that follows the rules of play:
    possessions alternate, at most three touches per side, nobody touches twice in a row, and a
