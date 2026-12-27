@@ -125,8 +125,20 @@ def main():
                         'players': [],
                         'ball': [],
                         'touches': [
-                            {'t': 31, 'team': 'own', 'jersey': None, 'court_xy_m': [3, 4]},
-                            {'t': 32, 'team': 'own', 'jersey': None, 'court_xy_m': [4, 5]},
+                            {
+                                't': 31,
+                                'team': 'own',
+                                'jersey': None,
+                                'court_xy_m': [3, 4],
+                                'source': 'model',
+                            },
+                            {
+                                't': 32,
+                                'team': 'own',
+                                'jersey': '7',
+                                'court_xy_m': [4, 5],
+                                'source': 'log_aligned',
+                            },
                         ],
                         'net_crossings': [],
                         'landing': None,
@@ -173,8 +185,9 @@ def main():
                                     {
                                         't': 10.25,
                                         'team': 'own',
-                                        'jersey': '99',
+                                        'jersey': '7',
                                         'court_xy_m': [3, 4],
+                                        'source': 'review',
                                     }
                                 ],
                                 'net_crossings': [{'t': 10.45, 'x_m': 5}],

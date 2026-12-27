@@ -423,10 +423,12 @@ It reports two severities:
 **R12 (`video/<match>.touches.json`):** optional per-touch timing sidecar (always **WARN**, never fails a log edit unless `--strict` is given). Checks schema, file size budget (`100 KB`, `TOUCHES_MAX_BYTES`; `.court.json` adds its own budget in M2), `set_index` / `rally_index`, exact `tokens` match against the log, finite non-decreasing times within `run_window` (or `[prev_end, rally.end + 2.0]` when omitted), warns on touches overlapping an adjacent rally window, and reports orphan `video/*.touches.json` files without a paired `matches/*.txt` log (including in directory and whole-repo scans). Missing or mismatched rallies fall back to rally-end updates. On PRs, `qa.yml` also triggers validation when only `teams/*/*/video/*.touches.json` changes.
 
 **R14 (`video/<match>.court.json`):** optional court reconstruction. Checks the video,
-rally IDs, player samples and marker/flight times against the watch timeline; mismatched
-data is skipped, and sets over 300 KB receive a warning. A missing, invalid or orphaned
-sidecar never blocks normal replay. Pass the sidecar or its dataset directory to
-`python validate_logs.py` to check it before committing.
+rally IDs, optional pre-`@t:` `t0` (`[max(prev_end, start - 10s), start]`), player samples,
+touch `source` (`review` / `log_aligned` / `model`), spoiler-free roster-checked jerseys,
+and marker/flight times against the watch timeline; mismatched data is skipped, and sets over
+300 KB receive a warning. A missing, invalid or orphaned sidecar never blocks normal replay.
+Pass the sidecar or its dataset directory to `python validate_logs.py` to check it before
+committing.
 
 **R15 (`video/<match>.touch-review.json`):** optional human contact-time review exported by the Match Logger (`kind: "va-touch-review"`, `schema_version: 1`; always **WARN**, never fails a log edit unless `--strict` is given). It records, per set (`set_index`, `fps` or `null`, `t_offset_s`) and rally (`rally_index` in the log's source rallies, so pass-1 and replay-ineligible sets validate too), a `tokens` snapshot, a `status` (`complete` / `partial`), one positional `own[i]` mark per token (`{"t": s}`, `{"t": null, "skip": "not_visible" | "log_mismatch"}`, or pending `{"t": null}` only when `partial`), `own_extra` and `rival` `{"t": s}` mark lists (no `skip`), and an optional `note`. All `t` values are on the log's `@t:` / YouTube time base; `t_offset_s` only maps them onto a local video file as `t_local = t_youtube + t_offset_s`. Checks schema, file size budget (`200 KB`, `TOUCH_REVIEW_MAX_BYTES`), unique in-range `set_index` / `rally_index`, `tokens` equal to the log (otherwise the rally is reported **stale**), `own` length equal to the token count, finite times ≥ 0 (non-decreasing in token order for `own`, sorted for `own_extra` and `rival`) within `[start − 10 s, end + 15 s]` of a complete `@t:start-end` (else ≤ the set's last `@t:` + 60 s), and forbidden fields (`jersey`, `team`, `action`, `grade`, `outcome`, `zone`, `source`, `contact_id`). Every `own` mark must carry the `t` key (skip and pending marks use an explicit `"t": null`). Rallies with a missing `t`, time, length, order, stale or pending problem are dropped from the valid set; structurally valid `partial` rallies stay valid so a review can be resumed, while `python -m video_ai eval-touch-review` scores only `complete` clean rallies. A forbidden field, a `skip` on an `own_extra` / `rival` mark or a bad `note` only warns. Orphan `video/*.touch-review.json` files without a paired `matches/*.txt` log are reported too, and `qa.yml` triggers validation when only such a file changes.
 
@@ -622,11 +624,11 @@ selected set only when opened and follows the same video clock. Your team is dra
 the bottom, missing samples leave gaps, and touches, net crossings and landings appear
 only when playback reaches them. Human-marked landings are distinguished from estimates.
 The reduced-motion setting disables trails and steps between samples.
-Detected touches are compared with the rally log: player/action labels are taken from the
-log only when the detected own-side touch count matches exactly and no touch has an
-unknown side. This is an automatic order match, not visual confirmation. Missing,
-extra, uncertain, or contradictory detections are highlighted for review and receive
-no inferred player labels; computer-vision jersey guesses are not used on touch markers.
+Every touch marker carries its `source` (`review` from a complete human touch review,
+`log_aligned` from log-guided alignment, or `model` fallback). All sources are shown (model
+markers are drawn hollow/dashed as uncertain, never hidden). Jersey labels on `review` and
+`log_aligned` touches come from the log tokens without leaking action letters, grades, or
+rally outcomes.
 
 Eligibility is strict and **per set**, not a new log-validation requirement:
 

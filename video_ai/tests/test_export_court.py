@@ -343,3 +343,47 @@ def test_build_players_uses_nearest_frame_when_frame_step_gt_1():
     )
     assert 1 in marker_points
     assert any(p['team'] == 'own' and p['jersey'] == '2' for p in players)
+
+
+def test_touch_markers_keep_all_resolved_sources_and_fall_back_to_ball_xy():
+    from video_ai.export_court import _touch_markers
+
+    doc = {
+        'review_threshold': 0.6,
+        'contacts': [
+            {
+                'id': 1,
+                't': 10.6,
+                'team': 'own',
+                'jersey': '2',
+                'contact_confidence': 0.25,  # below 0.6, MUST still be kept for review/log_aligned
+                'source': 'model',
+                'needs_review': True,
+            },
+            {
+                'id': 2,
+                't': 11.2,
+                'team': 'opponent',
+                'jersey': None,
+                'contact_confidence': 0.3,
+                'source': 'model',
+                'needs_review': True,
+            },
+        ],
+    }
+    segs = [{**_segment(start=10.6, end=11.2, destination='next_contact'), 'contact_id': 1}]
+    markers = _touch_markers(
+        doc, {}, (10.0, 13.0), 0.0, touch_source='log_aligned', segments=segs, own_side='near'
+    )
+    assert len(markers) == 2
+    assert markers[0]['source'] == 'log_aligned'
+    assert markers[0]['jersey'] == '2'
+    assert markers[0]['court_xy_m'] == [3.0, 13.0]  # evaluated from outgoing fit at t0=10.6
+    assert markers[1]['source'] == 'log_aligned'
+    assert markers[1]['jersey'] is None
+
+    # Raw model fallback still filters below review_threshold.
+    raw_markers = _touch_markers(
+        doc, {}, (10.0, 13.0), 0.0, touch_source='model', segments=segs, own_side='near'
+    )
+    assert raw_markers == []
