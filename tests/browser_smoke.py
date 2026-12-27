@@ -1595,6 +1595,26 @@ next();
                     assert pr1['rival'] == [
                         {'t': 12.15, 'source': 'prefill_adjusted', 'contact_id': 2}
                     ], pr1
+                    pr4 = next(
+                        r
+                        for s in p2_doc['sets']
+                        if s['set_index'] == 1
+                        for r in s['rallies']
+                        if r['rally_index'] == 4
+                    )
+                    assert pr4['own'][0] == {
+                        't': 52.5,
+                        'source': 'prefill_adjusted',
+                        'contact_id': 41,
+                    }, pr4
+                    assert pr4['own'][1] == {
+                        't': 54,
+                        'source': 'prefill_adjusted',
+                        'contact_id': 42,
+                    }, pr4
+                    assert pr4['rival'] == [
+                        {'t': 51, 'source': 'prefill_adjusted', 'contact_id': 40}
+                    ], pr4
                     p_ds = root / 'prefill_ds'
                     (p_ds / 'matches').mkdir(parents=True)
                     (p_ds / 'video').mkdir(parents=True)
@@ -1605,6 +1625,7 @@ next();
                         '7S+ 12E# 5A# @won @t:10-20\n'
                         '7R+ 12E+ 5A- @lost @t:25-35\n'
                         '7S+ @won @t:40-48\n'
+                        '7R+ 12E+ @lost @t:50-58\n'
                         '---\n'
                         '@set: 20-25\n'
                         '7R+ @lost @t:10-15\n',

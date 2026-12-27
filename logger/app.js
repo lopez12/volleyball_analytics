@@ -134,6 +134,7 @@
   var trCompleteConfirm = false; // transient: inline confirmation when rival proposals remain
   var trUndoStack = [];          // transient: snapshots of { tr, tp } for current rally
   var trError = '';              // transient: inline error inside touch-review panel
+  var trNotice = '';             // transient: inline advisory notice inside touch-review panel
   var trAutoPaused = false;      // transient: auto-pause fired for current rally end+2s
   var trTimingPromptOpen = false; // transient: inline per-set offset/fps confirmation form
   var trTimingError = '';        // transient: inline validation error for offset/fps form
@@ -2352,6 +2353,7 @@
     trCompleteConfirm = false;
     trUndoStack = [];
     trError = '';
+    trNotice = '';
     trAutoPaused = false;
   }
 
@@ -2734,7 +2736,9 @@
       if (hasHuman) continue;
       var p = tp.own && tp.own[i];
       if (p && !p.dismissed && !usedCids[String(p.contact_id)]) {
-        var oItem = { list: 'own', idx: i, t: p.t, contact_id: p.contact_id, confidence: p.confidence };
+        var oItem = {
+          list: 'own', idx: i, t: p.t, contact_id: p.contact_id, confidence: p.confidence
+        };
         res.own.push(oItem);
         res.ownByIdx[i] = oItem;
         res.ordered.push(oItem);
@@ -2784,6 +2788,7 @@
     trSelectedProposal = { list: listKey, idx: idx };
     trCompleteConfirm = false;
     trError = '';
+    trNotice = '';
     videoController.pause();
     videoController.seekTo(Math.max(0, found.t));
     renderTouchReviewPanel();
@@ -2886,6 +2891,7 @@
     trSelectedProposal = null;
     trCompleteConfirm = false;
     trError = '';
+    trNotice = '';
     setActiveTouchReview(tr);
     setActiveTouchPrefill(tp);
     saveDraftNow();
@@ -2912,6 +2918,7 @@
     trSelectedProposal = null;
     trCompleteConfirm = false;
     trError = '';
+    trNotice = '';
     setActiveTouchPrefill(tp);
     saveDraftNow();
     renderTouchReviewPanel();
@@ -2976,6 +2983,7 @@
     trSelected = null;
     trSelectedProposal = null;
     trCompleteConfirm = false;
+    trNotice = '';
     trError = skipped
       ? ('Se aceptaron ' + accepted + ' propuesta(s); se omitieron ' + skipped + ' por conflicto de orden o ventana.')
       : '';
@@ -2985,6 +2993,62 @@
     renderTouchReviewPanel();
     renderRallies();
     renderTouchReviewSummary();
+  }
+
+  function trProposalTargetLabel(p, tokens) {
+    if (!p) return '';
+    if (p.list === 'own') {
+      var list = Array.isArray(tokens) ? tokens : [];
+      var tok = list[p.idx] || 'Propio';
+      return '→ ' + tok + ' (propio ' + (p.idx + 1) + '/' + list.length + ')';
+    }
+    return '→ Rival';
+  }
+
+  function trRetargetTimingInfo(selProp, rawT) {
+    var propT = vaRound3(selProp.t);
+    if (rawT == null || !isFinite(rawT)) {
+      return { t: propT, usesPlayhead: false, outsideTolerance: false, playheadT: null };
+    }
+    var curT = vaRound3(rawT);
+    var within = Math.abs(curT - propT) <= TR_PREFILL_ADJUST_WINDOW_S + 1e-6;
+    return {
+      t: within ? curT : propT,
+      usesPlayhead: within,
+      outsideTolerance: !within,
+      playheadT: curT
+    };
+  }
+
+  function trProposalRetargetDisplay(selProp, r, tr, rawT) {
+    var tokens = (tr && Array.isArray(tr.tokens)) ? tr.tokens : ((r && r.tokens) || []);
+    var tgtLabel = trProposalTargetLabel(selProp, tokens);
+    var nextIdx = trNextPendingIndex(tr);
+    var nextTok = (nextIdx >= 0 && tokens[nextIdx]) ? tokens[nextIdx] : '';
+    var info = trRetargetTimingInfo(selProp, rawT);
+    var rtLabel = fmtClockDec2(info.t);
+    var jRetargets = !!(nextTok && (selProp.list === 'rival' || selProp.idx !== nextIdx));
+    var kRetargets = selProp.list === 'own';
+    var parts = ['Y: aceptar ' + tgtLabel];
+    if (jRetargets) {
+      parts.push('J: reasignar a ' + nextTok + ' (propio ' + (nextIdx + 1) + '/' + tokens.length + ') en ' + rtLabel);
+    } else if (nextTok) {
+      parts.push('J: marcar ' + nextTok + ' en cursor');
+    }
+    if (kRetargets) {
+      parts.push('K: reasignar a Rival en ' + rtLabel);
+    } else {
+      parts.push('K: marcar Rival en cursor');
+    }
+    parts.push('U: rechazar');
+    var warnText = '';
+    if (info.outsideTolerance && (jRetargets || kRetargets)) {
+      var keysLabel = (jRetargets && kRetargets) ? 'J/K' : (jRetargets ? 'J' : 'K');
+      warnText = 'Cursor en ' + fmtClockDec2(info.playheadT) +
+        ' (> 0.30 s de la propuesta): ' + keysLabel + ' reasignará en ' + rtLabel +
+        '. Pulsa Esc o Deseleccionar para marcar en el cursor.';
+    }
+    return { hintText: parts.join(' · '), warnText: warnText };
   }
 
   function trResolveOwnTargetIdx(r, tr) {
@@ -3001,12 +3065,59 @@
     if (!r || !gradingActive()) return;
     if (isTouchReviewStale(r)) { trError = 'Revisión obsoleta: reinicia antes de marcar.'; renderTouchReviewPanel(); return; }
     var rawT = nowVideoTime();
+    var tr = trEnsureWorking(r);
+    var selProp = trFindActiveProposal(r, trSelectedProposal);
+    var nextIdx = trNextPendingIndex(tr);
+    if (selProp && (selProp.list === 'rival' || selProp.idx !== nextIdx)) {
+      if (nextIdx < 0) {
+        trError = 'No quedan tokens propios pendientes; usa H para extra.';
+        renderTouchReviewPanel();
+        return;
+      }
+      var rtInfo = trRetargetTimingInfo(selProp, rawT);
+      var rt = rtInfo.t;
+      var rtErr = trCheckTime(rt, r);
+      if (rtErr) { trError = rtErr; renderTouchReviewPanel(); return; }
+      var rtOrdErr = trCheckOwnOrder(tr.own, nextIdx, rt);
+      if (rtOrdErr) { trError = rtOrdErr; renderTouchReviewPanel(); return; }
+      var tpRt = copyTouchPrefill(r.touchPrefill);
+      var usedRt = trReviewedContactIds(r);
+      if (usedRt[String(selProp.contact_id)]) {
+        if (selProp.list === 'own' && tpRt && tpRt.own[selProp.idx]) tpRt.own[selProp.idx].dismissed = true;
+        else if (selProp.list === 'rival' && tpRt && tpRt.rival[selProp.idx]) tpRt.rival[selProp.idx].dismissed = true;
+        trSelectedProposal = null;
+        trError = 'Ese contacto ya está registrado en la revisión.';
+        trNotice = '';
+        setActiveTouchPrefill(tpRt);
+        saveDraftNow();
+        renderTouchReviewPanel();
+        return;
+      }
+      trPushUndo(r);
+      tr.own[nextIdx] = { t: rt, source: 'prefill_adjusted', contact_id: selProp.contact_id };
+      if (selProp.list === 'own' && tpRt && tpRt.own[selProp.idx]) tpRt.own[selProp.idx].dismissed = true;
+      else if (selProp.list === 'rival' && tpRt && tpRt.rival[selProp.idx]) tpRt.rival[selProp.idx].dismissed = true;
+      tr.status = 'partial';
+      trSelected = null;
+      trSelectedProposal = null;
+      trCompleteConfirm = false;
+      trError = '';
+      trNotice = rtInfo.outsideTolerance
+        ? ('Propuesta reasignada en ' + fmtClockDec2(rt) + ' (el cursor en ' + fmtClockDec2(rtInfo.playheadT) +
+            ' superaba ±0.30 s; pulsa Retroceso para deshacer y Esc para marcar en el cursor).')
+        : '';
+      setActiveTouchReview(tr);
+      if (tpRt) setActiveTouchPrefill(tpRt);
+      saveDraftNow();
+      renderTouchReviewPanel();
+      renderRallies();
+      renderTouchReviewSummary();
+      return;
+    }
     if (rawT == null) { trError = 'El video local no está listo.'; renderTouchReviewPanel(); return; }
     var t = vaRound3(rawT);
     var err = trCheckTime(t, r);
     if (err) { trError = err; renderTouchReviewPanel(); return; }
-    var tr = trEnsureWorking(r);
-    var nextIdx = trResolveOwnTargetIdx(r, tr);
     if (nextIdx < 0) {
       trError = 'No quedan tokens propios pendientes; usa H para extra.';
       renderTouchReviewPanel();
@@ -3028,6 +3139,7 @@
     trSelectedProposal = null;
     trCompleteConfirm = false;
     trError = '';
+    trNotice = '';
     setActiveTouchReview(tr);
     if (tp) setActiveTouchPrefill(tp);
     saveDraftNow();
@@ -3057,6 +3169,7 @@
     trSelectedProposal = null;
     trCompleteConfirm = false;
     trError = '';
+    trNotice = '';
     setActiveTouchReview(tr);
     if (tp) setActiveTouchPrefill(tp);
     saveDraftNow();
@@ -3071,11 +3184,54 @@
     if (!r || !gradingActive()) return;
     if (isTouchReviewStale(r)) { trError = 'Revisión obsoleta: reinicia antes de marcar.'; renderTouchReviewPanel(); return; }
     var rawT = nowVideoTime();
+    var tr = trEnsureWorking(r);
+    if (listKey === 'rival') {
+      var selOwn = trFindActiveProposal(r, trSelectedProposal);
+      if (selOwn && selOwn.list === 'own') {
+        var rtInfoOwn = trRetargetTimingInfo(selOwn, rawT);
+        var rt = rtInfoOwn.t;
+        var rtErr = trCheckTime(rt, r);
+        if (rtErr) { trError = rtErr; renderTouchReviewPanel(); return; }
+        var tpOwn = copyTouchPrefill(r.touchPrefill);
+        var usedOwn = trReviewedContactIds(r);
+        if (usedOwn[String(selOwn.contact_id)]) {
+          if (tpOwn && tpOwn.own[selOwn.idx]) tpOwn.own[selOwn.idx].dismissed = true;
+          trSelectedProposal = null;
+          trError = 'Ese contacto ya está registrado en la revisión.';
+          trNotice = '';
+          setActiveTouchPrefill(tpOwn);
+          saveDraftNow();
+          renderTouchReviewPanel();
+          return;
+        }
+        trPushUndo(r);
+        var insOwn = trInsertSortedTime(tr.rival, {
+          t: rt, source: 'prefill_adjusted', contact_id: selOwn.contact_id
+        });
+        tr.rival = insOwn.list;
+        if (tpOwn && tpOwn.own[selOwn.idx]) tpOwn.own[selOwn.idx].dismissed = true;
+        tr.status = 'partial';
+        trSelected = null;
+        trSelectedProposal = null;
+        trCompleteConfirm = false;
+        trError = '';
+        trNotice = rtInfoOwn.outsideTolerance
+          ? ('Propuesta reasignada en ' + fmtClockDec2(rt) + ' (el cursor en ' + fmtClockDec2(rtInfoOwn.playheadT) +
+              ' superaba ±0.30 s; pulsa Retroceso para deshacer y Esc para marcar en el cursor).')
+          : '';
+        setActiveTouchReview(tr);
+        if (tpOwn) setActiveTouchPrefill(tpOwn);
+        saveDraftNow();
+        renderTouchReviewPanel();
+        renderRallies();
+        renderTouchReviewSummary();
+        return;
+      }
+    }
     if (rawT == null) { trError = 'El video local no está listo.'; renderTouchReviewPanel(); return; }
     var t = vaRound3(rawT);
     var err = trCheckTime(t, r);
     if (err) { trError = err; renderTouchReviewPanel(); return; }
-    var tr = trEnsureWorking(r);
     trPushUndo(r);
     var tp = (listKey === 'rival' && r.touchPrefill && !isTouchPrefillStale(r))
       ? copyTouchPrefill(r.touchPrefill) : null;
@@ -3107,6 +3263,7 @@
     trSelectedProposal = null;
     trCompleteConfirm = false;
     trError = '';
+    trNotice = '';
     setActiveTouchReview(tr);
     if (tp) setActiveTouchPrefill(tp);
     saveDraftNow();
@@ -3124,6 +3281,7 @@
     trSelectedProposal = null;
     trCompleteConfirm = false;
     trError = '';
+    trNotice = '';
     if (prev && (Object.prototype.hasOwnProperty.call(prev, 'tr') || Object.prototype.hasOwnProperty.call(prev, 'tp'))) {
       setActiveTouchReview(prev.tr);
       setActiveTouchPrefill(prev.tp);
@@ -3150,6 +3308,7 @@
     trSelectedProposal = null;
     trCompleteConfirm = false;
     trError = '';
+    trNotice = '';
     if (arr[idx] && arr[idx].t != null) {
       videoController.pause();
       videoController.seekTo(arr[idx].t);
@@ -3188,6 +3347,7 @@
       trSelected = { list: trSelected.list, idx: inserted.idx };
     }
     trError = '';
+    trNotice = '';
     setActiveTouchReview(tr);
     saveDraftNow();
     renderTouchReviewPanel();
@@ -3208,6 +3368,7 @@
     }
     trSelected = null;
     trError = '';
+    trNotice = '';
     setActiveTouchReview(tr);
     saveDraftNow();
     renderTouchReviewPanel();
@@ -3224,6 +3385,7 @@
     trSelectedProposal = null;
     trCompleteConfirm = false;
     trError = '';
+    trNotice = '';
     setActiveTouchReview({
       tokens: (r.tokens || []).slice(),
       status: 'partial',
@@ -3270,6 +3432,7 @@
     trSelected = null;
     trSelectedProposal = null;
     trError = '';
+    trNotice = '';
     setActiveTouchReview(tr);
     saveDraftNow();
     var curSet = currentSet();
@@ -3426,6 +3589,7 @@
       trSelectedProposal = null;
       trCompleteConfirm = false;
       trError = '';
+      trNotice = '';
       renderTouchReviewPanel();
       return;
     }
@@ -3452,7 +3616,28 @@
     return { lo: lo, hi: hi };
   }
 
+  function updateTouchReviewProposalTiming() {
+    var hintEl = byId('tr-proposal-target-hint');
+    var warnEl = byId('tr-proposal-retarget-warn');
+    var warnTextEl = byId('tr-proposal-retarget-warn-text');
+    if (!hintEl && !warnEl) return;
+    if (!touchReviewMode || !trSelectedProposal) return;
+    var r = activeRallyObject();
+    if (!r || isTouchReviewStale(r)) return;
+    var selProp = trFindActiveProposal(r, trSelectedProposal);
+    if (!selProp) return;
+    var tr = r.touchReview ? r.touchReview : {
+      tokens: (r.tokens || []).slice(),
+      own: (r.tokens || []).map(function () { return { t: null }; })
+    };
+    var disp = trProposalRetargetDisplay(selProp, r, tr, nowVideoTime());
+    if (hintEl) hintEl.textContent = disp.hintText;
+    if (warnTextEl) warnTextEl.textContent = disp.warnText;
+    if (warnEl) warnEl.hidden = !disp.warnText;
+  }
+
   function updateTouchReviewPlayhead() {
+    updateTouchReviewProposalTiming();
     var ph = byId('tr-timeline-playhead');
     if (!ph) return;
     var lo = parseFloat(ph.getAttribute('data-lo'));
@@ -3526,8 +3711,8 @@
           (p.list === 'rival' ? ' lg-tr-tl__marker--rival-p' : '') +
           (low ? ' is-low-conf' : '') +
           (isSel ? ' is-selected' : '');
-        var pLabel = (p.list === 'own' ? (tr.tokens[p.idx] || 'Propio') : 'Rival') +
-          ' propuesta ' + fmtClockDec2(p.t) + ' (' + Math.round(p.confidence * 100) + '%)';
+        var pTarget = trProposalTargetLabel(p, tr.tokens);
+        var pLabel = pTarget + ' · ' + fmtClockDec2(p.t) + ' (' + Math.round(p.confidence * 100) + '%)';
         bits.push(tlItem(
           cls,
           pct(p.t),
@@ -3540,8 +3725,13 @@
     var cur = nowVideoTime();
     var phPct = (cur != null) ? pct(cur) : '0';
     var phHidden = (cur == null) ? ' hidden' : '';
+    var selPropTl = (touchReviewMode && !stale) ? trFindActiveProposal(r, trSelectedProposal) : null;
+    var tlTargetHtml = selPropTl
+      ? '<span class="lg-tr-tl__target">' + esc(trProposalTargetLabel(selPropTl, tr.tokens)) + '</span>'
+      : '';
     return '<div class="lg-tr-timeline" aria-label="Línea de tiempo del rally">' +
       '<div class="lg-tr-timeline__labels"><span>' + esc(fmtClockDec2(b.lo)) + '</span>' +
+        tlTargetHtml +
         '<span>' + esc(fmtClockDec2(b.hi)) + '</span></div>' +
       '<div class="lg-tr-timeline__track">' +
         '<div class="lg-tr-tl__rail" aria-hidden="true"></div>' +
@@ -3644,6 +3834,7 @@
       : '';
 
     var prefillBarHtml = '';
+    var proposalTargetHtml = '';
     var prefillActionsHtml = '';
     if (act.hasPrefill && !stale) {
       var pfCounter = 'Propuestas ' + act.own.length + '/' + tr.tokens.length +
@@ -3654,6 +3845,25 @@
         return p.confidence >= TR_PREFILL_CONFIDENCE_THRESHOLD;
       }).length;
       prefillBarHtml = '<div class="lg-tr-prefill-bar"><span>' + esc(pfCounter) + '</span></div>';
+      var selProp = touchReviewMode ? trFindActiveProposal(r, trSelectedProposal) : null;
+      if (selProp) {
+        var tgtLabel = trProposalTargetLabel(selProp, tr.tokens);
+        var rtDisp = trProposalRetargetDisplay(selProp, r, tr, nowVideoTime());
+        proposalTargetHtml =
+          '<div class="lg-tr-proposal-target" role="status" aria-live="polite">' +
+            '<span>Propuesta seleccionada: ' + esc(fmtClockDec2(selProp.t)) + ' (' +
+              Math.round(selProp.confidence * 100) + '%) <strong>' + esc(tgtLabel) + '</strong></span>' +
+            '<span id="tr-proposal-target-hint" class="lg-tr-proposal-target__hint">' +
+              esc(rtDisp.hintText) +
+            '</span>' +
+            '<div id="tr-proposal-retarget-warn" class="lg-tr-proposal-target__warn" role="alert"' +
+              (rtDisp.warnText ? '' : ' hidden') + '>' +
+              '<span id="tr-proposal-retarget-warn-text">' + esc(rtDisp.warnText) + '</span>' +
+              '<button type="button" class="lg-btn-ghost lg-tr-btn lg-tr-proposal-target__deselect"' +
+                ' data-tr-action="deselect">Deseleccionar (Esc)</button>' +
+            '</div>' +
+          '</div>';
+      }
       if (touchReviewMode && (act.ordered.length > 0)) {
         prefillActionsHtml =
           '<div class="lg-tr-panel__actions">' +
@@ -3810,6 +4020,10 @@
       ? '<p class="lg-error" role="alert" style="display:block">' + esc(trError) + '</p>'
       : '';
 
+    var noticeHtml = trNotice
+      ? '<p class="lg-tr-notice" role="status" aria-live="polite">' + esc(trNotice) + '</p>'
+      : '';
+
     var noteHtml = '';
     if (!stale && touchReviewMode) {
       noteHtml = '<input type="text" id="tr-note" class="lg-va-note-input" placeholder="Nota opcional sobre los toques…" aria-label="Nota de toques" value="' + esc(tr.note || '') + '">';
@@ -3826,11 +4040,11 @@
         '<span class="lg-va-status">' + esc(summary) + '</span>' +
       '</div>' +
       offsetHintHtml + staleHtml + prefillBarHtml + timelineHtml +
-      actionsHtml + prefillActionsHtml + confirmHtml +
+      actionsHtml + proposalTargetHtml + prefillActionsHtml + confirmHtml +
       '<div class="lg-tr-chips">' + (ownChips || '<span class="lg-chips__empty">Rally sin tokens propios (solo rival / extra).</span>') + '</div>' +
       ((extraChips || rivalChips || rivalPropChips) ? '<div class="lg-tr-chips">' + extraChips + rivalChips + rivalPropChips + '</div>' : '') +
       (hintPills ? '<div class="lg-tr-chips"><span class="lg-tr-group-label">Pistas sin asignar</span>' + hintPills + '</div>' : '') +
-      editorHtml + errHtml + noteHtml;
+      editorHtml + errHtml + noticeHtml + noteHtml;
   }
 
   function trCollectStats() {
@@ -6387,6 +6601,7 @@
         trSelectedProposal = null;
         trCompleteConfirm = false;
         trError = '';
+        trNotice = '';
         renderTouchReviewPanel();
         e.preventDefault();
         return;
