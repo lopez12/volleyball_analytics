@@ -47,6 +47,17 @@ REVIEW_CATEGORIES_PHASE2 = (
     'ball_lost',
     'upstream',
 )
+# Phase 3 error categories (#74).
+REVIEW_CATEGORIES_PHASE3 = (
+    'wrong_action',
+    'wrong_grade',
+    'threshold',
+    'rule_gap',
+    'wrong_outcome',
+    'wrong_jersey_flagged',
+    'wrong_jersey_unflagged',
+    'upstream',
+)
 UNKNOWN = '?'
 
 
@@ -304,6 +315,14 @@ def compare_sample(sample, work_dir=None, teams_dir=None):
                 trajectories = _load_trajectories(traj_path, expected, issues)
             result = compare_trajectories(rally, doc, trajectories, sample['purpose'])
             blocks.append(format_trajectory_block(rally, result, sample))
+        elif sample['phase'] == 3:
+            events_path = rally_events_path(dataset, rally['rally_id'], work_dir)
+            expected = rally['rally_id'].split(':', 1)[0], rally['set'], rally['rally_id']
+            events_doc = (
+                _load_events(events_path, expected, issues) if events_path.is_file() else None
+            )
+            result = compare_events(rally, events_doc, sample['purpose'])
+            blocks.append(format_events_block(rally, result, sample))
         else:
             result = compare_rally(rally, doc, sample['phase'], sample['purpose'])
             blocks.append(format_sheet_block(rally, result, sample))
@@ -609,6 +628,181 @@ def format_trajectory_block(rally, result, sample):
         f'own side {rally.get("own_side") or "?"}'
     )
     return '\n'.join([header, f'human        : {tokens} @{mark}', *result['lines']])
+
+
+def rally_events_path(dataset, rally_id, work_dir=None):
+    """Return the per-rally Phase 3 events file for ``'<match>:<sN-rM>'``."""
+    path = rally_contacts_path(dataset, rally_id, work_dir)
+    return path.with_name(path.name.replace('.contacts.json', '.events.json'))
+
+
+def _load_events(path, expected, issues):
+    """Read and check one rally's events.json; None (with an ERROR) if unusable."""
+    from video_ai.phase3 import validate_events
+
+    try:
+        data = read_json(path)
+    except (OSError, ValueError) as exc:
+        issues.append((ERROR, path.name, f'cannot be read: {exc}'))
+        return None
+    found_issues = validate_events(data)
+    issues += [(sev, f'{path.name}:{where}', msg) for sev, where, msg in found_issues]
+    if any(sev == ERROR for sev, _, _ in found_issues):
+        return None
+    rallies = data.get('rallies') or []
+    rid = rallies[0].get('rally_id') if len(rallies) == 1 else None
+    found = (data.get('match_file'), data.get('set_index'), rid)
+    if found != expected:
+        issues.append((ERROR, path.name, f'is for {found}, expected {expected}'))
+        return None
+    return data
+
+
+_GRADE_STEPS = {'#': 0, '+': 1, '!': 2, '-': 3}
+
+
+def _parse_human_token(token):
+    if not token or len(token) < 2:
+        return None, None, None
+    grade = token[-1]
+    action = token[-2]
+    jersey = token[:-2] or None
+    return jersey, action, grade
+
+
+def _format_outcome_str(outcome):
+    if not outcome or not outcome.get('result'):
+        return '?'
+    cause = outcome.get('cause')
+    return f'@{outcome["result"]}:{cause}' if cause else f'@{outcome["result"]}'
+
+
+def compare_events(rally, events_doc, purpose):
+    """Token-by-token Phase 3 comparison of a human rally line against ``events.json``."""
+
+    def row(item, human_value, model_value, auto):
+        return {
+            'rally_id': rally['rally_id'],
+            'phase': 3,
+            'purpose': purpose,
+            'item': item,
+            'human': human_value,
+            'model': model_value,
+            'auto': auto,
+            'verdict': '',
+            'error_category': '',
+            'note': '',
+        }
+
+    human_tokens = list(rally.get('human_tokens') or [])
+    human_out = _format_outcome_str(rally.get('outcome'))
+    if events_doc is None or not events_doc.get('rallies'):
+        return {
+            'rows': [row('outcome', human_out, '', 'no_output')],
+            'lines': [
+                f'human : {" ".join(human_tokens) or "(no own touches)"} {human_out}',
+                'draft : no events output',
+            ],
+            'diffs': [],
+        }
+
+    ev = events_doc['rallies'][0]
+    model_touches = list(ev.get('touches') or [])
+    model_tokens = [f'{t["jersey"] or ""}{t["action"]}{t["grade"]}' for t in model_touches]
+    model_out = _format_outcome_str(ev.get('outcome'))
+    flagged_rally = bool(ev.get('needs_review'))
+    rows = []
+    diffs = []
+
+    shared = min(len(human_tokens), len(model_tokens))
+    for i in range(shared):
+        h_j, h_a, h_g = _parse_human_token(human_tokens[i])
+        mt = model_touches[i]
+        m_j = mt.get('jersey')
+        m_a = mt.get('action')
+        m_g = mt.get('grade')
+        t_flags = set(mt.get('flags') or [])
+        flagged = bool(t_flags)
+
+        if h_a == m_a:
+            a_auto = 'match'
+            diffs.append(f'{m_a} =')
+        else:
+            a_auto = 'diff,flagged' if ('ambiguous_action' in t_flags or flagged) else 'diff'
+            diffs.append(f'action {h_a} -> {m_a}' + (' (flagged)' if flagged else ''))
+        rows.append(row(f'touch{i + 1}_action', h_a or '', m_a or '', a_auto))
+
+        m_j_label = m_j if m_j is not None else 'team'
+        if (h_j or 'team') == m_j_label:
+            j_auto = 'match'
+        elif m_j is None or 'low_id_confidence' in t_flags or flagged:
+            j_auto = 'flagged'
+            diffs.append(f'{m_a} jersey {h_j or "team"} -> {m_j_label} (flagged)')
+        else:
+            j_auto = 'diff'
+            diffs.append(f'{m_a} jersey {h_j or "team"} -> {m_j_label}')
+        rows.append(row(f'touch{i + 1}_jersey', h_j or '', m_j_label, j_auto))
+
+        if h_g == m_g:
+            g_auto = 'match'
+        elif h_g in _GRADE_STEPS and m_g in _GRADE_STEPS:
+            step = abs(_GRADE_STEPS[h_g] - _GRADE_STEPS[m_g])
+            suffix = '_flagged' if flagged else ''
+            g_auto = f'diff_{step}_step{suffix}'
+            diffs.append(
+                f'{m_a} grade {h_g} -> {m_g} ({step} step' + (', flagged' if flagged else '') + ')'
+            )
+        else:
+            g_auto = 'diff,flagged' if flagged else 'diff'
+            diffs.append(f'{m_a} grade {h_g} -> {m_g}')
+        rows.append(row(f'touch{i + 1}_grade', h_g or '', m_g or '', g_auto))
+
+    for i in range(shared, len(human_tokens)):
+        rows.append(row(f'missing{i + 1}', human_tokens[i], '', 'missing'))
+        diffs.append(f'missing {human_tokens[i]}')
+    for i in range(shared, len(model_tokens)):
+        mt = model_touches[i]
+        m_auto = 'extra,flagged' if mt.get('flags') else 'extra'
+        rows.append(row(f'extra{i + 1}', '', model_tokens[i], m_auto))
+        diffs.append(f'extra {model_tokens[i]}')
+
+    if human_out == model_out:
+        o_auto = 'match'
+        diffs.append('outcome =')
+    else:
+        o_auto = 'diff,flagged' if flagged_rally else 'diff'
+        diffs.append(
+            f'outcome {human_out} -> {model_out}' + (' (flagged)' if flagged_rally else '')
+        )
+    rows.append(row('outcome', human_out, model_out, o_auto))
+
+    flag_parts = []
+    for mt in model_touches:
+        for reason in mt.get('flags') or []:
+            flag_parts.append(f'{reason} ({mt["action"]})')
+    for reason in ev.get('review_reasons') or []:
+        entry = reason
+        if not any(fp.startswith(f'{reason} (') for fp in flag_parts) and entry not in flag_parts:
+            flag_parts.append(entry)
+
+    draft_line = ' '.join([*model_tokens, model_out])
+    if flag_parts:
+        draft_line += f'   flags: {", ".join(flag_parts)}'
+    lines = [
+        f'human : {" ".join(human_tokens) or "(no own touches)"} {human_out}',
+        f'draft : {draft_line}',
+        f'diff  : {" · ".join(diffs)}',
+    ]
+    return {'rows': rows, 'lines': lines, 'diffs': diffs}
+
+
+def format_events_block(rally, result, sample):
+    """Render one rally of the Phase 3 comparison sheet."""
+    header = (
+        f'{rally["rally_id"]}   @t:{format_t(rally["start"])}-{format_t(rally["end"])}   '
+        f'{sample["purpose"]}, seed {_seed_label(sample)}'
+    )
+    return '\n'.join([header, *result['lines']])
 
 
 def review_csv(rows):
