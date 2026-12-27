@@ -33,6 +33,8 @@ video_ai/
 ├── ballistics.py    # robust 3D constant-gravity fit for one ball flight (stdlib)
 ├── trajectories.py  # Phase 2 trajectories.json: flights, destinations, zones, checks (stdlib)
 ├── phase2.py        # trajectories: contacts + cached detections -> trajectories.json (stdlib)
+├── phase3.py        # Phase 3: actions, grading rules, outcomes, draft export (stdlib)
+├── grading_rules.v1.json  # versioned Phase 3 grading rules (initial defaults, uncalibrated)
 ├── topdown.py       # top-down SVG of a rally's trajectories (stdlib)
 ├── tracking.py      # player tracks across frames (stdlib)
 ├── jersey.py        # closed-set jersey-number and shirt-name reader (OCR model + CTC scoring)
@@ -134,6 +136,9 @@ python -m video_ai align-contacts --dataset nova/atlas-chapalita-cup-2026 --matc
 python -m video_ai export-touch-prefill --dataset nova/atlas-chapalita-cup-2026 --match 04_cuervas
 python -m video_ai trajectories --sample video_ai/work/nova/atlas-chapalita-cup-2026/samples/phase1-tune-seed7.json
 python -m video_ai validate-trajectories path/to/s1-r5.trajectories.json --contacts path/to/s1-r5.contacts.json
+python -m video_ai events --sample video_ai/work/nova/atlas-chapalita-cup-2026/samples/phase1-tune-seed7.json
+python -m video_ai validate-events path/to/s1-r5.events.json
+python -m video_ai export-log --sample video_ai/work/nova/atlas-chapalita-cup-2026/samples/phase1-tune-seed7.json
 ```
 
 `python -m video_ai <command> --help` lists every option. `run-rallies` caches detections and
@@ -828,3 +833,47 @@ Touch-review schema v2 extends R15 only: marks in `own`, `own_extra` and `rival`
 require an integer `contact_id`; human marks forbid it. These fields are metadata only and do
 not add team, action, grade, outcome or zone labels. R15 continues to accept v1 unchanged;
 the logger's export behavior is outside this contract step.
+
+## Phase 3: action classification, grading & draft log export (#74)
+
+`video_ai/phase3.py` (standard library only) turns Phase 1 `contacts.json` and Phase 2
+`trajectories.json` (plus optional human labels from `teams/<dataset>/video/<match>.landings.json`)
+into structured events, a validated draft `.txt` match log, and a `review.json` checklist.
+
+```bash
+python -m video_ai events --contacts s1-r5.contacts.json --traj s1-r5.trajectories.json --own-side near --out s1-r5.events.json
+python -m video_ai events --sample video_ai/work/<dataset>/samples/phase1-tune-seed7.json
+python -m video_ai validate-events s1-r5.events.json
+python -m video_ai export-log --events s1-r5.events.json --manifest video_ai/manifests/<dataset>/<match>.json --out video_ai/work/<dataset>/<match>/
+python -m video_ai export-log --sample video_ai/work/<dataset>/samples/phase1-tune-seed7.json
+python -m video_ai compare-rallies --sample video_ai/work/<dataset>/samples/phase3-tune-seedreuse.json
+```
+
+- **Configurable, versioned rules (`grading_rules.v1.json`).** Thresholds for reception/defense
+  target radii and arc windows, attack line uncertainty and `block_touch_out`, serve, block and
+  set heuristics, rally lead/tail/dead-gap timing, `id_policy` (`min_id_confidence` → bare team
+  token), `ungraded_policy` (flagged placeholder grade) and review confidence floors live in one
+  JSON file. Values are initial uncalibrated defaults; tuning bumps `rules_version`.
+- **Human-first landing resolution.** Explicit human labels in `*.landings.json` always take
+  precedence via `video_ai.landings.landing_for_rally`. A human `net`, `not_visible` or `none`
+  label never falls back to a Phase 2 model floor estimate. Without a human label, Phase 2's
+  terminal landing is used only when unflagged; flagged or missing landings produce `OUT-6`
+  (`ambiguous_outcome`).
+- **Action state machine & grading rules.** Classifies `S`/`R`/`E`/`A`/`D`/`B` (`ACT-1..ACT-7`;
+  block touches do not consume a possession touch), computes pure trajectory metrics
+  (`flight_time_s`, `apex_height_m`, target distance, net distance, speed with uncertainty),
+  grades passes (`REC-1..REC-4`), attacks (`AT-1..AT-5`), serves (`SRV-1..SRV-3`), blocks
+  (`BLK-1..BLK-3`) and sets (`SET-1..SET-2`), and infers outcomes (`OUT-1..OUT-6`). Hard
+  invariants enforce "grade the touch, not the scoreboard": `#` on the final own `A`/`S`/`B`
+  requires `@won`, `@won:re` never carries `#` on the last own touch, `@won:se` has zero own
+  touches, and `-` on the final own `A`/`S`/`B` requires `@lost` (no non-final `A-`/`S-`/`B-`).
+- **Safe, gated export.** `export-log` imports `ACTIONS`/`GRADES` from `analytics.py`, formats
+  `@t:` to 1 decimal (dropping `.0`, rounded before clamping to `>= 0` and `>= prev_end`), emits
+  no comments in `.draft.txt`, refuses to write under `teams/`, `docs/` or `data/`, runs
+  `validate_logs.validate_file` (failing and removing the draft on any `ERROR`), and verifies
+  an exact `analytics.parse_log` round trip. `review.json` lists every flagged rally/touch with
+  draft line numbers, `@t:` windows, contact ids, validator warnings and per-set scoreboard
+  reconciliation hints (never auto-corrected).
+- **Phase 3 comparison view.** `compare-rallies` on a `--phase 3` sample aligns human and draft
+  tokens (`touch<N>_action`, `touch<N>_jersey`, `touch<N>_grade`, `extra<N>`/`missing<N>`,
+  `outcome`) and writes `rally_review.csv` with the Phase 3 error categories.
