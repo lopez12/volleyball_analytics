@@ -1953,12 +1953,24 @@
         await waitFor(function () {
             var tgt = panel.querySelector('.lg-tr-proposal-target');
             var tlTgt = panel.querySelector('.lg-tr-tl__target');
-            return !!tgt && !!tlTgt && tgt.textContent.includes('→ 7S+ (propio 1/3)') &&
+            var warn = panel.querySelector('#tr-proposal-retarget-warn');
+            return !!tgt && !!tlTgt && !!warn && warn.hidden &&
+                tgt.textContent.includes('→ 7S+ (propio 1/3)') &&
+                tgt.textContent.includes('en 0:11.00') &&
                 tlTgt.textContent.includes('→ 7S+ (propio 1/3)');
         }, 'own proposal target visible in panel and timeline');
         var ownMarker = panel.querySelector('.lg-tr-tl__marker--proposal[data-tr-select-proposal="own:0"]');
         assert(ownMarker && ownMarker.getAttribute('title').includes('→ 7S+ (propio 1/3)'),
             'Own marker tooltip missing target');
+        checkNoOverflowAndTargets('#analysis-touch-review-panel button, #analysis-touch-review-panel .lg-tr-chip');
+        // Disclose fallback timestamp when playhead drifts > 0.30 s from the selected proposal (Set 1 offset = 1.5 s).
+        vid1.setTime(11.65 + 1.5);
+        await waitFor(function () {
+            var warn = panel.querySelector('#tr-proposal-retarget-warn');
+            return !!warn && !warn.hidden &&
+                warn.textContent.includes('0:11.65') &&
+                warn.textContent.includes('0:11.00');
+        }, 'outside-tolerance retarget warning visible');
         checkNoOverflowAndTargets('#analysis-touch-review-panel button, #analysis-touch-review-panel .lg-tr-chip');
         document.querySelector('[data-tr-select-proposal="rival:0"]').click();
         await waitFor(function () {
@@ -1976,30 +1988,91 @@
             return;
         }
 
-        // #107: own -> rival retarget (K) + optional −1 token shift + Backspace undo (both steps).
+        // #107: own -> rival retarget (K) + Backspace undo (optional shift deferred).
         document.querySelector('[data-tr-select-proposal="own:0"]').click();
+        await waitFor(function () {
+            return !!panel.querySelector('#tr-proposal-retarget-warn') &&
+                panel.querySelector('#tr-proposal-retarget-warn').hidden;
+        }, 'warning hidden at proposal timestamp');
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true }));
         await waitFor(function () {
             return panel.textContent.includes('Rival: 1') &&
-                !!panel.querySelector('.lg-tr-shift-offer') &&
+                !panel.querySelector('.lg-tr-shift-offer') &&
+                !panel.querySelector('.lg-tr-notice') &&
                 !!panel.querySelector('.lg-tr-chip--missing');
-        }, 'K retargeted own:0 to rival and offered shift');
-        document.querySelector('[data-tr-action="shift-own-proposals"]').click();
-        await waitFor(function () {
-            return !!panel.querySelector('[data-tr-select-proposal="own:1"]') &&
-                !panel.querySelector('[data-tr-select-proposal="own:2"]') &&
-                !panel.querySelector('.lg-tr-shift-offer');
-        }, 'shifted own:2 into own:1');
-        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
-        await waitFor(function () {
-            return !!panel.querySelector('[data-tr-select-proposal="own:2"]') &&
-                !panel.querySelector('[data-tr-select-proposal="own:1"]');
-        }, 'Backspace undid shift');
+        }, 'K retargeted own:0 to rival cleanly');
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
         await waitFor(function () {
             return !!panel.querySelector('[data-tr-select-proposal="own:0"]') &&
                 panel.textContent.includes('Rival: 0');
         }, 'Backspace undid K retarget');
+
+        // #107: outside-tolerance (> 0.30 s) retarget warns, records fallback + notice, and deselect allows manual mark.
+        document.querySelector('[data-tr-select-proposal="own:0"]').click();
+        vid1.setTime(11.65 + 1.5);
+        await waitFor(function () {
+            var warn = panel.querySelector('#tr-proposal-retarget-warn');
+            return !!warn && !warn.hidden &&
+                warn.textContent.includes('0:11.65') &&
+                warn.textContent.includes('0:11.00');
+        }, 'outside-tolerance warning shown before K');
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true }));
+        await waitFor(function () {
+            var notice = panel.querySelector('.lg-tr-notice');
+            return panel.textContent.includes('Rival: 1') &&
+                panel.textContent.includes('0:11.00 · IA*') &&
+                !!notice && notice.textContent.includes('0:11.00') &&
+                notice.textContent.includes('0:11.65');
+        }, 'outside-tolerance K recorded fallback time with notice');
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
+        await waitFor(function () {
+            return !!panel.querySelector('[data-tr-select-proposal="own:0"]') &&
+                panel.textContent.includes('Rival: 0') &&
+                !panel.querySelector('.lg-tr-notice');
+        }, 'Backspace undid outside-tolerance K retarget');
+
+        // Deselect from warning lets K mark a manual rival touch at the playhead time (11.65 s).
+        document.querySelector('[data-tr-select-proposal="own:0"]').click();
+        vid1.setTime(11.65 + 1.5);
+        await waitFor(function () {
+            var warn = panel.querySelector('#tr-proposal-retarget-warn');
+            return !!warn && !warn.hidden;
+        }, 'warning visible before Deseleccionar');
+        panel.querySelector('#tr-proposal-retarget-warn [data-tr-action="deselect"]').click();
+        await waitFor(function () {
+            return !panel.querySelector('.lg-tr-proposal-target');
+        }, 'Deseleccionar cleared proposal selection');
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true }));
+        await waitFor(function () {
+            return panel.textContent.includes('Rival: 1') &&
+                panel.textContent.includes('0:11.65') &&
+                !panel.textContent.includes('0:11.65 · IA') &&
+                !!panel.querySelector('[data-tr-select-proposal="own:0"]');
+        }, 'K after Deseleccionar marked manual rival at playhead');
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
+        await waitFor(function () {
+            return panel.textContent.includes('Rival: 0');
+        }, 'Backspace undid manual rival mark');
+
+        // #107: inside-tolerance (<= 0.30 s) retarget uses playhead with no warning or notice.
+        document.querySelector('[data-tr-select-proposal="own:0"]').click();
+        vid1.setTime(11.20 + 1.5);
+        await waitFor(function () {
+            var warn = panel.querySelector('#tr-proposal-retarget-warn');
+            var hint = panel.querySelector('#tr-proposal-target-hint');
+            return !!warn && warn.hidden && !!hint && hint.textContent.includes('en 0:11.20');
+        }, 'inside-tolerance hint updated to playhead time');
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true }));
+        await waitFor(function () {
+            return panel.textContent.includes('Rival: 1') &&
+                panel.textContent.includes('0:11.20 · IA*') &&
+                !panel.querySelector('.lg-tr-notice');
+        }, 'inside-tolerance K used playhead time without notice');
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
+        await waitFor(function () {
+            return !!panel.querySelector('[data-tr-select-proposal="own:0"]') &&
+                panel.textContent.includes('Rival: 0');
+        }, 'Backspace undid inside-tolerance K retarget');
 
         // #107: rival -> own retarget (J) + Backspace undo.
         document.querySelector('[data-tr-select-proposal="rival:0"]').click();
