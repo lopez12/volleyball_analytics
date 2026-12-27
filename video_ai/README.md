@@ -512,11 +512,34 @@ missing from the log (`own_extra`) and rival contacts, all in the `@t:` / YouTub
 library.
 
 ```bash
-python -m video_ai eval-touch-review --dataset nova/atlas-chapalita-cup-2026 --match 03_arcano
 python -m video_ai eval-touch-review --dataset nova/atlas-chapalita-cup-2026 --match 03_arcano \
-    --review path/to/03_arcano.touch-review.json --with-corrections --json r.json --csv r.csv
+    --review-mode unassisted
+python -m video_ai eval-touch-review --dataset nova/atlas-chapalita-cup-2026 --match 04_cuervas \
+    --review path/to/04_cuervas.touch-review.json --with-corrections --json r.json --csv r.csv
 ```
 
+- **Provenance and independent metrics (`--review-mode`).** Independent detector P/R/F1 is
+  reported **only** when `--review-mode unassisted` is passed, the sidecar carries no prefill
+  evidence (schema v1, no `prefill` / `prefill_adjusted` marks, no `contact_id`), **and** the
+  predictions are raw model output (not `--with-corrections` and no scored contacts file with
+  `source: "human"`, `corrections_applied`, or `deleted_contacts`). In `auto` mode (the default),
+  schema v2 / prefill sidecars are classified `assisted`, and schema v1 sidecars are classified
+  `unverified` — because the Match Logger emits v1 whenever zero proposals are accepted, absence
+  of prefill metadata does not prove a blind review. Passing `--review-mode unassisted` on a
+  sidecar with prefill evidence fails (exit 1); passing `--review-mode assisted` forces
+  diagnostic mode even when a session had zero accepted proposals. Passing `--with-corrections`
+  (or scoring any contacts file with human corrections) sets
+  `provenance.prediction_source = "corrections_merged"`, keeps `independent.available = false`,
+  withholds `metrics` / `metrics_clean`, and routes output to the non-independent `diagnostic`
+  comparison even when `--review-mode unassisted` is given. In both `assisted`, `unverified`,
+  and `corrections_merged` runs, `metrics` / `metrics_clean` are `null`,
+  `independent.available` is `false`, and `diagnostic` / `diagnostic_clean` report only
+  non-independent counts at 0.15 s broken down by mark source (`prefill`, `prefill_adjusted`,
+  `manual`) with unmatched predictions labelled `unmatched_prediction` rather than
+  `false_detection`. A manual mark inside an assisted rally stays `assisted_mixed` (and a
+  zero-prefill rally inside an assisted session stays `assisted_manual_only`), never
+  independent. Rejected proposals are not recorded in the sidecar (`rejections_recorded:
+  false`) and are never inferred from absent acceptances.
 - **Inputs.** The sidecar (default beside the log; `--review` overrides it) is loaded and
   validated against the log; its R15 warnings are printed and only valid rallies are used. A
   sidecar whose `match_file` is not `--match`, or whose non-null `dataset` is not `--dataset`, is
@@ -573,15 +596,22 @@ python -m video_ai eval-touch-review --dataset nova/atlas-chapalita-cup-2026 --m
   own prediction is token i, positional over every own prediction, including one the gap
   ignores), the baseline the aligner must beat. `ignored_predictions` counts the gap-zone
   predictions left out of `predictions` (totals and per-rally rows alike).
-- **Outputs.** A text report on stdout; `--json` writes the full report (including the per-event
-  rows for every prediction set, gap-zone rows with category `ignored`, and per rally `scope`
-  and `gap_zones`, with `null` for an open end; `scope` is `null` for unscored rallies);
-  `--csv` writes one row per event of the `all` set (gap-zone predictions as `category=ignored`) with
-  `rally_id,set,rally,event,team_human,team_pred,t_human,t_pred,dt,category,token,jersey_pred`
-  (`event` is `own`, `own_extra`, `rival` or `prediction`). Existing `--json`/`--csv` files are
-  not overwritten without `--force`, and `--json` and `--csv` must name different files. The
-  exit code is 1 when the sidecar is missing, unusable or for another match/dataset, the
-  manifest is invalid, an output file cannot be written, or no rally could be scored.
+- **Outputs.** A text report on stdout; `--json` writes the full report (including `provenance`,
+  `independent`, `metrics`/`metrics_clean` when `independent.available` or
+  `diagnostic`/`diagnostic_clean` otherwise, per-event rows for every prediction set with
+  `mark_source`, gap-zone rows with category `ignored`, and per rally `provenance`,
+  `mark_sources`, `scope` and `gap_zones`, with `null` for an open end; `scope` is `null` for
+  unscored rallies); `--csv` writes one row per event of the `all` set (gap-zone predictions as
+  `category=ignored`, non-independent unmatched predictions as `category=unmatched_prediction`)
+  with
+  `rally_id,set,rally,event,team_human,team_pred,t_human,t_pred,dt,category,token,jersey_pred,mark_source`
+  (`event` is `own`, `own_extra`, `rival` or `prediction`; `mark_source` is `prefill`,
+  `prefill_adjusted`, `manual`, or empty for unmatched/ignored predictions). Existing
+  `--json`/`--csv` files are not overwritten without `--force`, and `--json` and `--csv` must
+  name different files. The exit code is 1 when the sidecar is missing, unusable or for another
+  match/dataset, `--review-mode unassisted` contradicts prefill evidence, the manifest is
+  invalid, an output file cannot be written, or no rally could be scored (in which case any
+  partial report still prints `independent evaluation: not available`).
 
 Example (synthetic test data, abridged):
 

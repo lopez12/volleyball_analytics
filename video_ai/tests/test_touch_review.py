@@ -199,13 +199,14 @@ def setup(tmp_path, teams_dir, dataset):
     }
 
 
-def _run(setup, **kwargs):
+def _run(setup, review_mode='unassisted', **kwargs):
     return run_touch_review(
         setup['dataset'],
         MATCH,
         work_dir=setup['work'],
         teams_dir=setup['teams'],
         manifests_dir=setup['manifests'],
+        review_mode=review_mode,
         **kwargs,
     )
 
@@ -330,15 +331,25 @@ def test_with_corrections_toggle(setup, dataset):
             'corrections': [{'id': 4, 'team': 'own', 'jersey': '8'}, {'id': 5, 'delete': True}],
         },
     )
-    raw = _row(_run(setup), '01_alpha:s1-r3')['all']
+    raw_report = _run(setup)
+    raw = _row(raw_report, '01_alpha:s1-r3')['all']
     assert (raw['correct'], raw['wrong_team'], raw['false_detection']) == (2, 2, 1)
+    assert raw_report['independent']['available'] is True
+    assert raw_report['provenance']['prediction_source'] == 'raw_model'
+
     fixed_report = _run(setup, use_corrections=True)
     fixed = _row(fixed_report, '01_alpha:s1-r3')['all']
-    assert (fixed['correct'], fixed['wrong_team'], fixed['false_detection']) == (3, 1, 0)
+    assert (fixed['correct'], fixed['wrong_team'], fixed['unmatched_predictions']) == (3, 1, 0)
     assert fixed_report['with_corrections'] is True
+    assert fixed_report['provenance']['prediction_source'] == 'corrections_merged'
+    assert fixed_report['provenance']['independent_eligible'] is False
+    assert fixed_report['independent']['available'] is False
+    assert fixed_report['metrics'] is None
+    assert fixed_report['metrics_clean'] is None
+    _assert_no_prf(fixed_report['diagnostic']['all'])
 
 
-def _evaluate(review, offsets, shift=0.0):
+def _evaluate(review, offsets, shift=0.0, review_mode='unassisted'):
     replay = parse_log(setup_log())['replay']
     docs = {
         key: _contacts_doc(
@@ -349,7 +360,12 @@ def _evaluate(review, offsets, shift=0.0):
         for key, contacts in CONTACTS.items()
     }
     return evaluate_touch_review(
-        review, replay, lambda s, r: (docs.get((s, r)), None), offsets, MATCH
+        review,
+        replay,
+        lambda s, r: (docs.get((s, r)), None),
+        offsets,
+        MATCH,
+        review_mode=review_mode,
     )
 
 
@@ -411,7 +427,13 @@ def test_csv_columns(setup):
     text = touch_review_csv(_run(setup))
     rows = list(csv.reader(io.StringIO(text)))
     assert tuple(rows[0]) == CSV_COLUMNS
+    assert 'mark_source' in CSV_COLUMNS
     assert len(rows) == 1 + 11 + 1  # 11 human events + 1 unmatched prediction
+    src_idx = CSV_COLUMNS.index('mark_source')
+    ev_idx = CSV_COLUMNS.index('event')
+    for row in rows[1:]:
+        expected = '' if row[ev_idx] == 'prediction' else 'manual'
+        assert row[src_idx] == expected
 
 
 def _cli(setup, *extra):
@@ -438,9 +460,12 @@ def _cli(setup, *extra):
 def test_cli_report_outputs_and_refuse_overwrite(setup, tmp_path, monkeypatch):
     monkeypatch.setattr('video_ai.common.TEAMS_DIR', setup['teams'])
     json_path, csv_path = tmp_path / 'r.json', tmp_path / 'r.csv'
-    code, out, err = _cli(setup, '--json', str(json_path), '--csv', str(csv_path))
+    code, out, err = _cli(
+        setup, '--review-mode', 'unassisted', '--json', str(json_path), '--csv', str(csv_path)
+    )
     assert code == 0, err
     assert 'eval-touch-review demo/cup 01_alpha (raw model)' in out
+    assert 'independent evaluation (explicitly unassisted rallies):' in out
     assert '[all]' in out and '[court]' in out and '[aligned]' in out
     assert '01_alpha:s1-r2' in out
     assert 'partial (not scored): 1' in out
@@ -475,7 +500,15 @@ def test_review_doc_is_not_mutated(setup):
     assert review == snapshot
 
 
-def _evaluate_with(review, docs, log=None, offsets=None, match_file=MATCH, dataset=None):
+def _evaluate_with(
+    review,
+    docs,
+    log=None,
+    offsets=None,
+    match_file=MATCH,
+    dataset=None,
+    review_mode='unassisted',
+):
     replay = parse_log(log or setup_log())['replay']
     return evaluate_touch_review(
         review,
@@ -484,6 +517,7 @@ def _evaluate_with(review, docs, log=None, offsets=None, match_file=MATCH, datas
         offsets or {},
         match_file,
         dataset,
+        review_mode=review_mode,
     )
 
 
@@ -994,3 +1028,347 @@ def test_cli_align_contacts_bad_dataset_exits_1(setup, monkeypatch):
     monkeypatch.setattr('video_ai.common.TEAMS_DIR', setup['teams'])
     code, _, err = _align_cli({**setup, 'dataset': '../escape'})
     assert code == 1 and err.startswith('align-contacts:')
+
+
+def _assert_no_prf(obj):
+    for forbidden in ('precision', 'recall', 'f1', 'detection'):
+        assert forbidden not in obj
+
+
+def test_auto_mode_v1_is_unverified_and_withholds_independent_metrics(setup, monkeypatch):
+    monkeypatch.setattr('video_ai.common.TEAMS_DIR', setup['teams'])
+    report = _run(setup, review_mode='auto')
+    assert report['provenance']['mode'] == 'unverified'
+    assert report['provenance']['requested_mode'] == 'auto'
+    assert report['provenance']['schema_version'] == 1
+    assert report['provenance']['independent_eligible'] is False
+    assert report['provenance']['rejections_recorded'] is False
+    assert report['independent'] == {
+        'available': False,
+        'rallies': 0,
+        'rallies_clean': 0,
+        'reason': (
+            'unverified review provenance; pass --review-mode unassisted only if '
+            'confirmed marked without prefill'
+        ),
+    }
+    assert report['metrics'] is None
+    assert report['metrics_clean'] is None
+    for scope in ('diagnostic', 'diagnostic_clean'):
+        for which in ('all', 'court', 'aligned'):
+            _assert_no_prf(report[scope][which])
+    text = format_touch_review_report(report)
+    assert 'provenance: unverified' in text
+    assert 'independent evaluation: not available' in text
+    assert 'unverified diagnostic comparison' in text
+    assert '--review-mode unassisted' in text
+
+    code, out, err = _cli(setup)
+    assert code == 0, err
+    assert 'provenance: unverified' in out
+    assert 'independent evaluation: not available' in out
+
+
+def test_unassisted_mode_rejects_v2_and_prefill_evidence(setup, monkeypatch):
+    monkeypatch.setattr('video_ai.common.TEAMS_DIR', setup['teams'])
+
+    # Case 1: schema v2 with no prefill marks.
+    v2_empty = _review()
+    v2_empty['schema_version'] = 2
+    write_json(setup['review'], v2_empty)
+    with pytest.raises(TouchReviewError, match='schema_version=2'):
+        _run(setup, review_mode='unassisted')
+    code, _, err = _cli(setup, '--review-mode', 'unassisted')
+    assert code == 1 and 'cannot evaluate as unassisted' in err
+
+    # Case 2: schema v1 carrying a prefill_adjusted mark.
+    v1_pf = _review()
+    v1_pf['sets'][0]['rallies'][0]['own'][0] = {
+        't': 1.6,
+        'source': 'prefill_adjusted',
+        'contact_id': 1,
+    }
+    write_json(setup['review'], v1_pf)
+    with pytest.raises(TouchReviewError, match='prefill/prefill_adjusted marks'):
+        _run(setup, review_mode='unassisted')
+
+    # Case 3: schema v1 carrying contact_id only.
+    v1_cid = _review()
+    v1_cid['sets'][0]['rallies'][0]['own'][0] = {'t': 1.6, 'contact_id': 42}
+    write_json(setup['review'], v1_cid)
+    with pytest.raises(TouchReviewError, match='contact_id metadata'):
+        _run(setup, review_mode='unassisted')
+
+    # Unknown review_mode raises ValueError.
+    with pytest.raises(ValueError, match='unknown review_mode'):
+        _run(setup, review_mode='blind')
+
+
+def test_assisted_v2_mixed_provenance_and_diagnostic_counts(setup, dataset):
+    review = _review()
+    review['schema_version'] = 2
+    # s1-r1: prefill only (1 mark).
+    review['sets'][0]['rallies'][0]['own'] = [{'t': 1.6, 'source': 'prefill', 'contact_id': 1}]
+    # s1-r2: manual only (no prefill marks) inside an assisted session -> NOT independent!
+    # s1-r3: mixed (prefill + prefill_adjusted + manual).
+    review['sets'][0]['rallies'][2]['own'] = [
+        {'t': 30.5, 'source': 'prefill', 'contact_id': 10},
+        {'t': 31.5, 'source': 'prefill_adjusted', 'contact_id': 11},
+        {'t': 32.5},
+    ]
+    review['sets'][0]['rallies'][2]['own_extra'] = [{'t': 31.0, 'source': 'human'}]
+    review['sets'][0]['rallies'][2]['rival'] = [{'t': 33.5}]
+    # s1-r4: gap rally with not_visible skip + prefill mark + contacts (adds ignored pred).
+    write_json(rally_contacts_path(dataset, f'{MATCH}:s1-r4', setup['work']), _gap_docs()[(1, 4)])
+    review['sets'][0]['rallies'][3]['own'] = [
+        {'t': 40.5, 'source': 'prefill', 'contact_id': 20},
+        {'t': None, 'skip': 'not_visible'},
+        {'t': 42.0, 'source': 'prefill', 'contact_id': 21},
+    ]
+    # s2-r2: log_mismatch skip -> excluded from scoring.
+    review['sets'][1]['rallies'][1]['own'] = [{'t': None, 'skip': 'log_mismatch'}]
+    write_json(setup['review'], review)
+
+    report = _run(setup, review_mode='auto')
+    assert report['provenance']['mode'] == 'assisted'
+    assert report['provenance']['independent_eligible'] is False
+    assert report['provenance']['rejections_recorded'] is False
+    assert report['independent']['available'] is False
+    assert report['independent']['rallies'] == 0
+    assert report['metrics'] is None
+    assert report['metrics_clean'] is None
+    assert report['buckets']['complete_with_skips'] == 1
+    assert report['buckets']['partial'] == 1
+    assert report['buckets']['scored'] == 4
+
+    assert _row(report, '01_alpha:s1-r1')['provenance'] == 'assisted_prefill_only'
+    assert _row(report, '01_alpha:s1-r2')['provenance'] == 'assisted_manual_only'
+    assert _row(report, '01_alpha:s1-r3')['provenance'] == 'assisted_mixed'
+    assert _row(report, '01_alpha:s1-r4')['provenance'] == 'assisted_prefill_only'
+    assert _row(report, '01_alpha:s2-r2')['bucket'] == 'complete_with_skips'
+
+    for scope in ('diagnostic', 'diagnostic_clean'):
+        for which in ('all', 'court', 'aligned'):
+            _assert_no_prf(report[scope][which])
+
+    d_all = report['diagnostic']['all']
+    dc_all = report['diagnostic_clean']['all']
+    assert d_all['rallies'] == 4 and dc_all['rallies'] == 3
+    assert d_all['ignored_predictions'] == 1 and dc_all['ignored_predictions'] == 0
+    assert d_all['unmatched_predictions'] == 2  # r3 34.0 + r4 45.0 (41.2 ignored in gap)
+    assert d_all['by_source']['prefill']['marks'] == 4  # r1(1) + r3(1) + r4(2)
+    assert d_all['by_source']['prefill_adjusted']['marks'] == 1  # r3 own[1]
+    assert d_all['by_source']['manual']['marks'] == 8  # r2(5) + r3(3)
+    assert d_all['tokens']['by_source']['prefill']['marked'] == 4
+    assert d_all['tokens']['by_source']['prefill_adjusted']['marked'] == 1
+    assert d_all['tokens']['by_source']['manual']['marked'] == 5
+    # all vs court vs aligned stay distinct.
+    assert report['diagnostic']['court']['unmatched_predictions'] == 1
+    assert report['diagnostic']['aligned']['rallies'] == 4
+
+    # CSV records mark_source and labels unmatched predictions as unmatched_prediction.
+    rows = list(csv.reader(io.StringIO(touch_review_csv(report))))
+    cat_i = CSV_COLUMNS.index('category')
+    src_i = CSV_COLUMNS.index('mark_source')
+    cats = [r[cat_i] for r in rows[1:]]
+    assert 'false_detection' not in cats
+    assert cats.count('unmatched_prediction') == 2
+    assert cats.count('ignored') == 1
+    srcs = [r[src_i] for r in rows[1:]]
+    assert srcs.count('prefill') == 4
+    assert srcs.count('prefill_adjusted') == 1
+    assert srcs.count('manual') == 8
+
+    text = format_touch_review_report(report)
+    assert 'assisted diagnostic comparison' in text
+    assert 'unm ' in text and ' fd ' not in text
+    assert 'assisted_manual_only' in text
+    assert 'rejections not recorded' in text
+
+
+def test_assisted_mode_on_v1_marks_manual_only_and_withholds_metrics(setup):
+    report = _run(setup, review_mode='assisted')
+    assert report['provenance']['mode'] == 'assisted'
+    assert report['provenance']['schema_version'] == 1
+    assert report['independent']['available'] is False
+    assert report['metrics'] is None
+    assert _row(report, '01_alpha:s1-r1')['provenance'] == 'assisted_manual_only'
+    assert report['diagnostic']['all']['by_source']['manual']['marks'] == 11
+    assert report['diagnostic']['all']['by_source']['prefill']['marks'] == 0
+
+
+def test_zero_scorable_rallies_reports_missing_evidence(setup):
+    for mode, schema_version in (('unassisted', 1), ('assisted', 2)):
+        review = _review()
+        review['schema_version'] = schema_version
+        review['sets'] = [review['sets'][1]]
+        write_json(setup['review'], review)
+        with pytest.raises(TouchReviewError, match='no scorable rally') as info:
+            _run(setup, review_mode=mode)
+        partial = info.value.report
+        assert partial['buckets']['scored'] == 0
+        assert partial['independent']['available'] is False
+        assert partial['independent']['rallies'] == 0
+        assert partial['metrics'] is None
+        assert partial['diagnostic'] is None
+        text = format_touch_review_report(partial)
+        assert 'independent evaluation: not available' in text
+        assert '1.00' not in text
+
+
+def test_committed_arcano_and_cuervas_sidecars_provenance():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    ds_dir = root / 'teams' / 'nova' / 'atlas-chapalita-cup-2026'
+    arcano_path = ds_dir / 'video' / '03_arcano.touch-review.json'
+    cuervas_path = ds_dir / 'video' / '04_cuervas.touch-review.json'
+    if not (arcano_path.is_file() and cuervas_path.is_file()):
+        pytest.skip('committed tournament sidecars unavailable')
+
+    arcano_doc = json.loads(arcano_path.read_text(encoding='utf-8'))
+    arcano_replay = parse_log((ds_dir / 'matches' / '03_arcano.txt').read_text(encoding='utf-8'))[
+        'replay'
+    ]
+    cuervas_doc = json.loads(cuervas_path.read_text(encoding='utf-8'))
+    cuervas_replay = parse_log((ds_dir / 'matches' / '04_cuervas.txt').read_text(encoding='utf-8'))[
+        'replay'
+    ]
+
+    # Arcano (v1, unassisted): auto -> unverified; unassisted -> independent.
+    arcano_auto = evaluate_touch_review(
+        arcano_doc, arcano_replay, lambda s, r: (None, None), {}, '03_arcano', review_mode='auto'
+    )
+    assert arcano_auto['provenance']['mode'] == 'unverified'
+    assert arcano_auto['independent']['available'] is False
+    arcano_indep = evaluate_touch_review(
+        arcano_doc,
+        arcano_replay,
+        lambda s, r: (None, None),
+        {},
+        '03_arcano',
+        review_mode='unassisted',
+    )
+    assert arcano_indep['provenance']['mode'] == 'unassisted'
+    assert arcano_indep['provenance']['independent_eligible'] is True
+    assert arcano_indep['buckets']['valid'] == 24
+    # No contacts supplied -> 0 scorable rallies -> not available.
+    assert arcano_indep['independent']['available'] is False
+
+    # Cuervas (v2, assisted): auto -> assisted; unassisted refused.
+    cuervas_auto = evaluate_touch_review(
+        cuervas_doc,
+        cuervas_replay,
+        lambda s, r: (None, None),
+        {},
+        '04_cuervas',
+        review_mode='auto',
+    )
+    assert cuervas_auto['provenance']['mode'] == 'assisted'
+    assert cuervas_auto['independent'] == {
+        'available': False,
+        'rallies': 0,
+        'rallies_clean': 0,
+        'reason': 'assisted review session; independent P/R/F1 withheld',
+    }
+    assert cuervas_auto['provenance']['marks']['all_valid']['total'] == {
+        'prefill': 47,
+        'prefill_adjusted': 4,
+        'manual': 23,
+    }
+    assert _row(cuervas_auto, '04_cuervas:s1-r21')['provenance'] == 'assisted_manual_only'
+    assert _row(cuervas_auto, '04_cuervas:s2-r33')['bucket'] == 'complete_with_skips'
+    with pytest.raises(TouchReviewError, match='cannot evaluate as unassisted'):
+        evaluate_touch_review(
+            cuervas_doc,
+            cuervas_replay,
+            lambda s, r: (None, None),
+            {},
+            '04_cuervas',
+            review_mode='unassisted',
+        )
+
+
+def test_malformed_nested_rallies_warns_and_preserves_valid_sets(setup):
+    review = _review()
+    review['sets'][1]['rallies'] = 42
+    write_json(setup['review'], review)
+
+    for mode in ('unassisted', 'auto'):
+        report = _run(setup, review_mode=mode)
+        assert any('set 2 rallies must be a list' in msg for msg, _ in report['warnings'])
+        assert report['buckets']['scored'] == 3
+
+    bad_sets = _review()
+    bad_sets['sets'] = 42
+    report = _evaluate(bad_sets, {}, review_mode='auto')
+    assert report['buckets']['valid'] == 0
+    assert report['buckets']['scored'] == 0
+    assert report['warnings']
+
+
+def test_with_corrections_empty_raw_plus_human_add_is_not_independent(
+    setup, dataset, tmp_path, monkeypatch
+):
+    monkeypatch.setattr('video_ai.common.TEAMS_DIR', setup['teams'])
+    # One-rally unassisted review with empty raw detector output (raw F1 = 0.0).
+    review = _review()
+    review['sets'] = [review['sets'][0]]
+    review['sets'][0]['rallies'] = [review['sets'][0]['rallies'][0]]  # s1-r1: 2S# @ 1.6s
+    write_json(setup['review'], review)
+    contacts_path = rally_contacts_path(dataset, f'{MATCH}:s1-r1', setup['work'])
+    write_json(contacts_path, _contacts_doc(f'{MATCH}:s1-r1', []))
+
+    raw_report = _run(setup, review_mode='unassisted', use_corrections=False)
+    assert raw_report['independent']['available'] is True
+    assert raw_report['provenance']['prediction_source'] == 'raw_model'
+    assert raw_report['metrics']['all']['detection']['0.15']['f1'] == 0.0
+
+    # Add the exact missing contact via valid corrections sidecar.
+    write_json(
+        corrections_path(contacts_path),
+        {
+            'schema_version': 1,
+            'corrections': [{'add': {'t': 1.6, 'team': 'own', 'jersey': '2'}}],
+        },
+    )
+    corr_report = _run(setup, review_mode='unassisted', use_corrections=True)
+    assert corr_report['with_corrections'] is True
+    assert corr_report['provenance']['mode'] == 'unassisted'
+    assert corr_report['provenance']['prediction_source'] == 'corrections_merged'
+    assert corr_report['provenance']['independent_eligible'] is False
+    assert corr_report['independent']['available'] is False
+    assert corr_report['independent']['rallies'] == 0
+    assert corr_report['metrics'] is None
+    assert corr_report['metrics_clean'] is None
+    assert corr_report['diagnostic']['all']['matched_predictions'] == 1
+    _assert_no_prf(corr_report['diagnostic']['all'])
+
+    json_path = tmp_path / 'corr.json'
+    code, out, err = _cli(
+        setup, '--review-mode', 'unassisted', '--with-corrections', '--json', str(json_path)
+    )
+    assert code == 0, err
+    assert 'independent evaluation: not available' in out
+    assert 'corrections-merged diagnostic comparison' in out
+    assert 'F1 1.000' not in out
+    data = json.loads(json_path.read_text(encoding='utf-8'))
+    assert data['independent']['available'] is False
+    assert data['provenance']['prediction_source'] == 'corrections_merged'
+    assert data['metrics'] is None
+
+    # Direct evaluate_touch_review without with_corrections still catches source == 'human'.
+    mixed_review = _review()
+    mixed_review['sets'] = [mixed_review['sets'][0]]
+    mixed_review['sets'][0]['rallies'] = mixed_review['sets'][0]['rallies'][:2]
+    human_contact = {**_contact(9, 11.0, 'own', '2'), 'source': 'human'}
+    docs = {
+        (1, 1): _contacts_doc(f'{MATCH}:s1-r1', CONTACTS[(1, 1)]),
+        (1, 2): _contacts_doc(f'{MATCH}:s1-r2', [human_contact]),
+    }
+    direct = _evaluate_with(mixed_review, docs, review_mode='unassisted')
+    assert direct['with_corrections'] is True
+    assert direct['provenance']['prediction_source'] == 'corrections_merged'
+    assert direct['independent']['available'] is False
+    assert direct['metrics'] is None
+    assert 'false_detection' not in [e['category'] for e in direct['events']['all']]
