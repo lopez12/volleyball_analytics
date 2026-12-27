@@ -42,7 +42,7 @@ import math
 from video_ai.court import CENTER_Y_M, COURT_LENGTH_M, COURT_WIDTH_M, side_of
 from video_ai.tracking import track_players
 
-DECODER_VERSION = '0.4.1'
+DECODER_VERSION = '0.4.2'
 DEFAULT_PARAMS = {
     # touch peaks
     'smooth_s': 0.17,
@@ -83,7 +83,11 @@ DEFAULT_PARAMS = {
     'keep_bias': 0.45,
     'max_gap_s': 2.6,
     'end_slack_s': 0.5,
-    'over_three_penalty': 0.6,
+    # Soft penalty on a 4th+ same-team touch: with keep_bias = 0.45, 0.6 > 1 - 0.45 was an
+    # uncrossable wall that dropped real contacts (and aborted rallies via max_gap_s) after a
+    # block+3 sequence or a missed/mis-sided rival touch. 0.25 still suppresses touches <= 0.70
+    # while letting high-confidence contacts continue the rally (Arcano 24-rally dev check).
+    'over_three_penalty': 0.25,
     'same_player_penalty': 0.6,
     'serve_follow_penalty': 2.0,
     # identity
