@@ -116,6 +116,25 @@ def main():
             (1, 'court-one.json', 'abcdefghijk'),
             (2, 'court-two.json', 'ABCDEFGHIJK'),
         ):
+            extra_rallies = (
+                [
+                    {
+                        'rally_id': 's1-r2',
+                        't0': 30,
+                        'end': 38,
+                        'players': [],
+                        'ball': [],
+                        'touches': [
+                            {'t': 31, 'team': 'own', 'jersey': None, 'court_xy_m': [3, 4]},
+                            {'t': 32, 'team': 'own', 'jersey': None, 'court_xy_m': [4, 5]},
+                        ],
+                        'net_crossings': [],
+                        'landing': None,
+                    }
+                ]
+                if number == 1
+                else []
+            )
             (root / name).write_text(
                 json.dumps(
                     {
@@ -151,12 +170,18 @@ def main():
                                     }
                                 ],
                                 'touches': [
-                                    {'t': 10.25, 'team': 'own', 'jersey': '7', 'court_xy_m': [3, 4]}
+                                    {
+                                        't': 10.25,
+                                        'team': 'own',
+                                        'jersey': '99',
+                                        'court_xy_m': [3, 4],
+                                    }
                                 ],
                                 'net_crossings': [{'t': 10.45, 'x_m': 5}],
                                 'landing': {'source': 'human', 't': 10.8, 'court_xy_m': [4, 17]},
                             }
-                        ],
+                        ]
+                        + extra_rallies,
                     }
                 ),
                 encoding='utf-8',

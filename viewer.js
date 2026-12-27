@@ -30,6 +30,30 @@
         return active || (index ? set.rallies[index - 1] : null);
     }
 
+    function reconcileCourtTouches(markers, rally) {
+        var counts = {own: 0, opponent: 0, unknown: 0};
+        markers.forEach(function (marker) {
+            if (Object.prototype.hasOwnProperty.call(counts, marker.team)) counts[marker.team]++;
+        });
+        var tokens = rally && Array.isArray(rally.tokens) ? rally.tokens : null;
+        var outcome = rally && rally.outcome;
+        var serveError = outcome && outcome.result === 'won' && outcome.cause === 'se';
+        var expected = tokens ? (serveError ? 0 : tokens.length) : null;
+        var consistent = serveError ?
+            counts.own === 0 && counts.opponent === 1 && counts.unknown === 0 :
+            tokens !== null && tokens.length > 0 && counts.own === expected && counts.unknown === 0;
+        var aligned = !serveError && consistent;
+        return {
+            aligned: aligned,
+            available: tokens !== null,
+            serveError: !!serveError,
+            consistent: consistent,
+            expected: expected,
+            counts: counts,
+            labels: aligned ? tokens.slice() : []
+        };
+    }
+
     function touchEventIndex(events, time) {
         if (!Array.isArray(events) || !events.length || time < events[0].t) return -1;
         var low = 0;
@@ -311,12 +335,14 @@
                             points(piece.fit.p0_m, 3) && points(piece.fit.v0_mps, 3);
                     }) || !item.touches.every(function (mark) {
                         return mark && inWindow(mark.t) &&
+                            (mark.team === 'own' || mark.team === 'opponent' || mark.team === 'unknown') &&
+                            (mark.jersey === null || typeof mark.jersey === 'string') &&
                             (mark.court_xy_m === null || points(mark.court_xy_m, 2));
                     }) || !item.net_crossings.every(function (mark) {
                         return mark && inWindow(mark.t) && finite(mark.x_m);
                     }) || (item.landing !== null && (!item.landing || !inWindow(item.landing.t) ||
                         !points(item.landing.court_xy_m, 2)))) throw new Error('Invalid court rally');
-            result.set(source.id, item);
+            result.set(source.id, {item: item});
         });
         return result;
     }
@@ -371,15 +397,52 @@
                 svg(group, 'circle', klass, {cx: point[0], cy: 18 - point[1], r: radius, opacity: opacity});
             }
         }
+        function comparisonMessage(comparison, rally, time, latestOwnTouchIndex) {
+            if (!comparison.available) return 'Toques detectados sin comparar con el registro.';
+            if (comparison.serveError) {
+                if (comparison.consistent) {
+                    return 'Saque errado rival: un contacto rival detectado; sin toque propio.';
+                }
+                if (time > rally.end) {
+                    return 'Diferencia: saque errado rival, se esperaba 1 contacto rival y 0 propios; detección ' +
+                        comparison.counts.own + ' equipo, ' + comparison.counts.opponent +
+                        ' rival, ' + comparison.counts.unknown + ' sin identificar. Revisar.';
+                }
+                return 'El registro indica saque errado rival; no se asignan toques propios.';
+            }
+            if (comparison.aligned) {
+                if (latestOwnTouchIndex >= 0) {
+                    return 'Último toque: ' + comparison.labels[latestOwnTouchIndex] +
+                        ' · alineado por orden, sin verificar visualmente.';
+                }
+                return 'Etiquetas del registro alineadas por orden; falta confirmación visual.';
+            }
+            if (time > rally.end) {
+                return 'Diferencia: registro ' + comparison.expected +
+                    ' toques propios; detección ' + comparison.counts.own + ' equipo, ' +
+                    comparison.counts.opponent + ' rival, ' + comparison.counts.unknown +
+                    ' sin identificar. Revisar; no se asignan jugadores.';
+            }
+            return 'Comparación con el registro pendiente; no se infieren jugadores.';
+        }
         function paint(asset, time) {
             if (time === lastTime) return;
             var active = repeatRally(current.set, time);
-            var item = active && asset.get(active.id);
-            if (!item || time > active.end + 1) {
-                clear('Sin reconstrucción para este momento.');
+            var entry = active && asset.get(active.id);
+            if (!entry) {
+                clear(active ? 'Sin datos de cancha para Jugada ' + active.number + '.' :
+                    'Sin reconstrucción para este momento.');
                 return;
             }
             lastTime = time;
+            var item = entry.item;
+            var comparison = reconcileCourtTouches(item.touches, active);
+            if (time > active.end + 1) {
+                clear('Jugada ' + active.number + ' · reproducción finalizada.');
+                setText(latestTouch, comparisonMessage(comparison, active, time, -1));
+                lastTime = time;
+                return;
+            }
             setText(status, 'Jugada ' + active.number);
             var group = document.createDocumentFragment();
             if (time <= active.end) {
@@ -401,20 +464,25 @@
                     });
                 });
                 var touch = null;
+                var ownTouchIndex = 0;
+                var latestOwnTouchIndex = -1;
                 item.touches.forEach(function (mark) {
                     if (mark.t > time) return;
                     touch = mark;
+                    var touchIndex = mark.team === 'own' ? ownTouchIndex++ : -1;
+                    if (touchIndex >= 0) latestOwnTouchIndex = touchIndex;
                     if (!mark.court_xy_m) return;
-                    circle(group, 'replay-court-contact', mark.court_xy_m, 0.18, 1);
-                    if (mark.team === 'own' && typeof mark.jersey === 'string') {
+                    var klass = 'replay-court-contact replay-court-contact-' + mark.team;
+                    if (!comparison.consistent) klass += ' replay-court-contact-review';
+                    else if (touchIndex >= 0) klass += ' replay-court-contact-aligned';
+                    circle(group, klass, mark.court_xy_m, 0.18, 1);
+                    if (comparison.aligned && touchIndex >= 0) {
                         svg(group, 'text', 'replay-court-contact-label', {
                             x: mark.court_xy_m[0] + 0.24, y: 18 - mark.court_xy_m[1] - 0.24
-                        }, '#' + mark.jersey);
+                        }, comparison.labels[touchIndex]);
                     }
                 });
-                setText(latestTouch, touch ? 'Último toque: ' +
-                    (touch.team === 'own' ? (touch.jersey ? '#' + touch.jersey : 'Equipo') :
-                        touch.team === 'opponent' ? 'Rival' : 'Sin identificar') : '');
+                setText(latestTouch, comparisonMessage(comparison, active, time, latestOwnTouchIndex));
                 var piece = item.ball.find(function (flight) {
                     return flight.from_t <= time && time < flight.to_t;
                 });
@@ -516,7 +584,8 @@
 
     var exported = {
         snapshotIndex: snapshotIndex, nextRally: nextRally, repeatRally: repeatRally,
-        touchEventIndex: touchEventIndex, effectiveSnapshot: effectiveSnapshot,
+        touchEventIndex: touchEventIndex, reconcileCourtTouches: reconcileCourtTouches,
+        effectiveSnapshot: effectiveSnapshot,
         validTouchEvents: validTouchEvents, validatePayload: validatePayload,
         Controller: Controller
     };

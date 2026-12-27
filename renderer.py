@@ -1193,7 +1193,7 @@ def render_watch_page(
         <g id="replay-court-marks" aria-hidden="true"></g>
       </svg>
       <p id="replay-court-touch" class="replay-muted replay-court-touch"></p>
-      <p class="replay-muted replay-court-legend"><span>● Equipo</span><span>○ Rival</span><span>◇ Cruce de red</span><span>× Caída</span></p>
+      <p class="replay-muted replay-court-legend"><span>● Equipo</span><span>○ Rival</span><span>◯ Toque</span><span>◇ Cruce de red</span><span>× Caída</span></p>
     </div>
   </details>"""
     return f"""<!DOCTYPE html>

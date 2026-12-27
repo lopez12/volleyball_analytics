@@ -24,6 +24,39 @@ assert.strictEqual(viewer.repeatRally(set, 16).start, 10);
 assert.strictEqual(viewer.repeatRally(set, 32).start, 30);
 assert.strictEqual(viewer.snapshotIndex({rallies: [{start: 0, end: 0}, {start: 0, end: 0}]}, 0), 2);
 assert.strictEqual(viewer.validatePayload({sets: [], names: {}}), false);
+
+var loggedRally = {tokens: ['5R#', '12E#', '8A-'], outcome: {result: 'lost', cause: null}};
+var alignedTouches = [
+    {team: 'own'}, {team: 'opponent'}, {team: 'own'}, {team: 'own'}
+];
+var comparison = viewer.reconcileCourtTouches(alignedTouches, loggedRally);
+assert.strictEqual(comparison.aligned, true);
+assert.deepStrictEqual(comparison.labels, loggedRally.tokens);
+assert.deepStrictEqual(comparison.counts, {own: 3, opponent: 1, unknown: 0});
+[
+    [{team: 'own'}, {team: 'own'}], // missed own-side contact
+    [{team: 'own'}, {team: 'own'}, {team: 'own'}, {team: 'own'}], // extra own-side contact
+    [{team: 'own'}, {team: 'opponent'}, {team: 'unknown'}, {team: 'own'}], // uncertain side
+    [{team: 'own'}, {team: 'opponent'}, {team: 'opponent'}, {team: 'own'}] // wrong side
+].forEach(function (markers) {
+    comparison = viewer.reconcileCourtTouches(markers, loggedRally);
+    assert.strictEqual(comparison.aligned, false);
+    assert.deepStrictEqual(comparison.labels, []);
+});
+comparison = viewer.reconcileCourtTouches(
+    [{team: 'opponent'}],
+    {tokens: [], outcome: {result: 'won', cause: 'se'}}
+);
+assert.strictEqual(comparison.aligned, false);
+assert.strictEqual(comparison.consistent, true);
+assert.strictEqual(comparison.serveError, true);
+assert.strictEqual(comparison.expected, 0);
+comparison = viewer.reconcileCourtTouches(
+    [{team: 'own'}],
+    {tokens: [], outcome: {result: 'won', cause: 'se'}}
+);
+assert.strictEqual(comparison.consistent, false);
+
 var invalid = JSON.parse(JSON.stringify(payload));
 invalid.sets[0].rallies[0].end = Infinity;
 assert.strictEqual(viewer.validatePayload(invalid), false);

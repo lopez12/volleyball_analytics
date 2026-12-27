@@ -609,6 +609,11 @@ selected set only when opened and follows the same video clock. Your team is dra
 the bottom, missing samples leave gaps, and touches, net crossings and landings appear
 only when playback reaches them. Human-marked landings are distinguished from estimates.
 The reduced-motion setting disables trails and steps between samples.
+Detected touches are compared with the rally log: player/action labels are taken from the
+log only when the detected own-side touch count matches exactly and no touch has an
+unknown side. This is an automatic order match, not visual confirmation. Missing,
+extra, uncertain, or contradictory detections are highlighted for review and receive
+no inferred player labels; computer-vision jersey guesses are not used on touch markers.
 
 Eligibility is strict and **per set**, not a new log-validation requirement:
 

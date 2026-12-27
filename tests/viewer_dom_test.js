@@ -118,8 +118,27 @@
         assert(Boolean(mark('trail')) !== reduced, 'Trail disagrees with reduced-motion preference');
         seek(10.4);
         assert(!mark('own') && mark('contact') && !mark('crossing'), 'Gap filled or touch not revealed');
+        assert(mark('contact-label') && mark('contact-label').textContent === '7A#' &&
+            mark('contact').classList.contains('replay-court-contact-aligned') &&
+            !mark('contact').classList.contains('replay-court-contact-review'),
+            'Touch label did not use the rally log or confidence its automatic order match');
+        assert(document.getElementById('replay-court-touch').textContent.includes('sin verificar visualmente'),
+            'Automatic touch alignment was presented as visually verified');
         seek(10.84);
         assert(mark('crossing') && mark('floor-human') && !mark('ball'), 'Landing/crossing did not reveal');
+        seek(20);
+        assert(!mark('contact') && status.textContent.includes('reproducción finalizada') &&
+            document.getElementById('replay-court-touch').textContent.includes('falta confirmación visual'),
+            'Court comparison did not remain available after the rally ended');
+        seek(32);
+        assert(document.querySelectorAll('#replay-court-marks .replay-court-contact-review').length === 2 &&
+            !mark('contact-label') && status.textContent === 'Jugada 2',
+            'Extra detections were labeled instead of flagged for review');
+        seek(40);
+        assert(!mark('contact-review') &&
+            document.getElementById('replay-court-touch').textContent.includes(
+                'Diferencia: registro 1 toques propios; detección 2 equipo'),
+            'Touch-count mismatch was not reported after the rally');
         summary.click();
         await waitFor(function () { return !panel.open && !mark('floor-human'); }, 'Closing did not clear the court');
         clock = 10.05;
@@ -156,6 +175,9 @@
         await waitFor(function () { return mark('contact'); }, 'Cached second set did not draw after switching back');
         assert(courtRequests.filter(function (url) { return url === 'court-two.json'; }).length === 1,
             'Loaded set was fetched again');
+        seek(32);
+        assert(status.textContent === 'Sin datos de cancha para Jugada 2.' && !mark('contact'),
+            'Missing rally data was not explained or cleared');
         state = 1;
         update();
         lifecycle('pagehide');
