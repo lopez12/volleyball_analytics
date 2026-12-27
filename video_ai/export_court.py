@@ -415,6 +415,7 @@ def _read_segments(path, contacts_path, contacts_doc, detections_path, camera_pa
 
 def _ball_xy_at(contact_id, t_replay, segments, own_side, offset, min_flight_confidence):
     """Estimate ball ``[x, y]`` (team frame) at ``t_replay`` from usable adjacent flights."""
+
     def _eval(seg):
         if seg is None or seg.get('fit') is None:
             return None
@@ -474,9 +475,7 @@ def _touch_markers(
         elif contact['source'] == 'human':
             jersey = _confirmed_jersey(contact, doc['review_threshold'])
         if point is None:
-            point = _ball_xy_at(
-                contact['id'], t, segments, own_side, offset, min_flight_confidence
-            )
+            point = _ball_xy_at(contact['id'], t, segments, own_side, offset, min_flight_confidence)
         markers.append(
             {
                 't': t,
@@ -540,9 +539,7 @@ def _export_rally(
     detections = read_detections(detections_path)
     _check_detections(detections, contacts_doc, video_name, court.image_size)
     traj_name = (
-        f'{local_id}.resolved.trajectories.json'
-        if is_resolved
-        else f'{local_id}.trajectories.json'
+        f'{local_id}.resolved.trajectories.json' if is_resolved else f'{local_id}.trajectories.json'
     )
     try:
         segments = _read_segments(
@@ -600,9 +597,7 @@ def _export_rally(
         ):
             continue
         kept_times.append(ct)
-    rally_t0 = (
-        round(min(float(window[0]), min(kept_times)), 3) if kept_times else float(window[0])
-    )
+    rally_t0 = round(min(float(window[0]), min(kept_times)), 3) if kept_times else float(window[0])
     display_window = (rally_t0, window_end)
 
     players, marker_points = build_players(

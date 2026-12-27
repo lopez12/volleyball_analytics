@@ -94,9 +94,7 @@ def _review_contacts(review_entry, raw_contacts, fps, offset_s, review_threshold
         frame = max(0, int(round(t_local * fps)))
         team = ev['team']
         jersey = (
-            (token_jersey(ev['token']) or None)
-            if (team == 'own' and ev.get('token'))
-            else None
+            (token_jersey(ev['token']) or None) if (team == 'own' and ev.get('token')) else None
         )
         pref_cid = preferred_ids.get((ev['kind'], t_local, ev.get('index')))
         track_id = _link_track_id(t_local, team, raw_contacts, preferred_id=pref_cid)
@@ -237,19 +235,13 @@ def resolve_rally_touches(
         't_offset_s': float(offset_s),
     }
 
-    if (
-        use_review
-        and isinstance(review_entry, dict)
-        and review_entry.get('status') == 'complete'
-    ):
+    if use_review and isinstance(review_entry, dict) and review_entry.get('status') == 'complete':
         resolved = _review_contacts(review_entry, raw_contacts, fps, offset_s, review_threshold)
         if run_window and len(run_window) == 2:
             lo, hi = float(run_window[0]), float(run_window[1])
             outside = [c['t'] for c in resolved if not (lo <= c['t'] <= hi)]
             if outside:
-                raise ValueError(
-                    f'review mark(s) outside run_window {run_window}: {outside}'
-                )
+                raise ValueError(f'review mark(s) outside run_window {run_window}: {outside}')
         resolution['source'] = 'review'
         if review_meta:
             resolution.update(review_meta)
@@ -289,18 +281,14 @@ def _load_valid_reviews(log_path, replay, match_file, review_path=None):
         return {}, None, None, load_warnings
     if doc.get('match_file') != match_file:
         return {}, None, None, [f'{path.name}: match_file mismatch ({doc.get("match_file")!r})']
-    valid, val_warnings = validate_touch_review_sidecar(
-        replay, doc, expected_match_file=match_file
-    )
+    valid, val_warnings = validate_touch_review_sidecar(replay, doc, expected_match_file=match_file)
     set_offsets = {}
     for entry in doc.get('sets') or []:
         if isinstance(entry, dict) and type(entry.get('set_index')) is int:
             if entry['set_index'] not in set_offsets:
                 set_offsets[entry['set_index']] = entry.get('t_offset_s')
     meta = {'review_file': path.name, 'review_sha256': file_sha256(path)}
-    warnings = list(load_warnings) + [
-        f'{msg} ({tok})' if tok else msg for msg, tok in val_warnings
-    ]
+    warnings = list(load_warnings) + [f'{msg} ({tok})' if tok else msg for msg, tok in val_warnings]
     return valid, set_offsets, meta, warnings
 
 
@@ -325,9 +313,7 @@ def resolve_match(
 
     log_path = match_log_path(dataset, match_file, teams_dir)
     replay = parse_log(log_path.read_text(encoding='utf-8'))['replay']
-    sources = {
-        (s['number'], r['number']): r for s in replay['sets'] for r in s['rallies']
-    }
+    sources = {(s['number'], r['number']): r for s in replay['sets'] for r in s['rallies']}
     offsets = manifest_offsets(
         dataset, match_file, manifests_dir=manifests_dir, teams_dir=teams_dir
     )

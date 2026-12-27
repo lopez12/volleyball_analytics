@@ -216,9 +216,7 @@ def test_phase2_run_match_skips_missing_camera_unless_only(tmp_path, monkeypatch
             self.manifest = {'camera': {}}
 
     monkeypatch.setattr(phase2, 'MatchContext', _FakeContext)
-    monkeypatch.setattr(
-        phase2, 'resolve_focal', lambda manifest: {'focal_px': 1000, 'warning': ''}
-    )
+    monkeypatch.setattr(phase2, 'resolve_focal', lambda manifest: {'focal_px': 1000, 'warning': ''})
 
     logs = []
     results = phase2.run_match(
