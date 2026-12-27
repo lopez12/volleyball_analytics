@@ -5,6 +5,48 @@ Only frozen `--purpose check` runs are recorded here (see "Development checks" i
 from the landing strips and video frames. The samples are small, so a single rally moves a
 percentage by 5–30 points.
 
+The one exception is the [Phase 1 touch-review baseline](#phase-1-touch-review-baseline--2026-12-development-not-a-check)
+that #94 asked for. It is recorded for reference and labelled as development data.
+
+## Phase 1 touch-review baseline – 2026-12 (development, not a check)
+
+`03_arcano` has been used to tune the aligner and the decoder (#101, #108, #111). These numbers
+are therefore a development reference for later tuning, not a measure of model accuracy. Only
+the held-out matches can give that, with frozen settings.
+
+- **Code:** `fix_71` @ `7694d67`. Phase 1 decoder 0.4.2 (`over_three_penalty` 0.25, #111),
+  re-decoded from cached detections (`ravel-vb-013`). Aligner 0.3.0.
+- **Ground truth:** `teams/nova/atlas-chapalita-cup-2026/video/03_arcano.touch-review.json`.
+  The 24 rallies were marked by hand without prefill (v1, 156 own marks, one `not_visible` skip).
+- **Run:** `eval-touch-review --match 03_arcano --review-mode unassisted`, raw model output
+  without corrections, so the result is independent. 16 of the 24 rallies have detector output
+  in this cache (8 in each set, including `s1-r29`). The other 8 (`s1-r2`–`r8`, `s2-r30`) were
+  never run here and are not counted as misses.
+
+Results at 0.15 s tolerance, 16 rallies, 109 human contacts:
+
+| Scope | Predictions | P | R | F1 | Team acc. | Own tokens hit |
+| --- | --- | --- | --- | --- | --- | --- |
+| `all` (raw detector) | 126 | 0.587 | 0.679 | 0.630 | 0.784 | 9/52 |
+| `court` (court filter) | 102 | 0.667 | 0.624 | 0.644 | 0.824 | 10/52 |
+| `aligned` (log-guided) | 94 | 0.734 | 0.633 | 0.680 | 0.957 | 33/52 |
+
+`aligned` uses the log to assign token slots. It measures the prefill proposals, not standalone
+detection.
+
+- **Timing:** median |dt| 0.050 s, p90 0.122 s, bias −0.038 s (raw detector).
+- **Tolerance:** `all` F1 is 0.323 at 0.05 s and 0.754 at 0.30 s.
+- **Own jersey (`all`, n = 34):** 0.607 committed, 0.500 top-1, 0.176 abstain.
+- **Own-touch count equal to the log:** 5 of 16 rallies raw, 15 of 16 aligned.
+- **`s1-r29`** (the 20-token rally the issue names) is the hardest: 15 of 42 contacts are
+  missed and 8 have the wrong team in `all`. The aligned set hits 10 of 19 own tokens.
+- **Errors at 0.15 s (`all`):** 52 false detections, 35 misses and 16 contacts given to the
+  wrong team. False detections are the largest error class.
+
+Agent B ran the same command with all 24 rallies cached on another machine. He reported `all`
+F1 0.586, `court` 0.576 and `aligned` 0.622 (#111). The two runs cover different rallies, so
+they should not be compared rally by rally.
+
 ## Phase 2 M4 check – 2026-12 (not met)
 
 - **Code:** `fix_71` @ `d361efb` (Phase 2 tuning #88/#89), `trajectories.DEFAULT_PARAMS`
