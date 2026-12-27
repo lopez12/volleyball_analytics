@@ -4,9 +4,7 @@ import copy
 import csv
 import importlib
 import io
-import json
 import sys
-from pathlib import Path
 
 import pytest
 
