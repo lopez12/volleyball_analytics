@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "rules_version": "grading_rules.v1",
+  "status": "initial defaults - uncalibrated",
+  "reception": {
+    "target": {
+      "between_zones": [2, 3],
+      "distance_from_net_m": 1.0
+    },
+    "perfect_radius_m": 1.5,
+    "positive_radius_m": 3.0,
+    "arc": {
+      "min_apex_height_m": 3.0,
+      "max_apex_height_m": 6.0,
+      "min_flight_time_s": 1.0
+    },
+    "arc_failure_downgrade_steps": 1
+  },
+  "defense": {
+    "target": {
+      "between_zones": [2, 3],
+      "distance_from_net_m": 1.0
+    },
+    "perfect_radius_m": 2.0,
+    "positive_radius_m": 4.0,
+    "arc": {
+      "min_apex_height_m": 3.0,
+      "max_apex_height_m": 6.0,
+      "min_flight_time_s": 1.0
+    },
+    "arc_failure_downgrade_steps": 1
+  },
+  "attack": {
+    "line_uncertainty_m": 0.15,
+    "block_touch_out": "kill_flagged",
+    "pressured_reception_grades": ["!", "-"]
+  },
+  "serve": {
+    "behind_endline_margin_m": 0.75,
+    "pressured_reception_grades": ["!", "-"]
+  },
+  "block": {
+    "max_net_distance_m": 1.2,
+    "min_above_tape_m": -0.1,
+    "window_s": 0.6
+  },
+  "set": {
+    "max_net_distance_m": 3.5,
+    "perfect_net_distance_m": 1.5,
+    "positive_net_distance_m": 3.0,
+    "min_apex_height_m": 2.8,
+    "max_apex_height_m": 6.5,
+    "default_confidence": 0.5
+  },
+  "rally": {
+    "lead_s": 0.5,
+    "tail_s": 1.0,
+    "dead_gap_s": 5.0
+  },
+  "id_policy": {
+    "min_id_confidence": 0.5,
+    "below": "team_token"
+  },
+  "ungraded_policy": {
+    "placeholder_grade": "+",
+    "flag": true
+  },
+  "review": {
+    "min_grade_confidence": 0.6,
+    "min_action_confidence": 0.6,
+    "min_outcome_confidence": 0.6
+  }
+}

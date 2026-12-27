@@ -843,6 +843,226 @@ def cmd_export_touch_prefill(args):
     return 0
 
 
+def cmd_events(args):
+    from video_ai.phase3 import (
+        build_events_doc,
+        load_rules,
+        run_events_sample,
+        validate_events,
+    )
+
+    try:
+        rules = load_rules(args.rules)
+    except (OSError, ValueError) as exc:
+        print(f'events: {exc}', file=sys.stderr)
+        return 1
+
+    if args.sample:
+        try:
+            sample = read_json(args.sample)
+            results = run_events_sample(
+                sample,
+                rules=rules,
+                work_dir=args.work_dir,
+                manifests_dir=args.manifests_dir,
+                teams_dir=args.teams_dir,
+                use_corrections=not args.no_corrections,
+                use_landings=not args.no_landings,
+                only=set(args.rally) if args.rally else None,
+                force=args.force,
+                allow_missing_traj=args.allow_missing_traj,
+            )
+        except (FileNotFoundError, FileExistsError, OSError, ValueError) as exc:
+            print(f'events: {exc}', file=sys.stderr)
+            return 1
+        rallies = sum(len(r['doc']['rallies']) for r in results)
+        flagged = sum(rl['needs_review'] for r in results for rl in r['doc']['rallies'])
+        print(f'{len(results)} sample file(s), {rallies} rally/rallies, {flagged} flagged')
+        return 0
+
+    if not args.contacts:
+        print('events: provide either --sample or --contacts', file=sys.stderr)
+        return 1
+    c_doc, c_issues = _load_contacts_or_report(args.contacts, not args.no_corrections)
+    if c_doc is None or has_errors(c_issues):
+        return 1
+    t_doc = None
+    if args.traj:
+        from video_ai.trajectories import validate_trajectories
+
+        try:
+            t_doc = read_json(args.traj)
+        except (OSError, ValueError) as exc:
+            print(f'events: cannot read trajectories: {exc}', file=sys.stderr)
+            return 1
+        t_issues = validate_trajectories(t_doc)
+        _print_issues(args.traj, t_issues)
+        if has_errors(t_issues):
+            return 1
+    human_landing = None
+    if args.landings:
+        from video_ai.landings import landing_for_rally, read_landings
+
+        try:
+            ldoc = read_landings(args.landings)
+            sdoc = read_json(args.suggestions) if args.suggestions else None
+            cand = landing_for_rally(ldoc, sdoc, c_doc['set_index'], args.rally_index)
+            if cand is not None and cand.get('source') == 'human':
+                human_landing = cand
+        except (OSError, ValueError) as exc:
+            print(f'events: cannot read landings: {exc}', file=sys.stderr)
+            return 1
+    doc = build_events_doc(
+        c_doc,
+        t_doc,
+        rules,
+        own_side=args.own_side,
+        net_height_m=args.net_height,
+        human_landing=human_landing,
+        rally_index=args.rally_index,
+        segment_mode=args.segment,
+    )
+    issues = validate_events(doc, rules)
+    _print_issues(args.out or '<events>', issues)
+    if has_errors(issues):
+        return 1
+    if args.out:
+        if _refuse_overwrite(args.out, args.force):
+            return 1
+        write_json(args.out, doc)
+        print(f'wrote {args.out} ({len(doc["rallies"])} rally/rallies)')
+    else:
+        print(json.dumps(doc, indent=2))
+    return 0
+
+
+def cmd_validate_events(args):
+    from video_ai.common import load_roster
+    from video_ai.phase3 import load_rules, validate_events
+
+    try:
+        data = read_json(args.events)
+        rules = load_rules(args.rules) if args.rules else None
+    except (OSError, ValueError) as exc:
+        print(f'validate-events: {exc}', file=sys.stderr)
+        return 1
+    roster = None
+    if isinstance(data, dict) and data.get('dataset'):
+        try:
+            roster = load_roster(data['dataset'], teams_dir=args.teams_dir)
+        except (OSError, ValueError):
+            roster = None
+    issues = validate_events(data, rules=rules, roster=roster)
+    _print_issues(args.events, issues)
+    if has_errors(issues):
+        return 1
+    count = len(data.get('rallies') or [])
+    print(f'events OK: {count} rally/rallies')
+    return 0
+
+
+def cmd_export_log(args):
+    from video_ai.compare import rally_events_path
+    from video_ai.manifest import default_manifest_path, load_manifest
+    from video_ai.phase3 import ExportValidationError, export_log, load_rules
+
+    try:
+        rules = load_rules(args.rules)
+    except (OSError, ValueError) as exc:
+        print(f'export-log: {exc}', file=sys.stderr)
+        return 1
+
+    if args.sample:
+        try:
+            sample = read_json(args.sample)
+        except (OSError, ValueError) as exc:
+            print(f'export-log: cannot read sample: {exc}', file=sys.stderr)
+            return 1
+        events_docs = []
+        for rally in sample['rallies']:
+            ev_path = rally_events_path(sample['dataset'], rally['rally_id'], args.work_dir)
+            if not ev_path.is_file():
+                print(f'export-log: missing {ev_path}; run events --sample first', file=sys.stderr)
+                return 1
+            events_docs.append(read_json(ev_path))
+        sample_stem = Path(args.sample).stem
+        out_dir = Path(args.out) if args.out else Path(args.sample).parent
+        try:
+            res = export_log(
+                events_docs,
+                out_dir,
+                rules=rules,
+                dataset=sample['dataset'],
+                match_file=sample_stem,
+                teams_dir=args.teams_dir,
+                mini_draft=True,
+                stem=sample_stem,
+                force=args.force,
+            )
+        except (ExportValidationError, FileExistsError, OSError, ValueError) as exc:
+            print(f'export-log: {exc}', file=sys.stderr)
+            return 1
+        s = res['review']['summary']
+        print(
+            f'wrote {res["draft_path"]} and {res["review_path"]} '
+            f'({s["rallies"]} rallies, {s["rallies_needing_review"]} flagged, '
+            f'{len(res["warnings"])} validator warnings)'
+        )
+        return 0
+
+    if not args.events:
+        print('export-log: provide either --sample or --events', file=sys.stderr)
+        return 1
+    try:
+        events_docs = [read_json(p) for p in args.events]
+    except (OSError, ValueError) as exc:
+        print(f'export-log: cannot read events: {exc}', file=sys.stderr)
+        return 1
+    manifest = None
+    if args.manifest:
+        manifest, m_issues = load_manifest(
+            args.manifest, check_video=False, teams_dir=args.teams_dir
+        )
+        if manifest is None or has_errors(m_issues):
+            _print_issues(args.manifest, m_issues)
+            return 1
+    elif events_docs[0].get('dataset') and events_docs[0].get('match_file'):
+        m_path = default_manifest_path(
+            events_docs[0]['dataset'], events_docs[0]['match_file'], args.manifests_dir
+        )
+        if m_path.is_file():
+            manifest, _ = load_manifest(m_path, check_video=False, teams_dir=args.teams_dir)
+    out_dir = (
+        Path(args.out)
+        if args.out
+        else Path(
+            args.work_dir,
+            *events_docs[0]['dataset'].split('/'),
+            events_docs[0]['match_file'],
+        )
+    )
+    try:
+        res = export_log(
+            events_docs,
+            out_dir,
+            rules=rules,
+            manifest=manifest,
+            teams_dir=args.teams_dir,
+            mini_draft=args.rallies,
+            force=args.force,
+        )
+    except (ExportValidationError, FileExistsError, OSError, ValueError) as exc:
+        print(f'export-log: {exc}', file=sys.stderr)
+        return 1
+    s = res['review']['summary']
+    print(
+        f'wrote {res["draft_path"]} and {res["review_path"]} '
+        f'({s["rallies"]} rallies, {s["rallies_needing_review"]} flagged, '
+        f'{len(res["warnings"])} validator warnings)'
+    )
+    return 0
+
+
 def build_parser():
     """Return the argparse parser for every command."""
     parser = argparse.ArgumentParser(
@@ -1156,6 +1376,51 @@ def build_parser():
     p.add_argument('--split', help='override the development split for local datasets')
     p.add_argument('--manifests-dir', default=str(MANIFESTS_DIR))
     p.set_defaults(func=cmd_export_touch_prefill)
+
+    p = sub.add_parser(
+        'events', help='Phase 3 action classification, grading & outcomes -> events.json (#74)'
+    )
+    p.add_argument('--sample', help='sample JSON written by sample-rallies (per-rally mode)')
+    p.add_argument('--contacts', help='single contacts.json file')
+    p.add_argument('--traj', help='matching trajectories.json file (optional with --contacts)')
+    p.add_argument('--rules', help='grading rules JSON (default: grading_rules.v1.json)')
+    p.add_argument('--landings', help='optional va-landings sidecar (single-file mode)')
+    p.add_argument('--suggestions', help='optional va-suggestions file for homography')
+    p.add_argument('--own-side', choices=('near', 'far'), default='near')
+    p.add_argument('--net-height', type=float, default=2.24)
+    p.add_argument('--rally-index', type=int, default=1)
+    p.add_argument('--segment', action='store_true', help='segment a whole-set contacts file')
+    p.add_argument('--rally', action='append', help='only this rally id (repeatable)')
+    p.add_argument('--out', help='output events.json path (single-file mode)')
+    p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.add_argument('--manifests-dir', default=str(MANIFESTS_DIR))
+    p.add_argument('--teams-dir', help='override teams directory')
+    p.add_argument('--no-corrections', action='store_true')
+    p.add_argument('--no-landings', action='store_true')
+    p.add_argument('--allow-missing-traj', action='store_true')
+    p.add_argument('--force', action='store_true')
+    p.set_defaults(func=cmd_events)
+
+    p = sub.add_parser('validate-events', help='validate a va-events v1 JSON file (#74)')
+    p.add_argument('events')
+    p.add_argument('--rules', help='grading rules JSON')
+    p.add_argument('--teams-dir', help='override teams directory for roster check')
+    p.set_defaults(func=cmd_validate_events)
+
+    p = sub.add_parser(
+        'export-log', help='export events.json to validated draft .txt + review.json (#74)'
+    )
+    p.add_argument('--sample', help='sample JSON (writes a mini draft for development checks)')
+    p.add_argument('--events', action='append', help='events.json file (repeatable)')
+    p.add_argument('--manifest', help='match manifest.json for headers and reconciliation')
+    p.add_argument('--rules', help='grading rules JSON (default: grading_rules.v1.json)')
+    p.add_argument('--rallies', action='store_true', help='export mini draft without set scores')
+    p.add_argument('--out', help='output directory (never under teams/, docs/, or data/)')
+    p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.add_argument('--manifests-dir', default=str(MANIFESTS_DIR))
+    p.add_argument('--teams-dir', help='override teams directory')
+    p.add_argument('--force', action='store_true')
+    p.set_defaults(func=cmd_export_log)
     return parser
 
 
