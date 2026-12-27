@@ -857,6 +857,43 @@ window.addEventListener('load', function () {
         va_sug['sets'][0]['rallies'][0]['window'] = [11.5, 18.0]
         va_sug['sets'][0]['rallies'][2]['window'] = [80.0, 90.0]
         va_sug_path.write_text(json.dumps(va_sug), encoding='utf-8')
+        # Build additive va-suggestions fixture for the landings-marker scenario (?landings=1).
+        land_sug = json.loads(
+            subprocess.run(
+                [
+                    sys.executable,
+                    '-c',
+                    va_export_code,
+                    str(va_rallies),
+                    str(va_teams),
+                    str(root / 'no_manifests'),
+                    str(root / 'logger' / 'landings_fixture.json'),
+                ],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            ).returncode
+            and '{}'
+            or (root / 'logger' / 'landings_fixture.json').read_text(encoding='utf-8')
+        )
+        # Scale homography: u in [0,1920] -> x in [0,9], v in [0,1080] -> y in [0,18].
+        land_H = [[9.0 / 1920.0, 0.0, 0.0], [0.0, 18.0 / 1080.0, 0.0], [0.0, 0.0, 1.0]]
+        land_sug['sets'][0]['image_size'] = [1920, 1080]
+        land_sug['sets'][0]['fps'] = 30.0
+        land_sug['sets'][0]['own_side'] = 'near'
+        land_sug['sets'][0]['calibration_sha256'] = 'a' * 64
+        land_sug['sets'][0]['floor_homography'] = land_H
+        land_sug['sets'][0]['rallies'][0]['floor_homography'] = land_H
+        land_sug['sets'][0]['rallies'][0]['landing_suggestion'] = {
+            't': 15.1,
+            'image_px': [960.0, 720.0],
+            'court_xy_m': [4.5, 12.0],
+        }
+        land_sug['sets'][0]['rallies'][1]['landing_suggestion'] = None
+        land_sug['sets'][1]['t_offset_s'] = 2.0
+        (root / 'logger' / 'landings_fixture.json').write_text(
+            json.dumps(land_sug), encoding='utf-8'
+        )
         (root / 'logger-mobile.html').write_text(
             (root / 'mobile.html')
             .read_text(encoding='utf-8')
@@ -867,6 +904,30 @@ window.addEventListener('load', function () {
             (root / 'mobile.html')
             .read_text(encoding='utf-8')
             .replace('src="watch.html"', 'src="logger/index.html?assisted=1"'),
+            encoding='utf-8',
+        )
+        (root / 'logger-landings-mobile.html').write_text(
+            (root / 'mobile.html')
+            .read_text(encoding='utf-8')
+            .replace('src="watch.html"', 'src="logger/index.html?landings=1"'),
+            encoding='utf-8',
+        )
+        (root / 'logger-touchreview-mobile.html').write_text(
+            (root / 'mobile.html')
+            .read_text(encoding='utf-8')
+            .replace('src="watch.html"', 'src="logger/index.html?touchreview=1"'),
+            encoding='utf-8',
+        )
+        (root / 'logger-guided-mobile.html').write_text(
+            (root / 'mobile.html')
+            .read_text(encoding='utf-8')
+            .replace('src="watch.html"', 'src="logger/index.html?guided=1"'),
+            encoding='utf-8',
+        )
+        (root / 'logger-prefill-mobile.html').write_text(
+            (root / 'mobile.html')
+            .read_text(encoding='utf-8')
+            .replace('src="watch.html"', 'src="logger/index.html?prefill=1"'),
             encoding='utf-8',
         )
         (root / 'layout-matrix.html').write_text(
@@ -1276,6 +1337,38 @@ next();
                     '<p id="browser-smoke-result">PASS</p>',
                 ),
                 ('logger-assisted-mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                ('logger/index.html?landings=1', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                (
+                    'logger/index.html?landings=1&theme=dark',
+                    1440,
+                    '<p id="browser-smoke-result">PASS</p>',
+                ),
+                ('logger-landings-mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                ('logger/index.html?touchreview=1', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                (
+                    'logger/index.html?touchreview=1&theme=dark',
+                    1440,
+                    '<p id="browser-smoke-result">PASS</p>',
+                ),
+                (
+                    'logger-touchreview-mobile.html',
+                    1440,
+                    '<p id="browser-smoke-result">PASS</p>',
+                ),
+                ('logger/index.html?guided=1', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                (
+                    'logger/index.html?guided=1&theme=dark',
+                    1440,
+                    '<p id="browser-smoke-result">PASS</p>',
+                ),
+                ('logger-guided-mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                ('logger/index.html?prefill=1', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                (
+                    'logger/index.html?prefill=1&theme=dark',
+                    1440,
+                    '<p id="browser-smoke-result">PASS</p>',
+                ),
+                ('logger-prefill-mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
                 ('layout-matrix.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
             ):
                 if '--court-only' in sys.argv[2:] and not path.startswith('court'):
@@ -1299,7 +1392,11 @@ next();
                         else (
                             '--virtual-time-budget=30000'
                             if path == 'chart-test.html'
-                            else '--virtual-time-budget=5000'
+                            else (
+                                '--virtual-time-budget=15000'
+                                if ('touchreview' in path or 'guided' in path or 'prefill' in path)
+                                else '--virtual-time-budget=5000'
+                            )
                         ),
                         url,
                     ],
@@ -1410,6 +1507,259 @@ next();
                         check=True,
                     )
                     print('PASS: assisted browser JS -> Python feedback/touches round-trip.')
+                if path == 'logger/index.html?landings=1':
+                    import html as _html
+
+                    import validate_logs as _vl
+
+                    l_match = re.search(
+                        r'<pre id="landings-export-json">(.*?)</pre>', result.stdout, re.S
+                    )
+                    if not l_match:
+                        raise SystemExit('Landings logger test did not dump landings.json export.')
+                    l_doc = json.loads(_html.unescape(l_match.group(1)))
+                    assert l_doc['kind'] == 'va-landings', l_doc
+                    assert l_doc['schema_version'] == 1, l_doc
+                    assert l_doc['match_file'] == '01_rival', l_doc
+                    assert l_doc['dataset'] == 'test/test', l_doc
+                    s1 = l_doc['sets'][0]
+                    assert s1['set_index'] == 1 and s1['image_size'] == [1920, 1080], s1
+                    assert s1['calibration_sha256'] == 'a' * 64, s1
+                    r1, r2, r3 = s1['landings']
+                    assert r1['rally_index'] == 1 and r1['kind'] == 'floor', r1
+                    assert r1['accepted'] is True and r1['suggestion'] is not None, r1
+                    assert r2['rally_index'] == 2 and r2['kind'] == 'floor', r2
+                    assert r2['accepted'] is False and abs(r2['t'] - 28.5) < 0.01, r2
+                    assert r2['image_px'] is not None and r2['court_xy_m'] is not None, r2
+                    expected_x = r2['image_px'][0] * (9.0 / 1920.0)
+                    expected_y = r2['image_px'][1] * (18.0 / 1080.0)
+                    assert abs(r2['court_xy_m'][0] - expected_x) <= 0.02, r2
+                    assert abs(r2['court_xy_m'][1] - expected_y) <= 0.02, r2
+                    assert r3['rally_index'] == 3 and r3['kind'] == 'net', r3
+                    assert r3['image_px'] is None and r3['court_xy_m'] is None, r3
+                    s2 = l_doc['sets'][1]
+                    assert s2['set_index'] == 2 and len(s2['landings']) == 1, s2
+                    assert s2['landings'][0]['rally_index'] == 1, s2
+                    assert s2['landings'][0]['kind'] == 'not_visible', s2
+                    assert s2['landings'][0]['note'] == 'detrás de jugadoras', s2
+                    assert s2['landings'][0]['image_px'] is None, s2
+                    for bad_key in ('zone', 'in_out', 'grade', 'outcome'):
+                        assert f'"{bad_key}"' not in json.dumps(l_doc), bad_key
+                    video_dir = va_ds / 'video'
+                    video_dir.mkdir(exist_ok=True)
+                    (video_dir / '01_rival.landings.json').write_text(
+                        json.dumps(l_doc), encoding='utf-8'
+                    )
+                    issues = _vl.validate_file(
+                        va_ds / 'matches' / '01_rival.txt', {'2', '5', '7', '8', '12'}
+                    )
+                    r13_issues = [it for it in issues if it[2] == 'R13']
+                    assert not r13_issues, f'Unexpected R13 warnings: {r13_issues}'
+                    print('PASS: landings browser JS -> Python R13 validation round-trip.')
+                if path == 'logger/index.html?touchreview=1':
+                    import html as _html
+
+                    import validate_logs as _vl
+
+                    tr_match = re.search(
+                        r'<pre id="touch-review-export-json">(.*?)</pre>', result.stdout, re.S
+                    )
+                    if not tr_match:
+                        raise SystemExit('Touch-review logger test did not dump JSON export.')
+                    tr_text = _html.unescape(tr_match.group(1))
+                    tr_doc = json.loads(tr_text)
+                    assert tr_doc['kind'] == 'va-touch-review', tr_doc
+                    assert tr_doc['schema_version'] == 1, tr_doc
+                    assert tr_doc['match_file'] == '01_rival', tr_doc
+                    assert tr_doc['sets'][0]['fps'] == 30, tr_doc
+                    assert tr_doc['sets'][0]['t_offset_s'] == 0, tr_doc
+                    rr1, rr3, rr4 = tr_doc['sets'][0]['rallies']
+                    assert rr1['rally_index'] == 1 and rr1['status'] == 'complete', rr1
+                    assert rr1['own'] == [
+                        {'t': 11.5},
+                        {'t': None, 'skip': 'log_mismatch'},
+                        {'t': 14.5},
+                    ], rr1
+                    assert rr1['rival'] == [{'t': 12.2}], rr1
+                    assert rr1['own_extra'] == [{'t': 13.0}], rr1
+                    assert rr3['rally_index'] == 3 and rr3['status'] == 'partial', rr3
+                    assert rr3['own'] == [{'t': 26.0}, {'t': None}, {'t': None}], rr3
+                    assert rr4['rally_index'] == 4 and rr4['status'] == 'complete', rr4
+                    assert rr4['tokens'] == [], rr4
+                    assert rr4['rival'] == [{'t': 41.2}], rr4
+                    assert rr4['note'] == 'saque rival a la red', rr4
+                    s2 = tr_doc['sets'][1]
+                    assert s2['set_index'] == 2 and s2['t_offset_s'] == 2, s2
+                    assert s2['fps'] == 30, s2
+                    assert s2['rallies'][0]['rally_index'] == 1, s2
+                    assert s2['rallies'][0]['status'] == 'complete', s2
+                    assert s2['rallies'][0]['own'] == [{'t': 11}], s2
+                    tr_ds = root / 'tr_ds'
+                    (tr_ds / 'matches').mkdir(parents=True)
+                    (tr_ds / 'video').mkdir(parents=True)
+                    tr_txt = tr_ds / 'matches' / '01_rival.txt'
+                    tr_txt.write_text(
+                        '@set: 2-1\n@youtube: https://youtu.be/abcdefghijk\n'
+                        '7S+ 12E# 5A# @won @t:10-18\n'
+                        '7S+ @won\n'
+                        '7R+ 12E+ 8A- @lost @t:25-32\n'
+                        '@won:se @t:40-44\n'
+                        '---\n'
+                        '@set: 1-0\n@youtube: https://youtu.be/abcdefghijk\n'
+                        '7S+ @won @t:10-15\n'
+                        '12S+ @won @t:25\n',
+                        encoding='utf-8',
+                    )
+                    (tr_ds / 'video' / '01_rival.touch-review.json').write_text(
+                        tr_text, encoding='utf-8'
+                    )
+                    tr_issues = _vl.validate_file(tr_txt, {'5', '7', '8', '12'})
+                    r15_issues = [it for it in tr_issues if it[2] == 'R15']
+                    assert not r15_issues, f'Unexpected R15 warnings: {r15_issues}'
+                    print('PASS: touch-review browser JS -> Python R15 validation round-trip.')
+                if path == 'logger/index.html?guided=1':
+                    import html as _html
+
+                    import validate_logs as _vl
+
+                    g_match = re.search(
+                        r'<pre id="guided-touch-review-export-json">(.*?)</pre>',
+                        result.stdout,
+                        re.S,
+                    )
+                    if not g_match:
+                        raise SystemExit('Guided logger test did not dump JSON export.')
+                    g_text = _html.unescape(g_match.group(1))
+                    g_doc = json.loads(g_text)
+                    assert g_doc['kind'] == 'va-touch-review', g_doc
+                    assert g_doc['match_file'] == '03_arcano', g_doc
+                    gs1 = g_doc['sets'][0]
+                    assert gs1['set_index'] == 1 and gs1['t_offset_s'] == 1.5, gs1
+                    assert gs1['fps'] == 29.97, gs1
+                    assert gs1['rallies'][0]['own'][0] == {'t': 11}, gs1
+                    g_ds = root / 'guided_ds'
+                    (g_ds / 'matches').mkdir(parents=True)
+                    (g_ds / 'video').mkdir(parents=True)
+                    g_txt = g_ds / 'matches' / '03_arcano.txt'
+                    g_txt.write_text(
+                        '@date: 2026-12-01\n'
+                        '@set: 25-20\n@youtube: https://youtu.be/abcdefghijk\n'
+                        '7S+ 12E# 5A# @won @t:10-18\n'
+                        '7S+ @won\n'
+                        '@won:se @t:25-30\n'
+                        '---\n'
+                        '@set: 20-25\n'
+                        '7R+ @lost @t:10-15\n'
+                        '---\n'
+                        '@set: 15-10\n'
+                        '7R+ @lost\n',
+                        encoding='utf-8',
+                    )
+                    (g_ds / 'video' / '03_arcano.touch-review.json').write_text(
+                        g_text, encoding='utf-8'
+                    )
+                    g_issues = _vl.validate_file(g_txt, {'5', '7', '12'})
+                    gr15 = [it for it in g_issues if it[2] == 'R15']
+                    assert not gr15, f'Unexpected R15 warnings on guided export: {gr15}'
+                    print('PASS: guided setup JS -> Python R15 validation round-trip.')
+                if path == 'logger/index.html?prefill=1':
+                    import html as _html
+
+                    import analytics as _analytics
+                    import validate_logs as _vl
+
+                    p1_match = re.search(
+                        r'<pre id="prefill-v1-baseline-json">(.*?)</pre>',
+                        result.stdout,
+                        re.S,
+                    )
+                    p2_match = re.search(
+                        r'<pre id="prefill-touch-review-export-json">(.*?)</pre>',
+                        result.stdout,
+                        re.S,
+                    )
+                    if not p1_match or not p2_match:
+                        raise SystemExit('Prefill logger test did not dump v1/v2 JSON exports.')
+                    p1_text = _html.unescape(p1_match.group(1))
+                    p2_text = _html.unescape(p2_match.group(1))
+                    p1_doc = json.loads(p1_text)
+                    p2_doc = json.loads(p2_text)
+                    assert p1_doc['schema_version'] == 1, p1_doc
+                    assert p2_doc['schema_version'] == 2, p2_doc
+                    assert p2_doc['match_file'] == '04_cuervas', p2_doc
+                    pr1 = next(
+                        r
+                        for s in p2_doc['sets']
+                        if s['set_index'] == 1
+                        for r in s['rallies']
+                        if r['rally_index'] == 1
+                    )
+                    assert pr1['own'][0] == {'t': 11, 'source': 'prefill', 'contact_id': 1}, pr1
+                    assert pr1['own'][1] == {'t': 13}, pr1
+                    assert pr1['own'][2] == {
+                        't': 14.18,
+                        'source': 'prefill_adjusted',
+                        'contact_id': -7,
+                    }, pr1
+                    assert pr1['rival'] == [
+                        {'t': 12.15, 'source': 'prefill_adjusted', 'contact_id': 2}
+                    ], pr1
+                    pr4 = next(
+                        r
+                        for s in p2_doc['sets']
+                        if s['set_index'] == 1
+                        for r in s['rallies']
+                        if r['rally_index'] == 4
+                    )
+                    assert pr4['own'][0] == {
+                        't': 52.5,
+                        'source': 'prefill_adjusted',
+                        'contact_id': 41,
+                    }, pr4
+                    assert pr4['own'][1] == {
+                        't': 54,
+                        'source': 'prefill_adjusted',
+                        'contact_id': 42,
+                    }, pr4
+                    assert pr4['rival'] == [
+                        {'t': 51, 'source': 'prefill_adjusted', 'contact_id': 40}
+                    ], pr4
+                    p_ds = root / 'prefill_ds'
+                    (p_ds / 'matches').mkdir(parents=True)
+                    (p_ds / 'video').mkdir(parents=True)
+                    p_txt = p_ds / 'matches' / '04_cuervas.txt'
+                    p_txt.write_text(
+                        '@date: 2026-12-01\n'
+                        '@set: 25-20\n@youtube: https://youtu.be/abcdefghijk\n'
+                        '7S+ 12E# 5A# @won @t:10-20\n'
+                        '7R+ 12E+ 5A- @lost @t:25-35\n'
+                        '7S+ @won @t:40-48\n'
+                        '7R+ 12E+ @lost @t:50-58\n'
+                        '---\n'
+                        '@set: 20-25\n'
+                        '7R+ @lost @t:10-15\n',
+                        encoding='utf-8',
+                    )
+                    p_sidecar = p_ds / 'video' / '04_cuervas.touch-review.json'
+                    p_sidecar.write_text(p1_text, encoding='utf-8')
+                    p1_r15 = [
+                        it for it in _vl.validate_file(p_txt, {'5', '7', '12'}) if it[2] == 'R15'
+                    ]
+                    assert not p1_r15, f'Unexpected R15 warnings on prefill v1 baseline: {p1_r15}'
+                    if 2 in getattr(_analytics, 'TOUCH_REVIEW_SUPPORTED_SCHEMA_VERSIONS', (1,)):
+                        p_sidecar.write_text(p2_text, encoding='utf-8')
+                        p2_r15 = [
+                            it
+                            for it in _vl.validate_file(p_txt, {'5', '7', '12'})
+                            if it[2] == 'R15'
+                        ]
+                        assert not p2_r15, f'Unexpected R15 warnings on prefill v2 export: {p2_r15}'
+                        print('PASS: prefill JS -> Python R15 v1+v2 validation round-trip.')
+                    else:
+                        print(
+                            'SKIP: prefill v2 R15 validation (schema v2 unavailable); '
+                            'v1 baseline PASS.'
+                        )
                 if path == 'layout-matrix.html':
                     print('PASS: responsive matrix, 170 view/viewport/theme combinations.')
                 actual = re.search(r'data-test-viewport="(\d+)"', result.stdout)

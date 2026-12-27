@@ -3,6 +3,7 @@
 import argparse
 import csv
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -32,6 +33,11 @@ def _refuse_overwrite(path, force):
         print(f'{path} already exists; pass --force to overwrite it', file=sys.stderr)
         return True
     return False
+
+
+def _same_path(a, b):
+    """True when two output paths resolve to the same file (case-insensitive on Windows)."""
+    return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
 
 
 def _write_text(path, text, force):
@@ -772,6 +778,105 @@ def cmd_compare_landings(args):
     return 0
 
 
+def cmd_eval_touch_review(args):
+    from video_ai.touch_review import (
+        TouchReviewError,
+        format_touch_review_report,
+        run_touch_review,
+        touch_review_csv,
+    )
+
+    if args.json and args.csv and _same_path(args.json, args.csv):
+        print('eval-touch-review: --json and --csv must be different files', file=sys.stderr)
+        return 1
+    if _refuse_overwrite(args.json, args.force) or _refuse_overwrite(args.csv, args.force):
+        return 1
+    try:
+        report = run_touch_review(
+            args.dataset,
+            args.match,
+            review_path=args.review,
+            work_dir=args.work_dir,
+            use_corrections=args.with_corrections,
+            manifests_dir=args.manifests_dir,
+            review_mode=args.review_mode,
+        )
+    except (TouchReviewError, ValueError) as exc:
+        partial = getattr(exc, 'report', None)
+        if partial is not None:
+            for msg, token in partial['warnings']:
+                print(f'  [WARN] R15 {msg}' + (f' ({token})' if token else ''))
+            print(format_touch_review_report(partial), end='')
+        print(f'eval-touch-review: {exc}', file=sys.stderr)
+        return 1
+    for msg, token in report['warnings']:
+        print(f'  [WARN] R15 {msg}' + (f' ({token})' if token else ''))
+    print(format_touch_review_report(report), end='')
+    if args.json:
+        write_json(args.json, report)
+        print(f'wrote {args.json}')
+    if args.csv:
+        if not _write_text(args.csv, touch_review_csv(report), args.force):
+            return 1
+        print(f'wrote {args.csv}')
+    return 0
+
+
+def cmd_align_contacts(args):
+    from video_ai.align_contacts import AlignError, align_match
+
+    try:
+        rows = align_match(
+            args.dataset,
+            args.match,
+            work_dir=args.work_dir,
+            manifests_dir=args.manifests_dir,
+            use_corrections=not args.no_corrections,
+            rallies=args.rally,
+            force=args.force,
+        )
+    except (AlignError, ValueError, OSError) as exc:
+        print(f'align-contacts: {exc}', file=sys.stderr)
+        return 1
+    if not rows:
+        print(
+            f'align-contacts: no *.contacts.json for {args.dataset} {args.match}', file=sys.stderr
+        )
+        return 1
+    failed = 0
+    for row in rows:
+        if row['status'] == 'written':
+            print(
+                f'{row["rally_id"]}: {row["matched_tokens"]}/{row["tokens"]} tokens aligned, '
+                f'{row["contacts"]} contacts, {row["dropped"]} dropped -> {row["path"]}'
+            )
+        else:
+            failed += 1
+            print(f'{row["rally_id"]}: {row["status"]}: {row["message"]}', file=sys.stderr)
+    return 1 if failed else 0
+
+
+def cmd_export_touch_prefill(args):
+    from video_ai.touch_prefill import export_touch_prefill
+
+    try:
+        path, count = export_touch_prefill(
+            args.dataset,
+            args.match,
+            out=args.out,
+            work_dir=args.work_dir,
+            teams_dir=args.teams_dir,
+            split_path=args.split,
+            manifests_dir=args.manifests_dir,
+            warn=lambda msg: print(f'export-touch-prefill: [WARN] {msg}', file=sys.stderr),
+        )
+    except (ValueError, OSError, OverflowError) as exc:
+        print(f'export-touch-prefill: {exc}', file=sys.stderr)
+        return 1
+    print(f'wrote {path} ({count} aligned rallies)')
+    return 0
+
+
 def build_parser():
     """Return the argparse parser for every command."""
     parser = argparse.ArgumentParser(
@@ -1038,6 +1143,64 @@ def build_parser():
     p.add_argument('landings', help='path to <match>.landings.json')
     p.add_argument('--suggestions', required=True, help='matching <match>.suggestions.json')
     p.set_defaults(func=cmd_compare_landings)
+
+    p = sub.add_parser(
+        'eval-touch-review',
+        help='score Phase 1 contacts against human touch marks (.touch-review.json, #72)',
+    )
+    p.add_argument('--dataset', required=True, help='e.g. nova/atlas-chapalita-cup-2026')
+    p.add_argument('--match', required=True, help='log name without .txt, e.g. 03_arcano')
+    p.add_argument('--review', help='default: teams/<dataset>/video/<match>.touch-review.json')
+    p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.add_argument('--manifests-dir', default=str(MANIFESTS_DIR))
+    p.add_argument(
+        '--review-mode',
+        choices=('auto', 'unassisted', 'assisted'),
+        default='auto',
+        help=(
+            'auto (default): v2/prefill is assisted, v1 is unverified; '
+            'unassisted: confirm blind review (enables independent P/R/F1); '
+            'assisted: force diagnostic mode even with 0 prefill marks'
+        ),
+    )
+    p.add_argument(
+        '--with-corrections',
+        action='store_true',
+        help='merge *.corrections.json (default: score the raw model output)',
+    )
+    p.add_argument('--json', help='also write the full report as JSON')
+    p.add_argument('--csv', help='also write one row per event (prediction set "all") as CSV')
+    p.add_argument('--force', action='store_true', help='overwrite existing --json/--csv files')
+    p.set_defaults(func=cmd_eval_touch_review)
+
+    p = sub.add_parser(
+        'align-contacts',
+        help='align contacts.json with the logged tokens; writes sN-rM.aligned.json (#72)',
+    )
+    p.add_argument('--dataset', required=True, help='e.g. nova/atlas-chapalita-cup-2026')
+    p.add_argument('--match', required=True, help='log name without .txt, e.g. 03_arcano')
+    p.add_argument('--rally', action='append', help='only this rally (sN-rM); repeatable')
+    p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.add_argument('--manifests-dir', default=str(MANIFESTS_DIR))
+    p.add_argument(
+        '--no-corrections',
+        action='store_true',
+        help='ignore *.corrections.json (default: merge them like the court view)',
+    )
+    p.add_argument('--force', action='store_true', help='overwrite existing *.aligned.json')
+    p.set_defaults(func=cmd_align_contacts)
+
+    p = sub.add_parser(
+        'export-touch-prefill', help='export private touch proposals for a development match (#94)'
+    )
+    p.add_argument('--dataset', required=True, help='e.g. nova/atlas-chapalita-cup-2026')
+    p.add_argument('--match', required=True, help='log name without .txt, e.g. 04_cuervas')
+    p.add_argument('--out', help='default: <work>/<dataset>/<match>/<match>.touch-prefill.json')
+    p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.add_argument('--teams-dir', help='override the teams directory for the match log')
+    p.add_argument('--split', help='override the development split for local datasets')
+    p.add_argument('--manifests-dir', default=str(MANIFESTS_DIR))
+    p.set_defaults(func=cmd_export_touch_prefill)
     return parser
 
 

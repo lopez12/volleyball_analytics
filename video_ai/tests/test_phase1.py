@@ -188,12 +188,32 @@ def test_decode_sequence_keeps_three_touches_per_side_and_ends_after_a_long_sile
         _cand(1.5, 'far', tid=10),
         _cand(2.5, 'far', tid=11),
         _cand(3.5, 'far', tid=12),
-        _cand(4.5, 'far', score=0.9, tid=13),
+        _cand(4.5, 'far', score=0.65, tid=13),
         _cand(10.0, 'near', tid=2),
     ]
     path = decode_sequence(items, serve, P)
     assert [(c['t'], c['touch_index']) for c in path] == [(0.0, 1), (1.5, 1), (2.5, 2), (3.5, 3)]
     assert path[0]['is_serve'] and not any(c.get('is_serve') for c in path[1:])
+
+
+def test_decode_sequence_allows_strong_fourth_touch_and_bridges_missed_rival():
+    serve = _cand(0.0, 'near', serve_like=True, tid=1)
+    items = [
+        _cand(1.5, 'far', tid=10),
+        _cand(2.5, 'far', tid=11),
+        _cand(3.5, 'far', tid=12),
+        _cand(4.5, 'far', score=0.9, tid=13),
+        _cand(6.0, 'near', score=0.8, tid=2),
+    ]
+    path = decode_sequence(items, serve, P)
+    assert [(c['t'], c['touch_index']) for c in path] == [
+        (0.0, 1),
+        (1.5, 1),
+        (2.5, 2),
+        (3.5, 3),
+        (4.5, 4),
+        (6.0, 1),
+    ]
 
 
 def test_decode_sequence_without_a_serve_keeps_no_weak_touches():
