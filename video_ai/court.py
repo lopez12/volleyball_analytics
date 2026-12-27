@@ -11,6 +11,8 @@ pixel positions in that set's video; the homography is solved from them by least
 
 import math
 
+from video_ai.common import is_number
+
 COURT_WIDTH_M = 9.0
 COURT_LENGTH_M = 18.0
 CENTER_Y_M = 9.0
@@ -88,7 +90,7 @@ def invert(h):
     """
     (a, b, c), (d, e, f), (g, i, j) = h
     det = a * (e * j - f * i) - b * (d * j - f * g) + c * (d * i - e * g)
-    if abs(det) < 1e-15:
+    if not math.isfinite(det) or abs(det) < 1e-15:
         raise ValueError('singular homography')
     return [
         [(e * j - f * i) / det, (c * i - b * j) / det, (b * f - c * e) / det],
@@ -97,14 +99,68 @@ def invert(h):
     ]
 
 
+def _projection_weight(h, x, y):
+    return h[2][0] * x + h[2][1] * y + h[2][2]
+
+
 def apply(h, x, y):
     """Map a point through a homography; None when it maps to infinity."""
     u = h[0][0] * x + h[0][1] * y + h[0][2]
     v = h[1][0] * x + h[1][1] * y + h[1][2]
-    w = h[2][0] * x + h[2][1] * y + h[2][2]
+    w = _projection_weight(h, x, y)
     if abs(w) < 1e-12:
         return None
     return u / w, v / w
+
+
+def project_visible(h, point, reference):
+    """Project a point only on the same side of the horizon as the reference."""
+    weight = _projection_weight(h, *point)
+    front = _projection_weight(h, *reference)
+    if not (math.isfinite(weight) and math.isfinite(front) and abs(front) >= 1e-12):
+        return None
+    if (weight > 0) != (front > 0):
+        return None
+    result = apply(h, *point)
+    return result if result is not None and all(map(math.isfinite, result)) else None
+
+
+def is_point2(value):
+    """Whether a JSON value is a finite coordinate pair."""
+    return isinstance(value, list) and len(value) == 2 and all(map(is_number, value))
+
+
+def is_image_size(value):
+    """Whether a JSON value is a positive integer width and height."""
+    return (
+        isinstance(value, list) and len(value) == 2 and all(type(v) is int and v > 0 for v in value)
+    )
+
+
+def pixel_in_image(point, image_size=None):
+    """Check known pixel bounds; without a frame size only check the lower bounds."""
+    return (
+        is_point2(point)
+        and min(point) >= 0
+        and (image_size is None or all(v <= n for v, n in zip(point, image_size, strict=True)))
+    )
+
+
+def is_homography(value):
+    """Whether a JSON value is a finite, invertible 3x3 matrix."""
+    if not (
+        isinstance(value, list)
+        and len(value) == 3
+        and all(
+            isinstance(row, list) and len(row) == 3 and all(map(is_number, row)) for row in value
+        )
+    ):
+        return False
+    try:
+        inverse = invert(value)
+    except ValueError:
+        return False
+    return all(math.isfinite(v) for row in inverse for v in row)
 
 
 def solve_homography(pairs):
