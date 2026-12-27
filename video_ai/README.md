@@ -625,9 +625,13 @@ token instead of by count.
 
 - **Window.** Contacts outside `[@t: start - 6.0 s, @t: end + 0.3 s]` are dropped
   (`outside_window`): `@t:` timers often start late, so the first touch can be seconds earlier.
-  A rally without `@t:` keeps every contact; a point stamp (no end) leaves the window open
-  above, and an inverted stamp spans its smallest to largest time. A rally with neither tokens
-  nor an outcome has nothing to align: every contact is dropped with reason `no_log`.
+  When the first logged token is our serve, alignment looks back up to 6.4 s for that serve
+  slot only; earlier candidates cannot shift later tokens. This bounded extension was checked
+  against the Cuervas development review after a high-confidence serve fell 6.267 s before the
+  timer start. A rally without `@t:` keeps every contact; a point stamp (no end) leaves the
+  window open above, and an inverted stamp spans its smallest to largest time. A rally with
+  neither tokens nor an outcome has nothing to align: every contact is dropped with reason
+  `no_log`.
 - **Expected sequence.** The tokens are split into possessions: a serve `S` alone and a
   block `B` alone (a block sends the ball back over, so a following dig is a new possession,
   normally with rival touches between); a new possession starts at `R`/`D` and closes after
@@ -655,9 +659,10 @@ token instead of by count.
   (for a rival contact: every rival slot of the same group, so interchangeable sibling slots do
   not give a zero margin); `cost_margin` is the extra cost and `alignment_confidence = 1 - exp(-cost_margin)`.
 
-All constants are module-level (`log_align.PARAMS`) and were **hand-set on the 03 Arcano
-development touch review only**; they are not an accuracy claim and must not be tuned on the
-held-out matches.
+All constants are module-level (`log_align.PARAMS`). Alignment costs were hand-set on the 03
+Arcano development touch review; the serve-only window extension was checked on the 04 Cuervas
+development review. These settings are not an accuracy claim and must not be tuned on held-out
+matches.
 
 ```bash
 python -m video_ai align-contacts --dataset nova/atlas-chapalita-cup-2026 --match 03_arcano \

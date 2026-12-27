@@ -20,13 +20,13 @@ from analytics import _RE_ANY
 from video_ai.common import is_number
 
 ALIGNER_NAME = 'log_align'
-ALIGNER_VERSION = '0.2.0'
+ALIGNER_VERSION = '0.3.0'
 
-# Detections kept for the alignment: [@t start - PRE_ROLL_S, @t end + POST_S] (no upper
-# bound for a point stamp without an end). On the Arcano development review the first marked
-# contact was up to 5.55 s before the @t: start (the timer started late), and the @t: end was
-# always after the last contact.
+# General detections kept for alignment: [@t start - PRE_ROLL_S, @t end + POST_S] (no upper
+# bound for a point stamp without an end). A logged first serve may use a bounded extra 0.4 s,
+# but detections in that extension can only fill the serve slot.
 PRE_ROLL_S = 6.0
+SERVE_PRE_ROLL_S = 6.4
 POST_S = 0.3
 
 # Expected structure.
@@ -79,6 +79,7 @@ FAR = 'far'  # state marker: the last match is beyond the pace horizon (never an
 
 PARAMS = {
     'pre_roll_s': PRE_ROLL_S,
+    'serve_pre_roll_s': SERVE_PRE_ROLL_S,
     'post_s': POST_S,
     'own_max_touches': OWN_MAX_TOUCHES,
     'rival_max_touches': RIVAL_MAX_TOUCHES,
@@ -294,7 +295,7 @@ def _run_end(slots):
     return end
 
 
-def _solve(dets, slots, forbid=frozenset()):
+def _solve(dets, slots, forbid=frozenset(), first_slot_before=None):
     """Minimum-cost monotone alignment; returns ``(cost, pairs)`` with ``pairs[i] = j|None``.
 
     A state ``(i, j, key)`` has consumed ``i`` detections and ``j`` slots. ``key`` is
@@ -313,6 +314,11 @@ def _solve(dets, slots, forbid=frozenset()):
     tags = [(_slot_team(s), s['kind'] == 'own' and s['action'] == 'B') for s in slots]
     run_end = _run_end(slots)
     match = [[_match_cost(d, s) for s in slots] for d in dets]
+    if first_slot_before is not None:
+        for i, det in enumerate(dets):
+            if det['t'] < first_slot_before:
+                for j in range(1, m):
+                    match[i][j] = math.inf
     drop = [_drop_cost(d) for d in dets]
     horizon = max(PACE_SAME_S[1], PACE_CROSS_S[1], PACE_BLOCK_S[1]) + PACE_CAP / PACE_COST
 
@@ -402,8 +408,21 @@ def align_rally(contacts, tokens, outcomes, timestamps, window=None):
     an own token the detection may not take that token; for a rival slot it may not take any
     rival slot of the same possession (sibling slots are interchangeable).
     """
+    first_slot_before = None
     if window is None:
         window = rally_window(timestamps)
+        starts = [
+            float(stamp['start']) for stamp in timestamps or () if is_number(stamp.get('start'))
+        ]
+        if (
+            window is not None
+            and starts
+            and tokens
+            and _token_parts(tokens[0])[1] == 'S'
+            and SERVE_PRE_ROLL_S > PRE_ROLL_S
+        ):
+            first_slot_before = window[0]
+            window = [round(min(starts) - SERVE_PRE_ROLL_S, 3), window[1]]
     ordered = sorted(contacts, key=lambda c: (c['t'], c.get('id') or 0))
     inside, dropped = [], []
     for c in ordered:
@@ -416,7 +435,7 @@ def align_rally(contacts, tokens, outcomes, timestamps, window=None):
         dropped += [{'contact_id': c.get('id'), 't': c['t'], 'reason': 'no_log'} for c in inside]
         dropped.sort(key=lambda d: d['t'])
         return {'window': window, 'contacts': [], 'tokens': [], 'dropped': dropped, 'cost': None}
-    cost, pairs = _solve(inside, slots)
+    cost, pairs = _solve(inside, slots, first_slot_before=first_slot_before)
     aligned = []
     by_token = {}
     for i, j in enumerate(pairs):
@@ -434,7 +453,12 @@ def align_rally(contacts, tokens, outcomes, timestamps, window=None):
                 if other['kind'] == 'rival' and other['group'] == slot['group']
             }
         # Dropping is always allowed, so the alternative cost is finite.
-        alt_cost, _ = _solve(inside, slots, forbid=frozenset(forbid))
+        alt_cost, _ = _solve(
+            inside,
+            slots,
+            forbid=frozenset(forbid),
+            first_slot_before=first_slot_before,
+        )
         margin = round(max(0.0, alt_cost - cost), 3)
         own = slot['kind'] == 'own'
         item = {
