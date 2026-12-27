@@ -588,9 +588,7 @@ def segment_rallies(contacts, segments, rules):
         gap = float(cur['t']) - float(prev['t'])
         dest_kind = (seg.get('destination') or {}).get('kind') if seg else None
         ball_dead = (
-            seg is not None
-            and not seg.get('needs_review')
-            and dest_kind in ('floor', 'net')
+            seg is not None and not seg.get('needs_review') and dest_kind in ('floor', 'net')
         )
         if gap > dead_gap_s or (ball_dead and gap >= float(rules['rally']['tail_s'])):
             groups.append([cur])
@@ -642,8 +640,10 @@ def _is_at_net_block(seg, prev_seg, net_height_m, block_cfg, dt_prev):
 def _crossed_net(seg, prev_team, cur_team):
     if isinstance(seg, dict) and seg.get('net_crossing') is not None:
         return True
-    return prev_team in ('own', 'opponent') and cur_team in ('own', 'opponent') and (
-        prev_team != cur_team
+    return (
+        prev_team in ('own', 'opponent')
+        and cur_team in ('own', 'opponent')
+        and (prev_team != cur_team)
     )
 
 
@@ -714,15 +714,12 @@ def classify_actions(contacts, segments_by_id, own_side, net_height_m, rules):
             else None
         )
         crossed = idx > 0 and _crossed_net(prev_seg, possession_team, team)
-        sends_over = (
-            isinstance(seg, dict)
-            and (
-                seg.get('net_crossing') is not None
-                or (
-                    nxt_team in ('own', 'opponent')
-                    and nxt_team != team
-                    and (prev_action != 'B' or nxt is not None)
-                )
+        sends_over = isinstance(seg, dict) and (
+            seg.get('net_crossing') is not None
+            or (
+                nxt_team in ('own', 'opponent')
+                and nxt_team != team
+                and (prev_action != 'B' or nxt is not None)
             )
         )
 
@@ -794,9 +791,8 @@ def classify_actions(contacts, segments_by_id, own_side, net_height_m, rules):
                     dest_xy = _xy_from_point(
                         ((seg or {}).get('destination') or {}).get('court_xy_m')
                     )
-                    near_net = (
-                        dest_xy is not None
-                        and abs(dest_xy[1] - CENTER_Y_M) <= float(set_cfg['max_net_distance_m'])
+                    near_net = dest_xy is not None and abs(dest_xy[1] - CENTER_Y_M) <= float(
+                        set_cfg['max_net_distance_m']
                     )
                     fit = (seg or {}).get('fit') if isinstance(seg, dict) else None
                     apex = fit.get('apex_height_m') if isinstance(fit, dict) else None
@@ -1005,8 +1001,15 @@ def _opponent_pass_grade(opp_entry, opp_next, opp_seg, rules):
         return None
     opp_metrics = compute_segment_metrics(opp_seg, opp_next, opp_entry.get('side'), rules)
     cfg = rules['defense'] if opp_entry.get('action') == 'D' else rules['reception']
-    res = grade_pass(opp_metrics, opp_seg, opp_next, cfg, rules['review']['min_grade_confidence'],
-                     rules, is_defense=opp_entry.get('action') == 'D')
+    res = grade_pass(
+        opp_metrics,
+        opp_seg,
+        opp_next,
+        cfg,
+        rules['review']['min_grade_confidence'],
+        rules,
+        is_defense=opp_entry.get('action') == 'D',
+    )
     return res['grade']
 
 

@@ -357,7 +357,10 @@ def test_action_classification_all_rules_and_block_count():
     ]
     s2 = {
         1: _make_seg(
-            1, 10.0, 11.4, origin_xy=(4.5, 18.5),
+            1,
+            10.0,
+            11.4,
+            origin_xy=(4.5, 18.5),
             net_crossing={
                 't': 10.7,
                 'x_m': 4.5,
@@ -367,7 +370,11 @@ def test_action_classification_all_rules_and_block_count():
         ),
         2: _make_seg(2, 11.4, 12.6, origin_xy=(4.0, 3.0), dest_xy=(6.0, 8.0)),
         3: _make_seg(
-            3, 12.6, 13.8, origin_xy=(6.0, 8.0), dest_xy=(4.5, 15.0),
+            3,
+            12.6,
+            13.8,
+            origin_xy=(6.0, 8.0),
+            dest_xy=(4.5, 15.0),
             net_crossing={
                 't': 13.1,
                 'x_m': 5.0,
@@ -460,8 +467,13 @@ def test_attack_serve_block_set_and_outcome_rules():
     c_kill = [_make_contact(1, 10.0, 'own', '7')]
     s_kill = [
         _make_seg(
-            1, 10.0, 11.0, origin_xy=(2.0, 8.0), dest_kind='floor',
-            dest_xy=(4.5, 14.0), dest_zone=_zone('court', 'far', 'opponent', 6),
+            1,
+            10.0,
+            11.0,
+            origin_xy=(2.0, 8.0),
+            dest_kind='floor',
+            dest_xy=(4.5, 14.0),
+            dest_zone=_zone('court', 'far', 'opponent', 6),
             boundary_margin=4.0,
             floor_contact={
                 't': 11.0,
@@ -481,9 +493,15 @@ def test_attack_serve_block_set_and_outcome_rules():
 
     # AT-2 + OUT-2: own attack out
     landing_out = {
-        'kind': 'floor', 'source': 'human', 't': 13.0, 'court_xy_m': [4.5, 19.5],
-        'zone': _zone('out', 'far', 'opponent', None, 'long'), 'boundary_margin_m': -1.5,
-        'near_line': False, 'flagged': False, 'model_hint': None,
+        'kind': 'floor',
+        'source': 'human',
+        't': 13.0,
+        'court_xy_m': [4.5, 19.5],
+        'zone': _zone('out', 'far', 'opponent', None, 'long'),
+        'boundary_margin_m': -1.5,
+        'near_line': False,
+        'flagged': False,
+        'model_hint': None,
     }
     entry_a = {'action': 'A', 'team': 'own', 'id': 3}
     g_at2 = phase3.grade_attack(entry_a, 0, [entry_a], landing_out, rules)
@@ -512,16 +530,25 @@ def test_attack_serve_block_set_and_outcome_rules():
 
     # AT-3: blocked back onto our floor
     landing_own = {
-        'kind': 'floor', 'source': 'human', 't': 13.0, 'court_xy_m': [4.5, 5.0],
-        'zone': _zone('court', 'near', 'own', 6), 'boundary_margin_m': 4.0,
-        'near_line': False, 'flagged': False, 'model_hint': None,
+        'kind': 'floor',
+        'source': 'human',
+        't': 13.0,
+        'court_xy_m': [4.5, 5.0],
+        'zone': _zone('court', 'near', 'own', 6),
+        'boundary_margin_m': 4.0,
+        'near_line': False,
+        'flagged': False,
+        'model_hint': None,
     }
     g_at3 = phase3.grade_attack(entry_a, 0, [entry_a, opp_blk], landing_own, rules)
     assert g_at3['grade'] == '-' and g_at3['rule'] == 'AT-3'
 
     # AT-4: opponent keeps ball in play (A+ vs A!)
     opp_dig_poor = {
-        'action': 'D', 'team': 'opponent', 'id': 4, 'side': 'far',
+        'action': 'D',
+        'team': 'opponent',
+        'id': 4,
+        'side': 'far',
         'segment': _make_seg(4, 12.0, 13.2, dest_xy=(8.5, 16.0)),
     }
     opp_set = {'action': 'E', 'team': 'opponent', 'id': 5, 'side': 'far'}
@@ -532,9 +559,15 @@ def test_attack_serve_block_set_and_outcome_rules():
 
     # SRV-2 (fault in net) & SRV-3 (in play)
     landing_net = {
-        'kind': 'net', 'source': 'human', 't': 11.0, 'court_xy_m': None,
-        'zone': _zone('net', None, None, None), 'boundary_margin_m': None,
-        'near_line': False, 'flagged': False, 'model_hint': None,
+        'kind': 'net',
+        'source': 'human',
+        't': 11.0,
+        'court_xy_m': None,
+        'zone': _zone('net', None, None, None),
+        'boundary_margin_m': None,
+        'near_line': False,
+        'flagged': False,
+        'model_hint': None,
     }
     g_srv2 = phase3.grade_serve(
         {'action': 'S', 'team': 'own', 'id': 1}, 0, [{'action': 'S'}], landing_net, rules
@@ -551,9 +584,15 @@ def test_attack_serve_block_set_and_outcome_rules():
 
     # BLK-1, BLK-2, BLK-3
     landing_opp = {
-        'kind': 'floor', 'source': 'human', 't': 13.0, 'court_xy_m': [4.5, 13.0],
-        'zone': _zone('court', 'far', 'opponent', 6), 'boundary_margin_m': 4.0,
-        'near_line': False, 'flagged': False, 'model_hint': None,
+        'kind': 'floor',
+        'source': 'human',
+        't': 13.0,
+        'court_xy_m': [4.5, 13.0],
+        'zone': _zone('court', 'far', 'opponent', 6),
+        'boundary_margin_m': 4.0,
+        'near_line': False,
+        'flagged': False,
+        'model_hint': None,
     }
     b_entry = {'action': 'B', 'team': 'own', 'id': 5}
     assert phase3.grade_block(b_entry, 0, [b_entry], landing_opp, rules)['rule'] == 'BLK-1'
@@ -590,8 +629,13 @@ def test_attack_serve_block_set_and_outcome_rules():
 
 def test_human_first_landing_never_falls_back_on_non_floor():
     model_seg = _make_seg(
-        1, 10.0, 11.0, dest_kind='floor', dest_xy=(4.5, 14.0),
-        dest_zone=_zone('court', 'far', 'opponent', 6), boundary_margin=4.0,
+        1,
+        10.0,
+        11.0,
+        dest_kind='floor',
+        dest_xy=(4.5, 14.0),
+        dest_zone=_zone('court', 'far', 'opponent', 6),
+        boundary_margin=4.0,
         floor_contact={
             't': 11.0,
             'court_xy_m': [4.5, 14.0],
@@ -619,35 +663,46 @@ def test_human_first_landing_never_falls_back_on_non_floor():
 
 def test_grade_the_touch_not_the_scoreboard_and_invariants():
     rules = _rules()
-    c_doc = _contacts_doc([
-        _make_contact(1, 10.0, 'opponent'),
-        _make_contact(2, 11.4, 'own', '2'),
-        _make_contact(3, 12.6, 'own', '12'),
-        _make_contact(4, 13.7, 'own', '7'),
-    ])
-    t_doc = _traj_doc([
-        _make_seg(
-            1,
-            10.0,
-            11.4,
-            origin_xy=(4.5, 18.5),
-            net_crossing={
-                't': 10.7,
-                'x_m': 4.5,
-                'height_above_tape_m': 0.5,
-                'between_antennae': True,
-            },
-        ),
-        _make_seg(2, 11.4, 12.6, origin_xy=(4.5, 2.0), dest_xy=(6.0, 8.0), apex_h=4.0),
-        _make_seg(3, 12.6, 13.7, origin_xy=(6.0, 8.0), dest_xy=(1.5, 8.5), apex_h=3.8),
-        _make_seg(4, 13.7, 14.5, origin_xy=(1.5, 8.5), dest_kind='unknown', dest_xy=None),
-    ], c_doc)
+    c_doc = _contacts_doc(
+        [
+            _make_contact(1, 10.0, 'opponent'),
+            _make_contact(2, 11.4, 'own', '2'),
+            _make_contact(3, 12.6, 'own', '12'),
+            _make_contact(4, 13.7, 'own', '7'),
+        ]
+    )
+    t_doc = _traj_doc(
+        [
+            _make_seg(
+                1,
+                10.0,
+                11.4,
+                origin_xy=(4.5, 18.5),
+                net_crossing={
+                    't': 10.7,
+                    'x_m': 4.5,
+                    'height_above_tape_m': 0.5,
+                    'between_antennae': True,
+                },
+            ),
+            _make_seg(2, 11.4, 12.6, origin_xy=(4.5, 2.0), dest_xy=(6.0, 8.0), apex_h=4.0),
+            _make_seg(3, 12.6, 13.7, origin_xy=(6.0, 8.0), dest_xy=(1.5, 8.5), apex_h=3.8),
+            _make_seg(4, 13.7, 14.5, origin_xy=(1.5, 8.5), dest_kind='unknown', dest_xy=None),
+        ],
+        c_doc,
+    )
     won = phase3.build_rally_event(
-        c_doc, t_doc, rules, own_side='near',
+        c_doc,
+        t_doc,
+        rules,
+        own_side='near',
         human_landing={'source': 'human', 'kind': 'floor', 't': 14.5, 'court_xy_m': [4.5, 14.0]},
     )
     lost = phase3.build_rally_event(
-        c_doc, t_doc, rules, own_side='near',
+        c_doc,
+        t_doc,
+        rules,
+        own_side='near',
         human_landing={'source': 'human', 'kind': 'floor', 't': 14.5, 'court_xy_m': [4.5, 20.0]},
     )
     assert won['outcome']['result'] == 'won'
@@ -669,13 +724,9 @@ def test_timestamp_formatting_and_rally_segmentation():
     assert phase3.format_log_time(400.0) == '400'
     assert phase3.format_log_time(39.6) == '39.6'
     # 4-decimal raw prev_end rounds before clamping so t_start never dips below prev_end.
-    t0, t1 = phase3.compute_rally_window(
-        [{'t': 10.2}], None, rules, prev_end=10.04, t_offset_s=0.0
-    )
+    t0, t1 = phase3.compute_rally_window([{'t': 10.2}], None, rules, prev_end=10.04, t_offset_s=0.0)
     assert t0 == 10.0 and t1 >= t0
-    t0b, _ = phase3.compute_rally_window(
-        [{'t': 0.1}], None, rules, prev_end=None, t_offset_s=0.0
-    )
+    t0b, _ = phase3.compute_rally_window([{'t': 0.1}], None, rules, prev_end=None, t_offset_s=0.0)
     assert t0b == 0.0
 
     # Segmentation splits on > dead_gap_s
@@ -691,44 +742,61 @@ def test_timestamp_formatting_and_rally_segmentation():
 def test_export_log_gate_roundtrip_team_token_and_path_guard(tmp_path):
     teams_dir = _write_demo_team(tmp_path)
     rules = _rules()
-    c_doc = _contacts_doc([
-        _make_contact(1, 10.0, 'opponent'),
-        _make_contact(2, 11.4, 'own', '2', id_conf=0.92),
-        _make_contact(
-            3,
-            12.6,
-            'own',
-            '12',
-            id_conf=0.35,
-            candidates=[{'jersey': '12', 'score': 0.35}, {'jersey': '2', 'score': 0.25}],
-        ),
-        _make_contact(4, 13.7, 'own', '7', id_conf=0.88),
-    ])
-    t_doc = _traj_doc([
-        _make_seg(
-            1,
-            10.0,
-            11.4,
-            origin_xy=(4.5, 18.5),
-            dest_cid=2,
-            net_crossing={
-                't': 10.7,
-                'x_m': 4.5,
-                'height_above_tape_m': 0.5,
-                'between_antennae': True,
-            },
-        ),
-        _make_seg(2, 11.4, 12.6, origin_xy=(4.5, 2.0), dest_cid=3, dest_xy=(6.0, 8.0), apex_h=4.0),
-        _make_seg(3, 12.6, 13.7, origin_xy=(6.0, 8.0), dest_cid=4, dest_xy=(1.5, 8.5), apex_h=3.8),
-        _make_seg(4, 13.7, 14.5, origin_xy=(1.5, 8.5), dest_kind='floor', dest_xy=(4.5, 14.0),
-                  dest_zone=_zone('court', 'far', 'opponent', 6), boundary_margin=4.0,
-                  floor_contact={
-                      't': 14.5,
-                      'court_xy_m': [4.5, 14.0],
-                      'sigma_xy_m': [0.1, 0.1],
-                      'extrapolated': False,
-                  }),
-    ], c_doc)
+    c_doc = _contacts_doc(
+        [
+            _make_contact(1, 10.0, 'opponent'),
+            _make_contact(2, 11.4, 'own', '2', id_conf=0.92),
+            _make_contact(
+                3,
+                12.6,
+                'own',
+                '12',
+                id_conf=0.35,
+                candidates=[{'jersey': '12', 'score': 0.35}, {'jersey': '2', 'score': 0.25}],
+            ),
+            _make_contact(4, 13.7, 'own', '7', id_conf=0.88),
+        ]
+    )
+    t_doc = _traj_doc(
+        [
+            _make_seg(
+                1,
+                10.0,
+                11.4,
+                origin_xy=(4.5, 18.5),
+                dest_cid=2,
+                net_crossing={
+                    't': 10.7,
+                    'x_m': 4.5,
+                    'height_above_tape_m': 0.5,
+                    'between_antennae': True,
+                },
+            ),
+            _make_seg(
+                2, 11.4, 12.6, origin_xy=(4.5, 2.0), dest_cid=3, dest_xy=(6.0, 8.0), apex_h=4.0
+            ),
+            _make_seg(
+                3, 12.6, 13.7, origin_xy=(6.0, 8.0), dest_cid=4, dest_xy=(1.5, 8.5), apex_h=3.8
+            ),
+            _make_seg(
+                4,
+                13.7,
+                14.5,
+                origin_xy=(1.5, 8.5),
+                dest_kind='floor',
+                dest_xy=(4.5, 14.0),
+                dest_zone=_zone('court', 'far', 'opponent', 6),
+                boundary_margin=4.0,
+                floor_contact={
+                    't': 14.5,
+                    'court_xy_m': [4.5, 14.0],
+                    'sigma_xy_m': [0.1, 0.1],
+                    'extrapolated': False,
+                },
+            ),
+        ],
+        c_doc,
+    )
     ev1 = phase3.build_events_doc(c_doc, t_doc, rules, own_side='near', rally_index=1)
     # Add a touchless @won:se rally in the same doc
     ev1['rallies'].append(
@@ -742,7 +810,10 @@ def test_export_log_gate_roundtrip_team_token_and_path_guard(tmp_path):
                 ],
                 _contacts_doc([_make_contact(5, 30.0, 'opponent')]),
             ),
-            rules, own_side='near', rally_index=2, prev_end=ev1['rallies'][0]['t_end'],
+            rules,
+            own_side='near',
+            rally_index=2,
+            prev_end=ev1['rallies'][0]['t_end'],
         )
     )
     manifest = {
@@ -777,9 +848,8 @@ def test_export_log_gate_roundtrip_team_token_and_path_guard(tmp_path):
     out_dir2 = tmp_path / 'out2'
     res2 = phase3.export_log([ev1], out_dir2, rules=rules, manifest=manifest, teams_dir=teams_dir)
     assert res2['draft_path'].read_text(encoding='utf-8') == draft_text
-    assert (
-        res2['review_path'].read_text(encoding='utf-8')
-        == res['review_path'].read_text(encoding='utf-8')
+    assert res2['review_path'].read_text(encoding='utf-8') == res['review_path'].read_text(
+        encoding='utf-8'
     )
 
 
@@ -789,37 +859,54 @@ def test_compare_rallies_phase3_and_cli_round_trip(tmp_path):
     rallies_dir = work_dir / 'demo' / 'cup' / '01_alpha' / 'rallies'
     rallies_dir.mkdir(parents=True)
 
-    c_doc = _contacts_doc([
-        _make_contact(1, 10.0, 'opponent'),
-        _make_contact(2, 11.4, 'own', '2', id_conf=0.92),
-        _make_contact(3, 12.6, 'own', '12', id_conf=0.35),
-        _make_contact(4, 13.7, 'own', '7', id_conf=0.9),
-    ])
-    t_doc = _traj_doc([
-        _make_seg(
-            1,
-            10.0,
-            11.4,
-            origin_xy=(4.5, 18.5),
-            dest_cid=2,
-            net_crossing={
-                't': 10.7,
-                'x_m': 4.5,
-                'height_above_tape_m': 0.5,
-                'between_antennae': True,
-            },
-        ),
-        _make_seg(2, 11.4, 12.6, origin_xy=(4.5, 2.0), dest_cid=3, dest_xy=(6.0, 8.0), apex_h=4.0),
-        _make_seg(3, 12.6, 13.7, origin_xy=(6.0, 8.0), dest_cid=4, dest_xy=(1.5, 8.5), apex_h=3.8),
-        _make_seg(4, 13.7, 14.5, origin_xy=(1.5, 8.5), dest_kind='floor', dest_xy=(4.5, 14.0),
-                  dest_zone=_zone('court', 'far', 'opponent', 6), boundary_margin=4.0,
-                  floor_contact={
-                      't': 14.5,
-                      'court_xy_m': [4.5, 14.0],
-                      'sigma_xy_m': [0.1, 0.1],
-                      'extrapolated': False,
-                  }),
-    ], c_doc)
+    c_doc = _contacts_doc(
+        [
+            _make_contact(1, 10.0, 'opponent'),
+            _make_contact(2, 11.4, 'own', '2', id_conf=0.92),
+            _make_contact(3, 12.6, 'own', '12', id_conf=0.35),
+            _make_contact(4, 13.7, 'own', '7', id_conf=0.9),
+        ]
+    )
+    t_doc = _traj_doc(
+        [
+            _make_seg(
+                1,
+                10.0,
+                11.4,
+                origin_xy=(4.5, 18.5),
+                dest_cid=2,
+                net_crossing={
+                    't': 10.7,
+                    'x_m': 4.5,
+                    'height_above_tape_m': 0.5,
+                    'between_antennae': True,
+                },
+            ),
+            _make_seg(
+                2, 11.4, 12.6, origin_xy=(4.5, 2.0), dest_cid=3, dest_xy=(6.0, 8.0), apex_h=4.0
+            ),
+            _make_seg(
+                3, 12.6, 13.7, origin_xy=(6.0, 8.0), dest_cid=4, dest_xy=(1.5, 8.5), apex_h=3.8
+            ),
+            _make_seg(
+                4,
+                13.7,
+                14.5,
+                origin_xy=(1.5, 8.5),
+                dest_kind='floor',
+                dest_xy=(4.5, 14.0),
+                dest_zone=_zone('court', 'far', 'opponent', 6),
+                boundary_margin=4.0,
+                floor_contact={
+                    't': 14.5,
+                    'court_xy_m': [4.5, 14.0],
+                    'sigma_xy_m': [0.1, 0.1],
+                    'extrapolated': False,
+                },
+            ),
+        ],
+        c_doc,
+    )
     write_json(rallies_dir / 's1-r1.contacts.json', c_doc)
     write_json(rallies_dir / 's1-r1.trajectories.json', t_doc)
 

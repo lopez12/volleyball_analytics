@@ -708,9 +708,7 @@ def compare_events(rally, events_doc, purpose):
 
     ev = events_doc['rallies'][0]
     model_touches = list(ev.get('touches') or [])
-    model_tokens = [
-        f'{t["jersey"] or ""}{t["action"]}{t["grade"]}' for t in model_touches
-    ]
+    model_tokens = [f'{t["jersey"] or ""}{t["action"]}{t["grade"]}' for t in model_touches]
     model_out = _format_outcome_str(ev.get('outcome'))
     flagged_rally = bool(ev.get('needs_review'))
     rows = []

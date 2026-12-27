@@ -876,9 +876,7 @@ def cmd_events(args):
             print(f'events: {exc}', file=sys.stderr)
             return 1
         rallies = sum(len(r['doc']['rallies']) for r in results)
-        flagged = sum(
-            rl['needs_review'] for r in results for rl in r['doc']['rallies']
-        )
+        flagged = sum(rl['needs_review'] for r in results for rl in r['doc']['rallies'])
         print(f'{len(results)} sample file(s), {rallies} rally/rallies, {flagged} flagged')
         return 0
 
@@ -984,9 +982,7 @@ def cmd_export_log(args):
         for rally in sample['rallies']:
             ev_path = rally_events_path(sample['dataset'], rally['rally_id'], args.work_dir)
             if not ev_path.is_file():
-                print(
-                    f'export-log: missing {ev_path}; run events --sample first', file=sys.stderr
-                )
+                print(f'export-log: missing {ev_path}; run events --sample first', file=sys.stderr)
                 return 1
             events_docs.append(read_json(ev_path))
         sample_stem = Path(args.sample).stem
@@ -1036,10 +1032,14 @@ def cmd_export_log(args):
         )
         if m_path.is_file():
             manifest, _ = load_manifest(m_path, check_video=False, teams_dir=args.teams_dir)
-    out_dir = Path(args.out) if args.out else Path(
-        args.work_dir,
-        *events_docs[0]['dataset'].split('/'),
-        events_docs[0]['match_file'],
+    out_dir = (
+        Path(args.out)
+        if args.out
+        else Path(
+            args.work_dir,
+            *events_docs[0]['dataset'].split('/'),
+            events_docs[0]['match_file'],
+        )
     )
     try:
         res = export_log(
