@@ -1243,6 +1243,54 @@
   font-weight: 600;
 }
 
+.lg-tr-proposal-target {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1.5px solid var(--primary);
+  border-radius: 10px;
+  background: var(--card-bg);
+  color: var(--text-main);
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.lg-tr-proposal-target__hint {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.lg-tr-shift-offer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px dashed var(--primary);
+  border-radius: 10px;
+  background: var(--primary-soft);
+  color: var(--text-main);
+  font-size: 0.8rem;
+  font-weight: 600;
+  min-width: 0;
+}
+
+.lg-tr-tl__target {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 0 6px;
+  font-weight: 700;
+  color: var(--primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .lg-tr-chip--proposal {
   border-style: dashed;
   border-color: var(--primary);

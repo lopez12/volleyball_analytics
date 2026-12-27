@@ -1472,6 +1472,7 @@
             '7S+ 12E# 5A# @won @t:10-20\n' +
             '7R+ 12E+ 5A- @lost @t:25-35\n' +
             '7S+ @won @t:40-48\n' +
+            '7R+ 12E+ @lost @t:50-58\n' +
             '---\n' +
             '@set: 20-25\n' +
             '7R+ @lost @t:10-15\n';
@@ -1535,6 +1536,16 @@
                             tokens: ['7S+'],
                             own: [{ t: 43.0, contact_id: 12, confidence: 0.95 }],
                             rival: [],
+                            unassigned: []
+                        },
+                        {
+                            rally_index: 4,
+                            tokens: ['7R+', '12E+'],
+                            own: [
+                                { t: 51.0, contact_id: 40, confidence: 0.7 },
+                                { t: 52.5, contact_id: 41, confidence: 0.8 }
+                            ],
+                            rival: [{ t: 54.0, contact_id: 42, confidence: 0.75 }],
                             unassigned: []
                         }
                     ]
@@ -1627,6 +1638,7 @@
             assert(v2Doc.match_file === '04_cuervas', 'Expected 04_cuervas, got ' + v2Doc.match_file);
             var r1 = v2Doc.sets[0].rallies.filter(function (x) { return x.rally_index === 1; })[0];
             var r3 = v2Doc.sets[0].rallies.filter(function (x) { return x.rally_index === 3; })[0];
+            var r4 = v2Doc.sets[0].rallies.filter(function (x) { return x.rally_index === 4; })[0];
             assert(r1 && r1.status === 'complete', 'Rally 1 should be complete');
             assert(JSON.stringify(r1.own[0]) === JSON.stringify({ t: 11, source: 'prefill', contact_id: 1 }),
                 'own[0] mismatch: ' + JSON.stringify(r1.own[0]));
@@ -1638,6 +1650,13 @@
                 'rival mismatch (rejected proposal must be absent): ' + JSON.stringify(r1.rival));
             assert(r3 && JSON.stringify(r3.own[0]) === JSON.stringify({ t: 41.5 }),
                 'Human mark on Rally 3 must remain untouched: ' + JSON.stringify(r3));
+            assert(r4 && r4.status === 'complete', 'Rally 4 should be complete');
+            assert(JSON.stringify(r4.own[0]) === JSON.stringify({ t: 52.5, source: 'prefill_adjusted', contact_id: 41 }),
+                'r4 own[0] retarget mismatch: ' + JSON.stringify(r4.own[0]));
+            assert(JSON.stringify(r4.own[1]) === JSON.stringify({ t: 54, source: 'prefill_adjusted', contact_id: 42 }),
+                'r4 own[1] retarget mismatch: ' + JSON.stringify(r4.own[1]));
+            assert(JSON.stringify(r4.rival) === JSON.stringify([{ t: 51, source: 'prefill_adjusted', contact_id: 40 }]),
+                'r4 rival retarget mismatch: ' + JSON.stringify(r4.rival));
             assert(el('review-log').textContent === sessionStorage.getItem('logger-prefill-txt'),
                 'Prefill flow mutated exported .txt log');
 
@@ -1647,7 +1666,7 @@
             el('lg-import-touch-review').files = reDt.files;
             el('lg-import-touch-review').dispatchEvent(new Event('change'));
             await waitFor(function () {
-                return el('analysis-va-banner').textContent.includes('Se importaron 3 rally(s)');
+                return el('analysis-va-banner').textContent.includes('Se importaron 4 rally(s)');
             }, 'v2 touch-review re-imported');
             location.hash = '#review';
             window.dispatchEvent(new Event('hashchange'));
@@ -1727,7 +1746,7 @@
         el('setup-start').click();
         await waitFor(function () {
             return location.hash === '#analysis' &&
-                document.querySelectorAll('#analysis-rallies .lg-rally').length === 3 &&
+                document.querySelectorAll('#analysis-rallies .lg-rally').length === 4 &&
                 el('analysis-va-banner').textContent.includes('omitido(s) por tokens obsoletos');
         }, '04_cuervas log + review + prefill auto-applied');
 
@@ -1928,13 +1947,72 @@
             'Expected 2 low-confidence chips');
         assert(panel.querySelectorAll('.lg-tr-tl__tick--unassigned').length === 1,
             'Expected 1 unassigned hint tick');
+
+        // #107: verify target label is visible in panel and timeline before Y (checked in light/dark/375px).
+        document.querySelector('[data-tr-select-proposal="own:0"]').click();
+        await waitFor(function () {
+            var tgt = panel.querySelector('.lg-tr-proposal-target');
+            var tlTgt = panel.querySelector('.lg-tr-tl__target');
+            return !!tgt && !!tlTgt && tgt.textContent.includes('→ 7S+ (propio 1/3)') &&
+                tlTgt.textContent.includes('→ 7S+ (propio 1/3)');
+        }, 'own proposal target visible in panel and timeline');
+        var ownMarker = panel.querySelector('.lg-tr-tl__marker--proposal[data-tr-select-proposal="own:0"]');
+        assert(ownMarker && ownMarker.getAttribute('title').includes('→ 7S+ (propio 1/3)'),
+            'Own marker tooltip missing target');
         checkNoOverflowAndTargets('#analysis-touch-review-panel button, #analysis-touch-review-panel .lg-tr-chip');
+        document.querySelector('[data-tr-select-proposal="rival:0"]').click();
+        await waitFor(function () {
+            var tgt = panel.querySelector('.lg-tr-proposal-target');
+            var tlTgt = panel.querySelector('.lg-tr-tl__target');
+            return !!tgt && !!tlTgt && tgt.textContent.includes('→ Rival') &&
+                tlTgt.textContent.includes('→ Rival');
+        }, 'rival proposal target visible in panel and timeline');
+        checkNoOverflowAndTargets('#analysis-touch-review-panel button, #analysis-touch-review-panel .lg-tr-chip');
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
 
         // Early exit on mobile iframe / dark layout smoke passes with full proposal UI rendered.
         if (query.has('layout') || window.parent !== window || query.get('theme') === 'dark') {
             finish('PASS');
             return;
         }
+
+        // #107: own -> rival retarget (K) + optional −1 token shift + Backspace undo (both steps).
+        document.querySelector('[data-tr-select-proposal="own:0"]').click();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true }));
+        await waitFor(function () {
+            return panel.textContent.includes('Rival: 1') &&
+                !!panel.querySelector('.lg-tr-shift-offer') &&
+                !!panel.querySelector('.lg-tr-chip--missing');
+        }, 'K retargeted own:0 to rival and offered shift');
+        document.querySelector('[data-tr-action="shift-own-proposals"]').click();
+        await waitFor(function () {
+            return !!panel.querySelector('[data-tr-select-proposal="own:1"]') &&
+                !panel.querySelector('[data-tr-select-proposal="own:2"]') &&
+                !panel.querySelector('.lg-tr-shift-offer');
+        }, 'shifted own:2 into own:1');
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
+        await waitFor(function () {
+            return !!panel.querySelector('[data-tr-select-proposal="own:2"]') &&
+                !panel.querySelector('[data-tr-select-proposal="own:1"]');
+        }, 'Backspace undid shift');
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
+        await waitFor(function () {
+            return !!panel.querySelector('[data-tr-select-proposal="own:0"]') &&
+                panel.textContent.includes('Rival: 0');
+        }, 'Backspace undid K retarget');
+
+        // #107: rival -> own retarget (J) + Backspace undo.
+        document.querySelector('[data-tr-select-proposal="rival:0"]').click();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+        await waitFor(function () {
+            return panel.textContent.includes('Propios: 1/3') &&
+                panel.textContent.includes('0:12.00 · IA*');
+        }, 'J retargeted rival:0 onto pending own:0');
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
+        await waitFor(function () {
+            return panel.textContent.includes('Propios: 0/3') &&
+                !!panel.querySelector('[data-tr-select-proposal="rival:0"]');
+        }, 'Backspace undid rival -> own retarget');
 
         // Rally with only proposals must NOT complete on Enter.
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
@@ -2040,6 +2118,25 @@
         await waitFor(function () {
             return el('analysis-rallies').querySelectorAll('.lg-rally__tr').length === 2;
         }, 'Rally 1 completed');
+
+        // #107: navigate to Rally 4 and persist own->rival (K), later own->own (J), and rival->own (J).
+        el('replay-next').click();
+        await waitFor(function () { return document.querySelector('.lg-replay__pos').textContent.includes('Rally 3 / 4'); }, 'r4 step r3');
+        el('replay-next').click();
+        await waitFor(function () { return document.querySelector('.lg-replay__pos').textContent.includes('Rally 4 / 4'); }, 'r4 step r4');
+        document.querySelector('[data-tr-select-proposal="own:0"]').click();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true }));
+        await waitFor(function () { return panel.textContent.includes('Rival: 1'); }, 'r4 K own->rival');
+        document.querySelector('[data-tr-select-proposal="own:1"]').click();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+        await waitFor(function () { return panel.textContent.includes('Propios: 1/2'); }, 'r4 J own:1->own:0');
+        document.querySelector('[data-tr-select-proposal="rival:0"]').click();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+        await waitFor(function () { return panel.textContent.includes('Propios: 2/2'); }, 'r4 J rival->own:1');
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await waitFor(function () {
+            return el('analysis-rallies').querySelectorAll('.lg-rally__tr').length === 3;
+        }, 'Rally 4 completed');
 
         // Persist to IndexedDB and reload to verify durability + v2 export.
         var savedPf = false;

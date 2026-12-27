@@ -131,6 +131,7 @@
   var touchReviewMode = false;   // transient: exclusive touch-marking mode (#94 Step 2)
   var trSelected = null;         // transient: { list: 'own'|'rival'|'own_extra', idx }
   var trSelectedProposal = null; // transient: { list: 'own'|'rival', idx }
+  var trShiftOfferIdx = null;    // transient: own index after retarget offering −1 shift (#107)
   var trCompleteConfirm = false; // transient: inline confirmation when rival proposals remain
   var trUndoStack = [];          // transient: snapshots of { tr, tp } for current rally
   var trError = '';              // transient: inline error inside touch-review panel
@@ -2349,6 +2350,7 @@
   function trResetTransient() {
     trSelected = null;
     trSelectedProposal = null;
+    trShiftOfferIdx = null;
     trCompleteConfirm = false;
     trUndoStack = [];
     trError = '';
@@ -2420,7 +2422,8 @@
         t: vaRound3(p.t),
         contact_id: p.contact_id,
         confidence: conf,
-        dismissed: !!p.dismissed
+        dismissed: !!p.dismissed,
+        shifted: !!p.shifted
       };
     }
     var own = Array.isArray(tp.own) ? tp.own.map(copyProp) : [];
@@ -2734,7 +2737,10 @@
       if (hasHuman) continue;
       var p = tp.own && tp.own[i];
       if (p && !p.dismissed && !usedCids[String(p.contact_id)]) {
-        var oItem = { list: 'own', idx: i, t: p.t, contact_id: p.contact_id, confidence: p.confidence };
+        var oItem = {
+          list: 'own', idx: i, t: p.t, contact_id: p.contact_id,
+          confidence: p.confidence, shifted: !!p.shifted
+        };
         res.own.push(oItem);
         res.ownByIdx[i] = oItem;
         res.ordered.push(oItem);
@@ -2782,6 +2788,7 @@
     if (!found) return;
     trSelected = null;
     trSelectedProposal = { list: listKey, idx: idx };
+    trShiftOfferIdx = null;
     trCompleteConfirm = false;
     trError = '';
     videoController.pause();
@@ -2873,7 +2880,11 @@
       var ordErr = trCheckOwnOrder(tr.own, target.idx, target.t);
       if (ordErr) { trError = ordErr; renderTouchReviewPanel(); return; }
       trPushUndo(r);
-      tr.own[target.idx] = { t: vaRound3(target.t), source: 'prefill', contact_id: target.contact_id };
+      tr.own[target.idx] = {
+        t: vaRound3(target.t),
+        source: target.shifted ? 'prefill_adjusted' : 'prefill',
+        contact_id: target.contact_id
+      };
       if (tp && tp.own[target.idx]) tp.own[target.idx].dismissed = true;
     } else {
       trPushUndo(r);
@@ -2884,6 +2895,7 @@
     tr.status = 'partial';
     trSelected = null;
     trSelectedProposal = null;
+    trShiftOfferIdx = null;
     trCompleteConfirm = false;
     trError = '';
     setActiveTouchReview(tr);
@@ -2910,6 +2922,7 @@
     if (target.list === 'own' && tp.own[target.idx]) tp.own[target.idx].dismissed = true;
     else if (target.list === 'rival' && tp.rival[target.idx]) tp.rival[target.idx].dismissed = true;
     trSelectedProposal = null;
+    trShiftOfferIdx = null;
     trCompleteConfirm = false;
     trError = '';
     setActiveTouchPrefill(tp);
@@ -2953,7 +2966,11 @@
       if (trCheckTime(p.t, r)) { skipped += 1; return; }
       if (p.list === 'own') {
         if (trCheckOwnOrder(tr.own, p.idx, p.t)) { skipped += 1; return; }
-        tr.own[p.idx] = { t: vaRound3(p.t), source: 'prefill', contact_id: p.contact_id };
+        tr.own[p.idx] = {
+          t: vaRound3(p.t),
+          source: p.shifted ? 'prefill_adjusted' : 'prefill',
+          contact_id: p.contact_id
+        };
         if (tp.own[p.idx]) tp.own[p.idx].dismissed = true;
         usedCids[cidKey] = true;
         accepted += 1;
@@ -2975,11 +2992,84 @@
     tr.status = 'partial';
     trSelected = null;
     trSelectedProposal = null;
+    trShiftOfferIdx = null;
     trCompleteConfirm = false;
     trError = skipped
       ? ('Se aceptaron ' + accepted + ' propuesta(s); se omitieron ' + skipped + ' por conflicto de orden o ventana.')
       : '';
     setActiveTouchReview(tr);
+    setActiveTouchPrefill(tp);
+    saveDraftNow();
+    renderTouchReviewPanel();
+    renderRallies();
+    renderTouchReviewSummary();
+  }
+
+  function trProposalTargetLabel(p, tokens) {
+    if (!p) return '';
+    if (p.list === 'own') {
+      var list = Array.isArray(tokens) ? tokens : [];
+      var tok = list[p.idx] || 'Propio';
+      return '→ ' + tok + ' (propio ' + (p.idx + 1) + '/' + list.length + ')';
+    }
+    return '→ Rival';
+  }
+
+  function trRetargetTime(selProp, rawT) {
+    if (rawT != null && Math.abs(vaRound3(rawT) - selProp.t) <= TR_PREFILL_ADJUST_WINDOW_S + 1e-6) {
+      return vaRound3(rawT);
+    }
+    return vaRound3(selProp.t);
+  }
+
+  function trHasActiveOwnAfter(r, afterIdx) {
+    return trActiveProposals(r).own.some(function (p) { return p.idx > afterIdx; });
+  }
+
+  function trShiftRemainingOwnProposals() {
+    if (!touchReviewMode || trShiftOfferIdx === null) return;
+    var r = activeRallyObject();
+    if (!r || !gradingActive() || !r.touchPrefill || isTouchPrefillStale(r)) return;
+    if (isTouchReviewStale(r)) { trShiftOfferIdx = null; renderTouchReviewPanel(); return; }
+    var tp = copyTouchPrefill(r.touchPrefill);
+    var tr = trEnsureWorking(r);
+    var usedCids = trReviewedContactIds(r);
+    var tokens = r.tokens || [];
+    var snapshot = {
+      tr: r.touchReview ? copyTouchReview(r.touchReview) : null,
+      tp: copyTouchPrefill(r.touchPrefill)
+    };
+    var moved = 0;
+    for (var k = Math.max(1, trShiftOfferIdx + 1); k < tokens.length; k++) {
+      var curP = tp.own[k];
+      if (!curP || curP.dismissed || usedCids[String(curP.contact_id)]) continue;
+      var curH = tr.own[k];
+      if (curH && (curH.t != null || curH.skip)) continue;
+      var prevH = tr.own[k - 1];
+      if (prevH && (prevH.t != null || prevH.skip)) continue;
+      var prevP = tp.own[k - 1];
+      if (prevP && !prevP.dismissed && !usedCids[String(prevP.contact_id)]) continue;
+      tp.own[k - 1] = {
+        t: curP.t,
+        contact_id: curP.contact_id,
+        confidence: curP.confidence,
+        dismissed: false,
+        shifted: true
+      };
+      tp.own[k] = null;
+      moved += 1;
+    }
+    trShiftOfferIdx = null;
+    trSelectedProposal = null;
+    trCompleteConfirm = false;
+    if (!moved) {
+      trError = 'No hubo propuestas propias desplazables.';
+      renderTouchReviewPanel();
+      return;
+    }
+    trUndoStack.push(snapshot);
+    if (trUndoStack.length > 60) trUndoStack.shift();
+    trError = '';
     setActiveTouchPrefill(tp);
     saveDraftNow();
     renderTouchReviewPanel();
@@ -3001,12 +3091,56 @@
     if (!r || !gradingActive()) return;
     if (isTouchReviewStale(r)) { trError = 'Revisión obsoleta: reinicia antes de marcar.'; renderTouchReviewPanel(); return; }
     var rawT = nowVideoTime();
+    var tr = trEnsureWorking(r);
+    var selProp = trFindActiveProposal(r, trSelectedProposal);
+    var nextIdx = trNextPendingIndex(tr);
+    if (selProp && (selProp.list === 'rival' || selProp.idx !== nextIdx)) {
+      if (nextIdx < 0) {
+        trError = 'No quedan tokens propios pendientes; usa H para extra.';
+        renderTouchReviewPanel();
+        return;
+      }
+      var rt = trRetargetTime(selProp, rawT);
+      var rtErr = trCheckTime(rt, r);
+      if (rtErr) { trError = rtErr; renderTouchReviewPanel(); return; }
+      var rtOrdErr = trCheckOwnOrder(tr.own, nextIdx, rt);
+      if (rtOrdErr) { trError = rtOrdErr; renderTouchReviewPanel(); return; }
+      var tpRt = copyTouchPrefill(r.touchPrefill);
+      var usedRt = trReviewedContactIds(r);
+      if (usedRt[String(selProp.contact_id)]) {
+        if (selProp.list === 'own' && tpRt && tpRt.own[selProp.idx]) tpRt.own[selProp.idx].dismissed = true;
+        else if (selProp.list === 'rival' && tpRt && tpRt.rival[selProp.idx]) tpRt.rival[selProp.idx].dismissed = true;
+        trSelectedProposal = null;
+        trShiftOfferIdx = null;
+        trError = 'Ese contacto ya está registrado en la revisión.';
+        setActiveTouchPrefill(tpRt);
+        saveDraftNow();
+        renderTouchReviewPanel();
+        return;
+      }
+      var offerShift = (selProp.list === 'own' && nextIdx < selProp.idx && trHasActiveOwnAfter(r, selProp.idx));
+      trPushUndo(r);
+      tr.own[nextIdx] = { t: rt, source: 'prefill_adjusted', contact_id: selProp.contact_id };
+      if (selProp.list === 'own' && tpRt && tpRt.own[selProp.idx]) tpRt.own[selProp.idx].dismissed = true;
+      else if (selProp.list === 'rival' && tpRt && tpRt.rival[selProp.idx]) tpRt.rival[selProp.idx].dismissed = true;
+      tr.status = 'partial';
+      trSelected = null;
+      trSelectedProposal = null;
+      trShiftOfferIdx = offerShift ? selProp.idx : null;
+      trCompleteConfirm = false;
+      trError = '';
+      setActiveTouchReview(tr);
+      if (tpRt) setActiveTouchPrefill(tpRt);
+      saveDraftNow();
+      renderTouchReviewPanel();
+      renderRallies();
+      renderTouchReviewSummary();
+      return;
+    }
     if (rawT == null) { trError = 'El video local no está listo.'; renderTouchReviewPanel(); return; }
     var t = vaRound3(rawT);
     var err = trCheckTime(t, r);
     if (err) { trError = err; renderTouchReviewPanel(); return; }
-    var tr = trEnsureWorking(r);
-    var nextIdx = trResolveOwnTargetIdx(r, tr);
     if (nextIdx < 0) {
       trError = 'No quedan tokens propios pendientes; usa H para extra.';
       renderTouchReviewPanel();
@@ -3026,6 +3160,7 @@
     tr.status = 'partial';
     trSelected = null;
     trSelectedProposal = null;
+    trShiftOfferIdx = null;
     trCompleteConfirm = false;
     trError = '';
     setActiveTouchReview(tr);
@@ -3055,6 +3190,7 @@
     tr.status = 'partial';
     trSelected = null;
     trSelectedProposal = null;
+    trShiftOfferIdx = null;
     trCompleteConfirm = false;
     trError = '';
     setActiveTouchReview(tr);
@@ -3071,11 +3207,51 @@
     if (!r || !gradingActive()) return;
     if (isTouchReviewStale(r)) { trError = 'Revisión obsoleta: reinicia antes de marcar.'; renderTouchReviewPanel(); return; }
     var rawT = nowVideoTime();
+    var tr = trEnsureWorking(r);
+    if (listKey === 'rival') {
+      var selOwn = trFindActiveProposal(r, trSelectedProposal);
+      if (selOwn && selOwn.list === 'own') {
+        var rt = trRetargetTime(selOwn, rawT);
+        var rtErr = trCheckTime(rt, r);
+        if (rtErr) { trError = rtErr; renderTouchReviewPanel(); return; }
+        var tpOwn = copyTouchPrefill(r.touchPrefill);
+        var usedOwn = trReviewedContactIds(r);
+        if (usedOwn[String(selOwn.contact_id)]) {
+          if (tpOwn && tpOwn.own[selOwn.idx]) tpOwn.own[selOwn.idx].dismissed = true;
+          trSelectedProposal = null;
+          trShiftOfferIdx = null;
+          trError = 'Ese contacto ya está registrado en la revisión.';
+          setActiveTouchPrefill(tpOwn);
+          saveDraftNow();
+          renderTouchReviewPanel();
+          return;
+        }
+        var offerShift = trHasActiveOwnAfter(r, selOwn.idx);
+        trPushUndo(r);
+        var insOwn = trInsertSortedTime(tr.rival, {
+          t: rt, source: 'prefill_adjusted', contact_id: selOwn.contact_id
+        });
+        tr.rival = insOwn.list;
+        if (tpOwn && tpOwn.own[selOwn.idx]) tpOwn.own[selOwn.idx].dismissed = true;
+        tr.status = 'partial';
+        trSelected = null;
+        trSelectedProposal = null;
+        trShiftOfferIdx = offerShift ? selOwn.idx : null;
+        trCompleteConfirm = false;
+        trError = '';
+        setActiveTouchReview(tr);
+        if (tpOwn) setActiveTouchPrefill(tpOwn);
+        saveDraftNow();
+        renderTouchReviewPanel();
+        renderRallies();
+        renderTouchReviewSummary();
+        return;
+      }
+    }
     if (rawT == null) { trError = 'El video local no está listo.'; renderTouchReviewPanel(); return; }
     var t = vaRound3(rawT);
     var err = trCheckTime(t, r);
     if (err) { trError = err; renderTouchReviewPanel(); return; }
-    var tr = trEnsureWorking(r);
     trPushUndo(r);
     var tp = (listKey === 'rival' && r.touchPrefill && !isTouchPrefillStale(r))
       ? copyTouchPrefill(r.touchPrefill) : null;
@@ -3105,6 +3281,7 @@
     tr.status = 'partial';
     trSelected = null;
     trSelectedProposal = null;
+    trShiftOfferIdx = null;
     trCompleteConfirm = false;
     trError = '';
     setActiveTouchReview(tr);
@@ -3122,6 +3299,7 @@
     var prev = trUndoStack.pop();
     trSelected = null;
     trSelectedProposal = null;
+    trShiftOfferIdx = null;
     trCompleteConfirm = false;
     trError = '';
     if (prev && (Object.prototype.hasOwnProperty.call(prev, 'tr') || Object.prototype.hasOwnProperty.call(prev, 'tp'))) {
@@ -3416,6 +3594,8 @@
     if (action === 'accept-proposal') { trAcceptProposal(); return; }
     if (action === 'reject-proposal') { trRejectProposal(); return; }
     if (action === 'accept-high-conf') { trAcceptHighConfidenceProposals(); return; }
+    if (action === 'shift-own-proposals') { trShiftRemainingOwnProposals(); return; }
+    if (action === 'dismiss-shift-offer') { trShiftOfferIdx = null; renderTouchReviewPanel(); return; }
     if (action === 'complete-next') { trCompleteAndNext(false); return; }
     if (action === 'complete-confirm') { trCompleteAndNext(true); return; }
     if (action === 'complete-cancel') { trCompleteConfirm = false; renderTouchReviewPanel(); return; }
@@ -3424,6 +3604,7 @@
     if (action === 'deselect') {
       trSelected = null;
       trSelectedProposal = null;
+      trShiftOfferIdx = null;
       trCompleteConfirm = false;
       trError = '';
       renderTouchReviewPanel();
@@ -3526,8 +3707,8 @@
           (p.list === 'rival' ? ' lg-tr-tl__marker--rival-p' : '') +
           (low ? ' is-low-conf' : '') +
           (isSel ? ' is-selected' : '');
-        var pLabel = (p.list === 'own' ? (tr.tokens[p.idx] || 'Propio') : 'Rival') +
-          ' propuesta ' + fmtClockDec2(p.t) + ' (' + Math.round(p.confidence * 100) + '%)';
+        var pTarget = trProposalTargetLabel(p, tr.tokens);
+        var pLabel = pTarget + ' · ' + fmtClockDec2(p.t) + ' (' + Math.round(p.confidence * 100) + '%)';
         bits.push(tlItem(
           cls,
           pct(p.t),
@@ -3540,8 +3721,13 @@
     var cur = nowVideoTime();
     var phPct = (cur != null) ? pct(cur) : '0';
     var phHidden = (cur == null) ? ' hidden' : '';
+    var selPropTl = (touchReviewMode && !stale) ? trFindActiveProposal(r, trSelectedProposal) : null;
+    var tlTargetHtml = selPropTl
+      ? '<span class="lg-tr-tl__target">' + esc(trProposalTargetLabel(selPropTl, tr.tokens)) + '</span>'
+      : '';
     return '<div class="lg-tr-timeline" aria-label="Línea de tiempo del rally">' +
       '<div class="lg-tr-timeline__labels"><span>' + esc(fmtClockDec2(b.lo)) + '</span>' +
+        tlTargetHtml +
         '<span>' + esc(fmtClockDec2(b.hi)) + '</span></div>' +
       '<div class="lg-tr-timeline__track">' +
         '<div class="lg-tr-tl__rail" aria-hidden="true"></div>' +
@@ -3644,6 +3830,8 @@
       : '';
 
     var prefillBarHtml = '';
+    var proposalTargetHtml = '';
+    var shiftOfferHtml = '';
     var prefillActionsHtml = '';
     if (act.hasPrefill && !stale) {
       var pfCounter = 'Propuestas ' + act.own.length + '/' + tr.tokens.length +
@@ -3654,6 +3842,31 @@
         return p.confidence >= TR_PREFILL_CONFIDENCE_THRESHOLD;
       }).length;
       prefillBarHtml = '<div class="lg-tr-prefill-bar"><span>' + esc(pfCounter) + '</span></div>';
+      var selProp = touchReviewMode ? trFindActiveProposal(r, trSelectedProposal) : null;
+      if (selProp) {
+        var tgtLabel = trProposalTargetLabel(selProp, tr.tokens);
+        var jHint = nextIdx >= 0
+          ? (' · J: reasignar a ' + (tr.tokens[nextIdx] || 'Propio') + ' (propio ' + (nextIdx + 1) + '/' + tr.tokens.length + ')')
+          : '';
+        proposalTargetHtml =
+          '<div class="lg-tr-proposal-target" role="status" aria-live="polite">' +
+            '<span>Propuesta seleccionada: ' + esc(fmtClockDec2(selProp.t)) + ' (' +
+              Math.round(selProp.confidence * 100) + '%) <strong>' + esc(tgtLabel) + '</strong></span>' +
+            '<span class="lg-tr-proposal-target__hint">' +
+              esc('Y: aceptar ' + tgtLabel + jHint + ' · K: reasignar a Rival · U: rechazar') +
+            '</span>' +
+          '</div>';
+      }
+      if (touchReviewMode && trShiftOfferIdx !== null && trHasActiveOwnAfter(r, trShiftOfferIdx)) {
+        shiftOfferHtml =
+          '<div class="lg-tr-shift-offer" role="status">' +
+            '<span>¿Correr las propuestas propias restantes un token hacia atrás?</span>' +
+            '<div class="lg-tr-panel__actions">' +
+              '<button type="button" class="lg-btn-ghost lg-tr-btn" data-tr-action="shift-own-proposals">↰ Correr propuestas propias restantes (−1 token)</button>' +
+              '<button type="button" class="lg-btn-ghost lg-tr-btn" data-tr-action="dismiss-shift-offer">Omitir</button>' +
+            '</div>' +
+          '</div>';
+      }
       if (touchReviewMode && (act.ordered.length > 0)) {
         prefillActionsHtml =
           '<div class="lg-tr-panel__actions">' +
@@ -3826,7 +4039,7 @@
         '<span class="lg-va-status">' + esc(summary) + '</span>' +
       '</div>' +
       offsetHintHtml + staleHtml + prefillBarHtml + timelineHtml +
-      actionsHtml + prefillActionsHtml + confirmHtml +
+      actionsHtml + proposalTargetHtml + shiftOfferHtml + prefillActionsHtml + confirmHtml +
       '<div class="lg-tr-chips">' + (ownChips || '<span class="lg-chips__empty">Rally sin tokens propios (solo rival / extra).</span>') + '</div>' +
       ((extraChips || rivalChips || rivalPropChips) ? '<div class="lg-tr-chips">' + extraChips + rivalChips + rivalPropChips + '</div>' : '') +
       (hintPills ? '<div class="lg-tr-chips"><span class="lg-tr-group-label">Pistas sin asignar</span>' + hintPills + '</div>' : '') +
@@ -6385,6 +6598,7 @@
       if (k === 'Escape') {
         trSelected = null;
         trSelectedProposal = null;
+        trShiftOfferIdx = null;
         trCompleteConfirm = false;
         trError = '';
         renderTouchReviewPanel();
