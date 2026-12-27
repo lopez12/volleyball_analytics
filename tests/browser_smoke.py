@@ -1,6 +1,6 @@
 """Run controller and mocked-player DOM tests in an existing Chromium browser.
 
-Usage: python tests/browser_smoke.py "C:\\path\\to\\msedge.exe"
+Usage: python tests/browser_smoke.py "C:\\path\\to\\msedge.exe" [--court-only]
 The temporary HTTP server and browser are bounded and closed before returning.
 This does not verify real YouTube playback or substitute for Node's test run.
 """
@@ -101,6 +101,92 @@ def main():
             '<script src="viewer_dom_test.js"></script><script src="viewer.js" defer></script>',
         )
         (root / 'watch.html').write_text(page, encoding='utf-8')
+        court_page = render_watch_page(
+            'Court test',
+            mixed,
+            {'7': 'Test'},
+            'report.html',
+            court_urls={1: 'court-one.json', 2: 'court-two.json', 3: 'court-bad.json'},
+        ).replace(
+            '<script src="viewer.js" defer></script>',
+            '<script src="viewer_dom_test.js"></script><script src="viewer.js" defer></script>',
+        )
+        (root / 'court.html').write_text(court_page, encoding='utf-8')
+        for number, name, video in (
+            (1, 'court-one.json', 'abcdefghijk'),
+            (2, 'court-two.json', 'ABCDEFGHIJK'),
+        ):
+            extra_rallies = (
+                [
+                    {
+                        'rally_id': 's1-r2',
+                        't0': 30,
+                        'end': 38,
+                        'players': [],
+                        'ball': [],
+                        'touches': [
+                            {'t': 31, 'team': 'own', 'jersey': None, 'court_xy_m': [3, 4]},
+                            {'t': 32, 'team': 'own', 'jersey': None, 'court_xy_m': [4, 5]},
+                        ],
+                        'net_crossings': [],
+                        'landing': None,
+                    }
+                ]
+                if number == 1
+                else []
+            )
+            (root / name).write_text(
+                json.dumps(
+                    {
+                        'kind': 'va-court-set',
+                        'schema_version': 1,
+                        'set': number,
+                        'video_id': video,
+                        'hz': 5,
+                        'rallies': [
+                            {
+                                'rally_id': f's{number}-r1',
+                                't0': 10,
+                                'end': 15,
+                                'players': [
+                                    {
+                                        'team': 'own',
+                                        'jersey': '7',
+                                        'xy_dm': [[10, 20], [30, 40], None, [50, 40]],
+                                    },
+                                    {'team': 'opponent', 'jersey': None, 'xy_dm': [[20, 140]] * 6},
+                                ],
+                                'ball': [
+                                    {
+                                        'from_t': 10.1,
+                                        'to_t': 10.8,
+                                        'needs_review': False,
+                                        'fit': {
+                                            't0': 10.1,
+                                            'p0_m': [1, 2, 2],
+                                            'v0_mps': [3, 5, 6],
+                                            'g_mps2': 9.81,
+                                        },
+                                    }
+                                ],
+                                'touches': [
+                                    {
+                                        't': 10.25,
+                                        'team': 'own',
+                                        'jersey': '99',
+                                        'court_xy_m': [3, 4],
+                                    }
+                                ],
+                                'net_crossings': [{'t': 10.45, 'x_m': 5}],
+                                'landing': {'source': 'human', 't': 10.8, 'court_xy_m': [4, 17]},
+                            }
+                        ]
+                        + extra_rallies,
+                    }
+                ),
+                encoding='utf-8',
+            )
+        (root / 'court-bad.json').write_text('{"kind":"stale"}', encoding='utf-8')
         # Chromium's desktop window has a minimum width. An iframe gives the
         # viewer an actual 375 CSS-pixel viewport instead of claiming a mobile
         # test from a silently clamped outer window.
@@ -124,6 +210,13 @@ window.addEventListener('message', function (event) {
             .replace('src="watch.html"', 'src="watch.html?theme=dark"'),
             encoding='utf-8',
         )
+        for name, theme in (('court-mobile', 'light'), ('court-mobile-dark', 'dark')):
+            (root / f'{name}.html').write_text(
+                (root / 'mobile.html')
+                .read_text(encoding='utf-8')
+                .replace('src="watch.html"', f'src="court.html?scenario=court&theme={theme}"'),
+                encoding='utf-8',
+            )
         # Exercise the real roster at the screenshot's mid-set snapshot too.
         dataset = repo / 'teams' / 'nova' / 'atlas-chapalita-cup-2026'
         real_replay = parse_log(
@@ -1207,6 +1300,10 @@ next();
                 [sys.argv[1], '--version'], capture_output=True, text=True, timeout=10, check=False
             )
             print(f'Browser executable version: {version_result.stdout.strip() or "unavailable"}')
+            # Keep headless Edge attached to the test process on elevated Windows shells.
+            edge_args = (
+                ['--do-not-de-elevate'] if Path(sys.argv[1]).name.lower() == 'msedge.exe' else []
+            )
             for path, width, marker in (
                 ('tests/browser_test.html', 1440, '<p id="result">PASS</p>'),
                 ('mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
@@ -1222,6 +1319,14 @@ next();
                     '<p id="browser-smoke-result">PASS</p>',
                 ),
                 ('watch.html?scenario=touches', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                ('court.html?scenario=court', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                (
+                    'court.html?scenario=court&theme=dark&motion=reduced',
+                    1440,
+                    '<p id="browser-smoke-result">PASS</p>',
+                ),
+                ('court-mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
+                ('court-mobile-dark.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
                 ('chart-test.html', 412, 'id="chart-browser-result"'),
                 ('logger/index.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
                 ('logger-mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
@@ -1266,15 +1371,19 @@ next();
                 ('logger-prefill-mobile.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
                 ('layout-matrix.html', 1440, '<p id="browser-smoke-result">PASS</p>'),
             ):
+                if '--court-only' in sys.argv[2:] and not path.startswith('court'):
+                    continue
                 url = f'http://127.0.0.1:{server.server_port}/{path}'
                 result = subprocess.run(
                     [
                         sys.argv[1],
+                        *edge_args,
                         '--headless',
                         '--disable-gpu',
                         '--no-first-run',
                         '--no-default-browser-check',
                         *(['--touch-events=enabled'] if path == 'chart-test.html' else []),
+                        *(['--force-prefers-reduced-motion'] if 'motion=reduced' in path else []),
                         f'--user-data-dir={root / ("profile-" + re.sub(r"[^a-zA-Z0-9-]", "-", path))}',
                         f'--window-size={width},1000',
                         '--dump-dom',

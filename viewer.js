@@ -30,6 +30,39 @@
         return active || (index ? set.rallies[index - 1] : null);
     }
 
+    function reconcileCourtTouches(markers, rally) {
+        var counts = {own: 0, opponent: 0, unknown: 0};
+        markers.forEach(function (marker) {
+            if (Object.prototype.hasOwnProperty.call(counts, marker.team)) counts[marker.team]++;
+            else counts.unknown++;
+        });
+        var tokens = rally && Array.isArray(rally.tokens) ? rally.tokens : null;
+        var available = tokens !== null;
+        var outcome = rally && rally.outcome;
+        var serveError = !!(outcome && outcome.result === 'won' && outcome.cause === 'se');
+        var expected = available ? (serveError ? 0 : tokens.length) : null;
+        var consistent = false;
+        if (available) {
+            if (serveError) {
+                consistent = counts.own === 0 && counts.opponent === 1 && counts.unknown === 0;
+            } else if (expected === 0) {
+                consistent = counts.own === 0 && counts.unknown === 0;
+            } else {
+                consistent = counts.own === expected && counts.unknown === 0;
+            }
+        }
+        var aligned = available && !serveError && expected > 0 && consistent;
+        return {
+            aligned: aligned,
+            available: available,
+            serveError: serveError,
+            consistent: consistent,
+            expected: expected,
+            counts: counts,
+            labels: aligned ? tokens.slice() : []
+        };
+    }
+
     function touchEventIndex(events, time) {
         if (!Array.isArray(events) || !events.length || time < events[0].t) return -1;
         var low = 0;
@@ -215,7 +248,7 @@
         var message = state === 3 ? 'Cargando video; sincronización en espera.' :
             (state === 1 ? 'Reproduciendo; estadísticas sincronizadas.' :
                 'Video en pausa; estadísticas sincronizadas.');
-        this.update(this.set(), snapshotIndex(this.set(), time), time, true, message);
+        this.update(this.set(), snapshotIndex(this.set(), time), time, true, message, state === 1);
     };
     Controller.prototype.attach = function (player) {
         this.player = player;
@@ -286,9 +319,286 @@
         }
     };
 
+    function courtAsset(data, set) {
+        if (!data || data.kind !== 'va-court-set' || data.schema_version !== 1 ||
+                data.set !== set.number || data.video_id !== set.video_id || data.hz !== 5 ||
+                !Array.isArray(data.rallies)) throw new Error('Invalid court set');
+        var points = function (values, size) {
+            return Array.isArray(values) && values.length === size && values.every(finite);
+        };
+        var result = new Map();
+        data.rallies.forEach(function (item) {
+            var source = item && set.rallies.find(function (rally) { return rally.id === item.rally_id; });
+            function inWindow(t) { return finite(t) && source.start <= t && t <= source.end; }
+            if (!source || result.has(source.id) || item.t0 !== source.start || item.end !== source.end ||
+                    !Array.isArray(item.players) || !Array.isArray(item.ball) ||
+                    !Array.isArray(item.touches) || !Array.isArray(item.net_crossings) ||
+                    !item.players.every(function (player) {
+                        return player && (player.team === 'own' || player.team === 'opponent') &&
+                            (player.jersey === null || typeof player.jersey === 'string') &&
+                            Array.isArray(player.xy_dm) && player.xy_dm.every(function (p) {
+                                return p === null || points(p, 2);
+                            });
+                    }) || !item.ball.every(function (piece) {
+                        return piece && inWindow(piece.from_t) && inWindow(piece.to_t) &&
+                            piece.from_t < piece.to_t && piece.fit && finite(piece.fit.t0) &&
+                            points(piece.fit.p0_m, 3) && points(piece.fit.v0_mps, 3);
+                    }) || !item.touches.every(function (mark, index) {
+                        return mark && inWindow(mark.t) &&
+                            (index === 0 || mark.t >= item.touches[index - 1].t) &&
+                            (mark.team === 'own' || mark.team === 'opponent' || mark.team === 'unknown') &&
+                            (mark.jersey === null || typeof mark.jersey === 'string') &&
+                            (mark.court_xy_m === null || points(mark.court_xy_m, 2));
+                    }) || !item.net_crossings.every(function (mark) {
+                        return mark && inWindow(mark.t) && finite(mark.x_m);
+                    }) || (item.landing !== null && (!item.landing || !inWindow(item.landing.t) ||
+                        !points(item.landing.court_xy_m, 2) ||
+                        (item.landing.source !== 'human' && item.landing.source !== 'model')))) throw new Error('Invalid court rally');
+            result.set(source.id, {item: item});
+        });
+        return result;
+    }
+
+    function playerPoint(samples, offset, stepped) {
+        var index = Math.floor(offset + 1e-8);
+        var a = samples[index];
+        if (!a) return null;
+        var fraction = Math.max(0, offset - index);
+        var b = samples[index + 1];
+        if (stepped || !b) return [a[0] / 10, a[1] / 10, stepped ? 1 : 1 - fraction];
+        return [(a[0] + (b[0] - a[0]) * fraction) / 10,
+            (a[1] + (b[1] - a[1]) * fraction) / 10, 1];
+    }
+
+    function ballPoint(piece, time) {
+        var dt = time - piece.fit.t0;
+        return piece.fit.p0_m.slice(0, 2).map(function (position, axis) {
+            return position + piece.fit.v0_mps[axis] * dt;
+        });
+    }
+
+    function createCourtView(panel, readTime) {
+        var marks = document.getElementById('replay-court-marks');
+        var status = document.getElementById('replay-court-status');
+        var latestTouch = document.getElementById('replay-court-touch');
+        var reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+        var cache = new Map();
+        var current = null;
+        var frame = null;
+        var suspended = false;
+        var lastTime = null;
+
+        function setText(node, value) {
+            if (node.textContent !== value) node.textContent = value;
+        }
+        function clear(message) {
+            if (marks.firstChild) marks.replaceChildren();
+            setText(status, message);
+            setText(latestTouch, '');
+            lastTime = null;
+        }
+        function svg(group, tag, klass, attrs, value) {
+            var node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+            node.setAttribute('class', klass);
+            Object.keys(attrs).forEach(function (key) { node.setAttribute(key, attrs[key]); });
+            if (value !== undefined) node.textContent = value;
+            group.append(node);
+        }
+        function circle(group, klass, point, radius, opacity) {
+            if (point.every(finite)) {
+                svg(group, 'circle', klass, {cx: point[0], cy: 18 - point[1], r: radius, opacity: opacity});
+            }
+        }
+        function comparisonMessage(comparison, rally, time, latestOwnTouchIndex) {
+            if (!comparison.available) return 'Toques detectados sin comparar con el registro.';
+            if (comparison.serveError) {
+                if (time <= rally.end) {
+                    return 'Comparación con el registro disponible al terminar la jugada.';
+                }
+                if (comparison.consistent) {
+                    return 'Saque errado rival: un contacto rival detectado; sin toque propio.';
+                }
+                return 'Diferencia: saque errado rival, se esperaba 1 contacto rival y 0 propios; detección ' +
+                    comparison.counts.own + ' equipo, ' + comparison.counts.opponent +
+                    ' rival, ' + comparison.counts.unknown + ' sin identificar. Revisar.';
+            }
+            if (comparison.aligned) {
+                if (latestOwnTouchIndex >= 0) {
+                    return 'Último toque: ' + comparison.labels[latestOwnTouchIndex] +
+                        ' · alineado por orden, sin verificar visualmente.';
+                }
+                return 'Etiquetas del registro alineadas por orden; falta confirmación visual.';
+            }
+            if (time > rally.end) {
+                var expectedLabel = comparison.expected === 1 ? '1 toque propio' :
+                    comparison.expected + ' toques propios';
+                return 'Diferencia: registro ' + expectedLabel +
+                    '; detección ' + comparison.counts.own + ' equipo, ' +
+                    comparison.counts.opponent + ' rival, ' + comparison.counts.unknown +
+                    ' sin identificar. Revisar; no se asignan jugadores.';
+            }
+            return 'Comparación con el registro pendiente; no se infieren jugadores.';
+        }
+        function paint(asset, time) {
+            if (time === lastTime) return;
+            var active = repeatRally(current.set, time);
+            var entry = active && asset.get(active.id);
+            if (!entry) {
+                clear(active ? 'Sin datos de cancha para Jugada ' + active.number + '.' :
+                    'Sin reconstrucción para este momento.');
+                return;
+            }
+            lastTime = time;
+            var item = entry.item;
+            var comparison = reconcileCourtTouches(item.touches, active);
+            if (time > active.end + 1) {
+                clear('Jugada ' + active.number + ' · reproducción finalizada.');
+                setText(latestTouch, comparisonMessage(comparison, active, time, -1));
+                lastTime = time;
+                return;
+            }
+            setText(status, 'Jugada ' + active.number);
+            var group = document.createDocumentFragment();
+            if (time <= active.end) {
+                var stepped = reduced.matches;
+                item.players.forEach(function (player) {
+                    var point = playerPoint(player.xy_dm, (time - item.t0) * 5, stepped);
+                    if (!point) return;
+                    circle(group, 'replay-court-' + player.team, point.slice(0, 2), 0.38, point[2]);
+                    if (comparison.aligned && player.team === 'own' && typeof player.jersey === 'string') {
+                        svg(group, 'text', 'replay-court-jersey',
+                            {x: point[0], y: 18 - point[1], opacity: point[2]}, player.jersey);
+                    }
+                });
+                item.net_crossings.forEach(function (mark) {
+                    if (mark.t > time) return;
+                    svg(group, 'rect', 'replay-court-crossing', {
+                        x: mark.x_m - 0.16, y: 8.84, width: 0.32, height: 0.32,
+                        transform: 'rotate(45 ' + mark.x_m + ' 9)'
+                    });
+                });
+                var ownTouchIndex = 0;
+                var latestOwnTouchIndex = -1;
+                item.touches.forEach(function (mark) {
+                    if (mark.t > time) return;
+                    var touchIndex = mark.team === 'own' ? ownTouchIndex++ : -1;
+                    if (touchIndex >= 0) latestOwnTouchIndex = touchIndex;
+                    if (!mark.court_xy_m) return;
+                    var klass = 'replay-court-contact replay-court-contact-' + mark.team;
+                    if (comparison.available && !comparison.consistent) klass += ' replay-court-contact-review';
+                    else if (comparison.aligned && touchIndex >= 0) klass += ' replay-court-contact-aligned';
+                    circle(group, klass, mark.court_xy_m, 0.18, 1);
+                    if (comparison.aligned && touchIndex >= 0) {
+                        svg(group, 'text', 'replay-court-contact-label', {
+                            x: mark.court_xy_m[0] + 0.24, y: 18 - mark.court_xy_m[1] - 0.24
+                        }, comparison.labels[touchIndex]);
+                    }
+                });
+                setText(latestTouch, comparisonMessage(comparison, active, time, latestOwnTouchIndex));
+                var piece = item.ball.find(function (flight) {
+                    return flight.from_t <= time && time < flight.to_t;
+                });
+                if (piece) {
+                    var point = ballPoint(piece, time);
+                    var faded = piece.needs_review ? 0.55 : 1;
+                    if (!stepped) {
+                        var tail = ballPoint(piece, Math.max(piece.from_t, time - 0.45));
+                        if (tail.every(finite) && point.every(finite) &&
+                                (tail[0] !== point[0] || tail[1] !== point[1])) {
+                            svg(group, 'line', 'replay-court-trail', {
+                                x1: tail[0], y1: 18 - tail[1], x2: point[0], y2: 18 - point[1],
+                                opacity: faded
+                            });
+                        }
+                    }
+                    circle(group, 'replay-court-ball', point, 0.22, faded);
+                }
+            } else {
+                setText(latestTouch, comparisonMessage(comparison, active, time, -1));
+            }
+            if (item.landing && item.landing.t <= time) {
+                var floor = item.landing.court_xy_m;
+                var klass = item.landing.source === 'human' ? 'replay-court-floor-human' :
+                    'replay-court-floor-model';
+                svg(group, 'text', klass, {x: floor[0], y: 18 - floor[1]}, '×');
+                setText(status, 'Jugada ' + active.number + ' · ' +
+                    (item.landing.source === 'human' ? 'Caída marcada' : 'Caída estimada'));
+            }
+            marks.replaceChildren(group);
+        }
+        function stopFrame() {
+            if (frame !== null) window.cancelAnimationFrame(frame);
+            frame = null;
+        }
+        function schedule(asset) {
+            if (frame !== null || !current.playing || reduced.matches) return;
+            frame = window.requestAnimationFrame(function () {
+                frame = null;
+                if (!panel.open || suspended || !current.available || !current.playing) return;
+                // Use the video clock itself (including rate changes and native seeks).
+                var time = readTime();
+                if (time === null) { clear('En espera del video seleccionado.'); return; }
+                paint(asset, time);
+                schedule(asset);
+            });
+        }
+        function refresh() {
+            stopFrame();
+            if (!panel.open || suspended || !current) return;
+            var set = current.set;
+            var url = set.court_url;
+            if (!url) { clear('No hay vista de cancha para este set.'); return; }
+            var entry = cache.get(url);
+            if (!entry) {
+                entry = {state: 'loading'};
+                cache.set(url, entry);
+                window.fetch(url, {mode: 'same-origin'}).then(function (response) {
+                    if (!response.ok) throw new Error('HTTP ' + response.status);
+                    return response.json();
+                }).then(function (data) {
+                    entry.rallies = courtAsset(data, set);
+                    entry.state = 'ready';
+                }).catch(function () {
+                    entry.state = 'error';
+                }).then(function () {
+                    if (current.set === set) refresh();
+                });
+            }
+            if (entry.state === 'loading') { clear('Cargando vista de cancha…'); return; }
+            if (entry.state === 'error') {
+                clear('No se pudo cargar la vista de cancha. Ciérrala y vuelve a abrirla.');
+                return;
+            }
+            // Opening or completing a request can fall between polls, including just after a seek.
+            var time = current.available ? readTime() : null;
+            if (time === null) { clear('En espera del video seleccionado.'); return; }
+            paint(entry.rallies, time);
+            schedule(entry.rallies);
+        }
+        panel.addEventListener('toggle', function () {
+            if (!panel.open && current) {
+                var url = current.set.court_url;
+                if (cache.has(url) && cache.get(url).state === 'error') cache.delete(url);
+                clear('');
+            }
+            refresh();
+        });
+        reduced.addEventListener('change', function () { lastTime = null; refresh(); });
+        return {
+            sync: function (set, available, playing) {
+                if (!current || current.set !== set) clear('');
+                current = {set: set, available: available, playing: playing};
+                refresh();
+            },
+            suspend: function () { suspended = true; stopFrame(); },
+            resume: function () { suspended = false; }
+        };
+    }
+
     var exported = {
         snapshotIndex: snapshotIndex, nextRally: nextRally, repeatRally: repeatRally,
-        touchEventIndex: touchEventIndex, effectiveSnapshot: effectiveSnapshot,
+        touchEventIndex: touchEventIndex, reconcileCourtTouches: reconcileCourtTouches,
+        effectiveSnapshot: effectiveSnapshot,
         validTouchEvents: validTouchEvents, validatePayload: validatePayload,
         Controller: Controller
     };
@@ -446,7 +756,7 @@
         previousSpotlightValues = displayValues;
     }
 
-    function draw(set, index, time, available, message) {
+    function draw(set, index, time, available, message, playing) {
         var outcomes = [];
         for (var i = 0; available && i < index; i++) {
             var before = set.snapshots[i].score;
@@ -586,6 +896,7 @@
                 (action === 'next' && !nextRally(set, time)) ||
                 (action === 'repeat' && !active);
         });
+        if (courtView) courtView.sync(set, available, playing);
     }
 
     function failure(message) {
@@ -608,6 +919,8 @@
         timer = setInterval(function () { controller.reconcile(); }, 250);
     }
     controller = new Controller(payload, draw, failure);
+    var courtPanel = el('court');
+    var courtView = courtPanel && createCourtView(courtPanel, function () { return controller.time(); });
     draw(controller.set(), 0, 0, false, 'Esperando al reproductor; estadísticas en cero.');
     spotlightSelect.addEventListener('change', function () {
         selectedPlayer = spotlightSelect.value;
@@ -680,6 +993,7 @@
     var suspended = false;
     window.addEventListener('pagehide', function () {
         suspended = true;
+        if (courtView) courtView.suspend();
         stopSync();
         clearTimeout(loadTimeout);
     });
@@ -688,6 +1002,7 @@
     window.addEventListener('pageshow', function () {
         if (!suspended) return;
         suspended = false;
+        if (courtView) courtView.resume();
         if (failed) return;
         if (!controller.ready) {
             waitForVideo();

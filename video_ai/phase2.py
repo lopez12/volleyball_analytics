@@ -349,6 +349,7 @@ def run_rally(
         'corrections_sha256': file_sha256(corrections) if use_file else None,
         'detections': _relative(detections_file, base),
         'detections_sha256': file_sha256(detections_file),
+        'camera_sha256': file_sha256(camera_record_path(dataset, rally_id, work_dir)),
     }
     drift = {
         'shift_px': record.get('shift_px'),

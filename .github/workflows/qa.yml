@@ -57,7 +57,7 @@ jobs:
             DIFF=$(git diff --name-only --diff-filter=d \
               "origin/${{ github.base_ref }}...HEAD")
             # A grammar change can break every log: validate the whole repo.
-            if echo "$DIFF" | grep -qE '^(analytics|validate_logs)\.py$'; then
+            if echo "$DIFF" | grep -qE '^(analytics|validate_logs|replay_court)\.py$'; then
               echo "Grammar/validator changed - validating the whole repository."
               python validate_logs.py
               exit 0
@@ -67,7 +67,7 @@ jobs:
               | grep -E '^teams/[^/]+/[^/]+/team\.json$' \
               | sed 's#/team\.json$##' || true)
             LOGS=$(echo "$DIFF" | grep -E '^teams/.*\.txt$' || true)
-            SIDECARS=$(echo "$DIFF" | grep -E '^teams/[^/]+/[^/]+/video/.*\.(touches|landings|touch-review)\.json$' || true)
+            SIDECARS=$(echo "$DIFF" | grep -E '^teams/[^/]+/[^/]+/video/.*\.(touches|landings|court|touch-review)\.json$' || true)
             # Drop logs and sidecars already covered by a dataset folder above.
             for d in $ROSTER_DIRS; do
               LOGS=$(echo "$LOGS" | grep -v -F "$d/" || true)

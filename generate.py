@@ -60,6 +60,7 @@ from renderer import (
     render_team_season_page,
     render_watch_page,
 )
+from replay_court import court_json, court_sidecar_path, load_court_sidecar
 
 TEAMS_ROOT = Path('teams')
 DOCS_ROOT = Path('docs')
@@ -199,6 +200,27 @@ def write_datasets_manifest(datasets):
         print('  Generated: logger/datasets.js')
 
 
+def _write_court_assets(out_dir, match_path, replay, roster):
+    sidecar = court_sidecar_path(match_path)
+    sets, warnings = (
+        load_court_sidecar(sidecar, replay, match_path.stem, roster)
+        if sidecar.is_file()
+        else ({}, [])
+    )
+    for warning in warnings:
+        print(f'  [WARN] {sidecar.name}: {warning}')
+    urls = {}
+    for item in replay['sets']:
+        number = item['number']
+        path = out_dir / f'{match_path.stem}_set{number}_court.json'
+        if number in sets:
+            path.write_text(court_json(sets[number]), encoding='utf-8')
+            urls[number] = path.name
+        else:
+            path.unlink(missing_ok=True)
+    return urls
+
+
 def _generate_dataset(team_slug, tournament_slug, ds_dir, today):
     """Build the SQLite DB and all HTML pages for a single dataset.
 
@@ -257,6 +279,7 @@ def _generate_dataset(team_slug, tournament_slug, ds_dir, today):
         if not eligible:
             # Only remove the exact generated watch file for this known source.
             (out_dir / f'{stem}_watch.html').unlink(missing_ok=True)
+            _write_court_assets(out_dir, txt_path, parsed['replay'], names)
         if parsed['team']['total'] == 0 and not eligible:
             print(f'  Skipped (no data): {team_slug}/{tournament_slug}/{txt_path.name}')
             continue
@@ -291,7 +314,13 @@ def _generate_dataset(team_slug, tournament_slug, ds_dir, today):
                 meta['title'].split(' vs ', 1)[1] if ' vs ' in meta['title'] else 'Rival'
             )
             watch_html = render_watch_page(
-                meta['title'], replay, names, meta['file'], team_name, opponent_name
+                meta['title'],
+                replay,
+                names,
+                meta['file'],
+                team_name,
+                opponent_name,
+                court_urls=_write_court_assets(out_dir, matches_dir / f'{stem}.txt', replay, names),
             )
             (out_dir / watch_href).write_text(watch_html, encoding='utf-8')
             print(f'  Generated: docs/{team_slug}/{tournament_slug}/{watch_href}')

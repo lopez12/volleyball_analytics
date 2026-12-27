@@ -38,6 +38,7 @@ Rules:
     R13 (WARN) ``.landings.json`` sidecar - optional ``video/<match>.landings.json``
                                            schema, required-by-kind, bounds,
                                            rally-index and 100 KB budget check.
+    R14 (WARN) ``.court.json`` sidecar   - optional court data aligned to watch sets.
     R15 (WARN) ``.touch-review.json`` sidecar - optional
                                            ``video/<match>.touch-review.json``
                                            human contact-time review: schema,
@@ -83,6 +84,7 @@ from analytics import (
     validate_landings_sidecar,
     validate_touch_review_sidecar,
 )
+from replay_court import court_sidecar_path, load_court_sidecar
 
 TEAMS_ROOT = Path('teams')
 
@@ -462,12 +464,20 @@ def validate_file(txt_path, roster):
             for msg, token in tr_warnings:
                 issues.append((0, WARN, 'R15', msg, token))
 
+    c_sidecar = court_sidecar_path(txt_path)
+    if c_sidecar.is_file():
+        if replay is None:
+            replay = parse_log(text)['replay']
+        _, court_warnings = load_court_sidecar(c_sidecar, replay, txt_path.stem, roster)
+        issues.extend((0, WARN, 'R14', msg, c_sidecar.name) for msg in court_warnings)
+
     return issues
 
 
 _SIDECAR_SPECS = (
     ('.touches.json', 'R12', 'touches'),
     ('.landings.json', 'R13', 'landings'),
+    ('.court.json', 'R14', 'court'),
     ('.touch-review.json', 'R15', 'touch review'),
 )
 
