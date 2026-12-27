@@ -1,23 +1,32 @@
 """``eval-touch-review``: score Phase 1 contacts against human touch marks (#72, #77).
 
 The Match Logger's touch-marking mode exports ``video/<match>.touch-review.json``
-(``va-touch-review`` v1, validated by R15 in ``analytics.py``): for each reviewed rally, the
-time of every logged own touch (positional, ``own[i]`` belongs to ``tokens[i]``), own contacts
-with no token (``own_extra``) and rival contacts. This module compares those marks with the
-per-rally detector output ``<work>/<dataset>/<match>/rallies/<sN-rM>.contacts.json``.
+(``va-touch-review`` v1 or v2, validated by R15 in ``analytics.py``): for each reviewed rally,
+the time of every logged own touch (positional, ``own[i]`` belongs to ``tokens[i]``), own
+contacts with no token (``own_extra``) and rival contacts. This module compares those marks with
+the per-rally detector output ``<work>/<dataset>/<match>/rallies/<sN-rM>.contacts.json``.
+
+Independent detector P/R/F1 is reported **only** when the caller confirms the review session
+was unassisted (``--review-mode unassisted``) and the sidecar carries no prefill evidence
+(schema v1, no ``prefill``/``prefill_adjusted`` sources, no ``contact_id``). By default
+(``auto``), schema v2 / prefill sidecars are classified as ``assisted`` and schema v1 sidecars
+without explicit confirmation are classified as ``unverified`` (because the Logger emits v1 when
+zero proposals are accepted). Both non-independent modes suppress P/R/F1 and emit a separate
+diagnostic comparison broken down by mark source (``prefill``, ``prefill_adjusted``,
+``manual``) without inferring rejected proposals.
 
 Complete rallies are scored. A *clean* rally has no skipped own token; a *gap* rally skips
 own tokens only as ``not_visible``: each skipped token's gap (between the neighbouring marked
 own touches) is a "don't care" zone, where predictions the matcher leaves unpaired are
-ignored rather than counted as false detections, and the skipped token is not a miss. Rallies
-with a ``log_mismatch`` skip (or no marked own touch) are counted and listed, and partial
-rallies are only listed, so missing marks never inflate false detections. Metrics are
-reported for ``clean+gap`` (the headline) and for ``clean`` only (the previous behaviour).
+ignored rather than counted as false detections / unmatched predictions, and the skipped token
+is not a miss. Rallies with a ``log_mismatch`` skip (or no marked own touch) are counted and
+listed, and partial rallies are only listed, so missing marks never inflate false detections.
+Results are reported for ``clean+gap`` (the headline) and for ``clean`` only.
 
 Matching reuses ``evaluation.match_events`` (optimal, one-to-one, order-preserving by time,
-team-agnostic), so these numbers are comparable with the gold-CSV evaluation. Three prediction
-sets are scored: ``all`` (every contact in the window), ``court`` (the contacts the court
-view draws: ``source == "human"`` or ``contact_confidence >= review_threshold``) and
+team-agnostic), so independent numbers are comparable with the gold-CSV evaluation. Three
+prediction sets are scored: ``all`` (every contact in the window), ``court`` (the contacts the
+court view draws: ``source == "human"`` or ``contact_confidence >= review_threshold``) and
 ``aligned`` (``log_align``: the contacts fitted to the rally's logged tokens and outcome).
 """
 
@@ -53,6 +62,16 @@ PREDICTION_SETS = ('all', 'court', 'aligned')
 SCOPES = ('clean+gap', 'clean')
 HUMAN_TEAMS = ('own', 'opponent')
 CATEGORIES = ('correct', 'wrong_team', 'false_detection', 'missed')
+REVIEW_MODES = ('auto', 'unassisted', 'assisted')
+MARK_SOURCES = ('prefill', 'prefill_adjusted', 'manual')
+RALLY_PROVENANCES = (
+    'independent',
+    'assisted_prefill_only',
+    'assisted_mixed',
+    'assisted_manual_only',
+    'assisted_empty',
+    'unverified',
+)
 CSV_COLUMNS = (
     'rally_id',
     'set',
@@ -66,6 +85,7 @@ CSV_COLUMNS = (
     'category',
     'token',
     'jersey_pred',
+    'mark_source',
 )
 
 
@@ -83,6 +103,149 @@ class TouchReviewError(Exception):
 def _time(value, offset):
     """Convert a contacts.json video time to the log / ``@t:`` time base."""
     return round(value - offset, 3)
+
+
+def _mark_source(mark):
+    """Normalize a sidecar mark's provenance into ``prefill``, ``prefill_adjusted``, or
+    ``manual``."""
+    src = mark.get('source') if isinstance(mark, dict) else None
+    if src in ('prefill', 'prefill_adjusted'):
+        return src
+    return 'manual'
+
+
+def _scan_review_prefill_evidence(review_doc):
+    """Inspect a review document for schema v2 / prefill metadata without mutating it."""
+    raw_version = review_doc.get('schema_version')
+    schema_version = raw_version if type(raw_version) is int else None
+    has_prefill_marks = False
+    has_contact_ids = False
+    for set_entry in review_doc.get('sets') or ():
+        if not isinstance(set_entry, dict):
+            continue
+        for rally in set_entry.get('rallies') or ():
+            if not isinstance(rally, dict):
+                continue
+            for field in ('own', 'own_extra', 'rival'):
+                marks = rally.get(field)
+                if not isinstance(marks, list):
+                    continue
+                for mark in marks:
+                    if not isinstance(mark, dict):
+                        continue
+                    if mark.get('source') in ('prefill', 'prefill_adjusted'):
+                        has_prefill_marks = True
+                    if mark.get('contact_id') is not None:
+                        has_contact_ids = True
+    prefill_evidence = (
+        (schema_version is not None and schema_version >= 2)
+        or has_prefill_marks
+        or has_contact_ids
+    )
+    return {
+        'schema_version': schema_version,
+        'has_prefill_marks': has_prefill_marks,
+        'has_contact_ids': has_contact_ids,
+        'prefill_evidence': prefill_evidence,
+    }
+
+
+def _resolve_review_provenance(review_doc, review_mode):
+    """Resolve effective session provenance (``unassisted``, ``assisted``, or ``unverified``).
+
+    Raises:
+        ValueError: ``review_mode`` is not one of ``REVIEW_MODES``.
+        TouchReviewError: ``review_mode == 'unassisted'`` contradicts prefill evidence in the
+            sidecar.
+    """
+    if review_mode not in REVIEW_MODES:
+        raise ValueError(f'unknown review_mode {review_mode!r}; expected one of {REVIEW_MODES}')
+    evidence = _scan_review_prefill_evidence(review_doc)
+    if review_mode == 'unassisted' and evidence['prefill_evidence']:
+        reasons = []
+        if evidence['schema_version'] is not None and evidence['schema_version'] >= 2:
+            reasons.append(f'schema_version={evidence["schema_version"]}')
+        if evidence['has_prefill_marks']:
+            reasons.append('prefill/prefill_adjusted marks')
+        if evidence['has_contact_ids']:
+            reasons.append('contact_id metadata')
+        detail = ', '.join(reasons)
+        raise TouchReviewError(
+            f'cannot evaluate as unassisted: sidecar contains prefill evidence ({detail}). '
+            'Use --review-mode auto or --review-mode assisted for diagnostic reporting.'
+        )
+    if review_mode == 'unassisted':
+        return (
+            'unassisted',
+            evidence,
+            'caller confirmed unassisted blind review (no prefill evidence in sidecar)',
+        )
+    if review_mode == 'assisted':
+        note = (
+            'caller marked review session as assisted'
+            if not evidence['prefill_evidence']
+            else 'assisted review session confirmed (prefill evidence present)'
+        )
+        return 'assisted', evidence, note
+    if evidence['prefill_evidence']:
+        return (
+            'assisted',
+            evidence,
+            'schema v2 / prefill metadata detected; independent P/R/F1 withheld',
+        )
+    return (
+        'unverified',
+        evidence,
+        'schema v1 without prefill marks does not prove a blind review (the Logger emits v1 '
+        'when zero proposals are accepted); pass --review-mode unassisted only if confirmed '
+        'blind, or --review-mode assisted if prefill was loaded',
+    )
+
+
+def _empty_mark_counts():
+    return {
+        'total': dict.fromkeys(MARK_SOURCES, 0),
+        'own': dict.fromkeys(MARK_SOURCES, 0),
+        'own_extra': dict.fromkeys(MARK_SOURCES, 0),
+        'rival': dict.fromkeys(MARK_SOURCES, 0),
+        'skips': {'not_visible': 0, 'log_mismatch': 0},
+    }
+
+
+def _rally_mark_sources(entry):
+    counts = dict.fromkeys(MARK_SOURCES, 0)
+    for field in ('own', 'own_extra', 'rival'):
+        for mark in entry[field]:
+            if mark.get('t') is not None:
+                counts[_mark_source(mark)] += 1
+    return counts
+
+
+def _accumulate_marks(target, entry):
+    for field in ('own', 'own_extra', 'rival'):
+        for mark in entry[field]:
+            if mark.get('t') is not None:
+                src = _mark_source(mark)
+                target[field][src] += 1
+                target['total'][src] += 1
+            elif field == 'own' and mark.get('skip') in target['skips']:
+                target['skips'][mark['skip']] += 1
+
+
+def _rally_provenance(session_mode, mark_sources):
+    if session_mode == 'unassisted':
+        return 'independent'
+    if session_mode == 'unverified':
+        return 'unverified'
+    prefill = mark_sources['prefill'] + mark_sources['prefill_adjusted']
+    manual = mark_sources['manual']
+    if prefill == 0 and manual == 0:
+        return 'assisted_empty'
+    if manual == 0:
+        return 'assisted_prefill_only'
+    if prefill == 0:
+        return 'assisted_manual_only'
+    return 'assisted_mixed'
 
 
 def court_contact(contact, review_threshold):
@@ -138,9 +301,10 @@ def _in_zones(t, zones):
 def human_events(entry):
     """Return the marked human contacts of a reviewed rally, sorted by time.
 
-    Each event is ``{kind, t, team, token, jersey, index}``: ``kind`` is ``own``,
+    Each event is ``{kind, t, team, token, jersey, index, mark_source}``: ``kind`` is ``own``,
     ``own_extra`` or ``rival``; own events carry their token, and the jersey from it (None for a
-    team token); ``index`` is the position in its source list.
+    team token); ``index`` is the position in its source list; ``mark_source`` is ``prefill``,
+    ``prefill_adjusted`` or ``manual``.
     """
     events = []
     for i, mark in enumerate(entry['own']):
@@ -155,6 +319,7 @@ def human_events(entry):
                 'token': token,
                 'jersey': token_jersey(token) or None,
                 'index': i,
+                'mark_source': _mark_source(mark),
             }
         )
     for kind, field, team in (('own_extra', 'own_extra', 'own'), ('rival', 'rival', 'opponent')):
@@ -167,6 +332,7 @@ def human_events(entry):
                     'token': None,
                     'jersey': None,
                     'index': i,
+                    'mark_source': _mark_source(mark),
                 }
             )
     order = {'own': 0, 'own_extra': 1, 'rival': 2}
@@ -409,6 +575,13 @@ def _aggregate(scored):
     }
 
 
+def _assigned_token_preds(preds, method):
+    if method == 'log_align':
+        return {p['token_index']: p['t'] for p in preds if p.get('token_index') is not None}
+    own = [p['t'] for p in preds if p['team'] == 'own']
+    return dict(enumerate(own))
+
+
 def token_hits(entry, preds, method):
     """Own tokens whose assigned prediction is within the primary tolerance of their mark.
 
@@ -420,11 +593,7 @@ def token_hits(entry, preds, method):
     Returns:
         tuple[int, int]: ``(hit, marked)``.
     """
-    if method == 'log_align':
-        assigned = {p['token_index']: p['t'] for p in preds if p.get('token_index') is not None}
-    else:
-        own = [p['t'] for p in preds if p['team'] == 'own']
-        assigned = dict(enumerate(own))
+    assigned = _assigned_token_preds(preds, method)
     hit = marked = 0
     for i, mark in enumerate(entry['own']):
         if mark.get('t') is None:
@@ -433,6 +602,120 @@ def token_hits(entry, preds, method):
         t = assigned.get(i)
         hit += t is not None and abs(t - float(mark['t'])) <= PRIMARY_TOLERANCE + 1e-9
     return hit, marked
+
+
+def _token_hits_by_source(entry, preds, method):
+    assigned = _assigned_token_preds(preds, method)
+    counts = {src: {'marked': 0, 'hit': 0} for src in MARK_SOURCES}
+    for i, mark in enumerate(entry['own']):
+        if mark.get('t') is None:
+            continue
+        src = _mark_source(mark)
+        counts[src]['marked'] += 1
+        t = assigned.get(i)
+        if t is not None and abs(t - float(mark['t'])) <= PRIMARY_TOLERANCE + 1e-9:
+            counts[src]['hit'] += 1
+    return counts
+
+
+def _aggregate_diagnostic(scored):
+    """Aggregate non-independent diagnostic counts at ``PRIMARY_TOLERANCE`` (no P/R/F1)."""
+    primary = f'{PRIMARY_TOLERANCE:.2f}'
+    by_source = {
+        src: {'marks': 0, 'matched': 0, 'correct': 0, 'wrong_team': 0, 'missed': 0}
+        for src in MARK_SOURCES
+    }
+    dts_by_source = {src: [] for src in MARK_SOURCES}
+    tokens_by_source = {src: {'marked': 0, 'hit': 0} for src in MARK_SOURCES}
+    predictions_total = matched_total = unmatched_total = ignored_total = 0
+    correct_total = wrong_team_total = wrong_team_unknown = missed_total = 0
+    token_hit = token_marked = 0
+    for events, preds, result, _ in scored:
+        skip = result['ignored'][primary]
+        pairs = result['pairs'][primary]
+        human_to_pred = dict(pairs)
+        n_pred = len(preds) - len(skip)
+        predictions_total += n_pred
+        matched_total += len(pairs)
+        unmatched_total += n_pred - len(pairs)
+        ignored_total += len(skip)
+        hit, marked = result.get('tokens', (0, 0))
+        token_hit += hit
+        token_marked += marked
+        for src, counts in (result.get('tokens_by_source') or {}).items():
+            tokens_by_source[src]['marked'] += counts['marked']
+            tokens_by_source[src]['hit'] += counts['hit']
+        for i, event in enumerate(events):
+            src = event['mark_source']
+            by_source[src]['marks'] += 1
+            j = human_to_pred.get(i)
+            if j is None:
+                by_source[src]['missed'] += 1
+                missed_total += 1
+                continue
+            pred = preds[j]
+            by_source[src]['matched'] += 1
+            dts_by_source[src].append(abs(pred['t'] - event['t']))
+            if pred['team'] == event['team']:
+                by_source[src]['correct'] += 1
+                correct_total += 1
+            else:
+                by_source[src]['wrong_team'] += 1
+                wrong_team_total += 1
+                if pred['team'] == 'unknown':
+                    wrong_team_unknown += 1
+    by_source_out = {}
+    for src in MARK_SOURCES:
+        errs = dts_by_source[src]
+        by_source_out[src] = {
+            **by_source[src],
+            'median_abs_dt': round(statistics.median(errs), 4) if errs else None,
+        }
+    return {
+        'rallies': len(scored),
+        'human_events': sum(by_source[src]['marks'] for src in MARK_SOURCES),
+        'predictions': predictions_total,
+        'matched_predictions': matched_total,
+        'unmatched_predictions': unmatched_total,
+        'ignored_predictions': ignored_total,
+        'by_source': by_source_out,
+        'categories': {
+            'correct': correct_total,
+            'wrong_team': wrong_team_total,
+            'wrong_team_unknown': wrong_team_unknown,
+            'unmatched_predictions': unmatched_total,
+            'missed': missed_total,
+        },
+        'tokens': {
+            'marked': token_marked,
+            'hit': token_hit,
+            'accuracy': _ratio(token_hit, token_marked),
+            'by_source': {
+                src: {
+                    **tokens_by_source[src],
+                    'accuracy': _ratio(
+                        tokens_by_source[src]['hit'], tokens_by_source[src]['marked']
+                    ),
+                }
+                for src in MARK_SOURCES
+            },
+        },
+        'rejections_recorded': False,
+    }
+
+
+def _rally_by_source(result):
+    out = {src: {'marks': 0, 'correct': 0, 'wrong_team': 0, 'missed': 0} for src in MARK_SOURCES}
+    for row in result['rows']:
+        event = row['event']
+        if event is None:
+            continue
+        src = event['mark_source']
+        out[src]['marks'] += 1
+        cat = row['category']
+        if cat in ('correct', 'wrong_team', 'missed'):
+            out[src][cat] += 1
+    return out
 
 
 def aligned_predictions(contacts_doc, offset, rally_source):
@@ -463,9 +746,12 @@ def aligned_predictions(contacts_doc, offset, rally_source):
     return preds
 
 
-def _event_row(rally_id, set_index, rally_index, row):
+def _event_row(rally_id, set_index, rally_index, row, independent=True):
     event, pred = row['event'], row['pred']
     dt = round(pred['t'] - event['t'], 3) if event and pred else None
+    category = row['category']
+    if not independent and category == 'false_detection':
+        category = 'unmatched_prediction'
     return {
         'rally_id': rally_id,
         'set': set_index,
@@ -476,13 +762,22 @@ def _event_row(rally_id, set_index, rally_index, row):
         't_human': event['t'] if event else None,
         't_pred': pred['t'] if pred else None,
         'dt': dt,
-        'category': row['category'],
+        'category': category,
         'token': event['token'] if event else None,
         'jersey_pred': pred.get('jersey') if pred else None,
+        'mark_source': event['mark_source'] if event else '',
     }
 
 
-def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=None, dataset=None):
+def evaluate_touch_review(
+    review_doc,
+    replay,
+    load_rally,
+    offsets,
+    match_file=None,
+    dataset=None,
+    review_mode='auto',
+):
     """Score detector contacts against a validated touch review.
 
     All review ``t`` values are on the log's ``@t:`` / YouTube time base; detector times are
@@ -496,12 +791,16 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
         offsets (dict[int, float]): The manifest ``t_offset_s`` per set (missing sets: 0).
         match_file (str | None): Log stem the sidecar must name.
         dataset (str | None): Dataset the sidecar must name when its ``dataset`` is not null.
+        review_mode (str): ``'auto'`` (default), ``'unassisted'`` (caller confirms blind
+            review), or ``'assisted'`` (caller confirms prefill session).
 
     Returns:
         dict: The report (see ``video_ai/README.md``).
 
     Raises:
-        TouchReviewError: The sidecar names another match, or another (non-null) dataset.
+        ValueError: ``review_mode`` is unknown.
+        TouchReviewError: The sidecar names another match or dataset, or ``review_mode`` is
+            ``'unassisted'`` on a sidecar with prefill evidence.
     """
     review_match = review_doc.get('match_file')
     if match_file is not None and review_match != match_file:
@@ -513,6 +812,8 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
         raise TouchReviewError(
             f'touch review sidecar is for dataset {review_dataset!r}, not {dataset!r}'
         )
+    session_mode, evidence, evidence_note = _resolve_review_provenance(review_doc, review_mode)
+    independent_mode = session_mode == 'unassisted'
     valid, warnings = validate_touch_review_sidecar(
         replay, review_doc, expected_match_file=match_file
     )
@@ -523,6 +824,10 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
     for s in review_doc.get('sets', ()):
         if isinstance(s, dict) and type(s.get('set_index')) is int:
             set_meta.setdefault(s['set_index'], s)
+    rally_prov_all = dict.fromkeys(RALLY_PROVENANCES, 0)
+    rally_prov_scored = dict.fromkeys(RALLY_PROVENANCES, 0)
+    marks_all = _empty_mark_counts()
+    marks_scored = _empty_mark_counts()
     report = {
         'match_file': match,
         'dataset': review_doc.get('dataset'),
@@ -583,6 +888,10 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
             buckets['valid'] += 1
             rally_id = f'{match}:s{set_index}-r{rally_index}'
             skips = sum(m.get('skip') is not None for m in entry['own'])
+            mark_sources = _rally_mark_sources(entry)
+            provenance = _rally_provenance(session_mode, mark_sources)
+            rally_prov_all[provenance] += 1
+            _accumulate_marks(marks_all, entry)
             row = {
                 'rally_id': rally_id,
                 'set': set_index,
@@ -593,6 +902,8 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
                 'own_skipped': skips,
                 'own_extra': len(entry['own_extra']),
                 'rival': len(entry['rival']),
+                'provenance': provenance,
+                'mark_sources': mark_sources,
                 'bucket': None,
                 'scope': None,
             }
@@ -626,6 +937,8 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
                 lists['no_window'].append(rally_id)
                 continue
             buckets['scored'] += 1
+            rally_prov_scored[provenance] += 1
+            _accumulate_marks(marks_scored, entry)
             row['bucket'] = 'scored'
             row['window'] = window
             zones = gap_zones(entry)
@@ -645,14 +958,25 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
                 ignored = result['ignored'][f'{PRIMARY_TOLERANCE:.2f}']
                 method = 'log_align' if which == 'aligned' else 'count_order'
                 result['tokens'] = token_hits(entry, preds, method)
+                result['tokens_by_source'] = _token_hits_by_source(entry, preds, method)
                 scored['clean+gap'][which].append((events, preds, result, fps))
                 if kind == 'clean':
                     scored['clean'][which].append((events, preds, result, fps))
+                if independent_mode:
+                    counts_out = dict(result['counts'])
+                else:
+                    counts_out = {
+                        'correct': result['counts']['correct'],
+                        'wrong_team': result['counts']['wrong_team'],
+                        'unmatched_predictions': result['counts']['false_detection'],
+                        'missed': result['counts']['missed'],
+                        'by_source': _rally_by_source(result),
+                    }
                 row[which] = {
                     'predictions': len(preds) - len(ignored),
                     'pred_own': result['pred_own'],
                     'human_own': result['human_own'],
-                    **result['counts'],
+                    **counts_out,
                     'own_count_equal': result['own_count_equal'],
                     'order_alignment_correct': result['order_alignment_correct'],
                     'ignored': len(ignored),
@@ -660,12 +984,70 @@ def evaluate_touch_review(review_doc, replay, load_rally, offsets, match_file=No
                     'token_marked': result['tokens'][1],
                 }
                 events_out[which] += [
-                    _event_row(rally_id, set_index, rally_index, r) for r in result['rows']
+                    _event_row(rally_id, set_index, rally_index, r, independent=independent_mode)
+                    for r in result['rows']
                 ]
-    report['metrics'] = {which: _aggregate(scored['clean+gap'][which]) for which in PREDICTION_SETS}
-    report['metrics_clean'] = {
-        which: _aggregate(scored['clean'][which]) for which in PREDICTION_SETS
+    clean_scored = len(scored['clean']['all'])
+    report['provenance'] = {
+        'requested_mode': review_mode,
+        'mode': session_mode,
+        'schema_version': evidence['schema_version'],
+        'independent_eligible': independent_mode,
+        'rejections_recorded': False,
+        'evidence_note': evidence_note,
+        'rallies': {
+            'all_valid': rally_prov_all,
+            'scored': rally_prov_scored,
+        },
+        'marks': {
+            'all_valid': marks_all,
+            'scored': marks_scored,
+        },
     }
+    if independent_mode and buckets['scored'] > 0:
+        report['independent'] = {
+            'available': True,
+            'rallies': buckets['scored'],
+            'rallies_clean': clean_scored,
+            'reason': None,
+        }
+        report['metrics'] = {
+            which: _aggregate(scored['clean+gap'][which]) for which in PREDICTION_SETS
+        }
+        report['metrics_clean'] = {
+            which: _aggregate(scored['clean'][which]) for which in PREDICTION_SETS
+        }
+        report['diagnostic'] = None
+        report['diagnostic_clean'] = None
+    else:
+        if not independent_mode:
+            reason = (
+                'assisted review session; independent P/R/F1 withheld'
+                if session_mode == 'assisted'
+                else 'unverified review provenance; pass --review-mode unassisted only if '
+                'confirmed marked without prefill'
+            )
+        else:
+            reason = '0 independent scorable rallies matched detector output'
+        report['independent'] = {
+            'available': False,
+            'rallies': 0,
+            'rallies_clean': 0,
+            'reason': reason,
+        }
+        report['metrics'] = None
+        report['metrics_clean'] = None
+        if not independent_mode and buckets['scored'] > 0:
+            report['diagnostic'] = {
+                which: _aggregate_diagnostic(scored['clean+gap'][which])
+                for which in PREDICTION_SETS
+            }
+            report['diagnostic_clean'] = {
+                which: _aggregate_diagnostic(scored['clean'][which]) for which in PREDICTION_SETS
+            }
+        else:
+            report['diagnostic'] = None
+            report['diagnostic_clean'] = None
     report['events'] = events_out
     return report
 
@@ -734,6 +1116,7 @@ def run_touch_review(
     use_corrections=False,
     teams_dir=None,
     manifests_dir=None,
+    review_mode='auto',
 ):
     """Load the log, sidecar, manifest offsets and per-rally contacts, then score them.
 
@@ -742,8 +1125,10 @@ def run_touch_review(
             ``with_corrections``.
 
     Raises:
-        TouchReviewError: The sidecar is missing or unusable, the manifest is invalid, or no
-            rally could be scored.
+        ValueError: ``review_mode`` is unknown.
+        TouchReviewError: The sidecar is missing or unusable, the manifest is invalid,
+            ``review_mode='unassisted'`` contradicts prefill evidence, or no rally could be
+            scored.
     """
     log_path = match_log_path(dataset, match_file, teams_dir)
     try:
@@ -764,7 +1149,13 @@ def run_touch_review(
         )
 
     report = evaluate_touch_review(
-        review_doc, parse_log(log_text)['replay'], load_rally, offsets, match_file, dataset
+        review_doc,
+        parse_log(log_text)['replay'],
+        load_rally,
+        offsets,
+        match_file,
+        dataset,
+        review_mode=review_mode,
     )
     report['dataset'] = dataset
     report['review'] = str(review_path)
@@ -845,10 +1236,60 @@ def _format_summary(name, m):
     )
 
 
+def _format_diagnostic(name, d):
+    ignored = f' ({d["ignored_predictions"]} in gaps ignored)' if d['ignored_predictions'] else ''
+    lines = [
+        f'[{name}] {d["rallies"]} rallies, {d["human_events"]} reviewed marks, '
+        f'{d["predictions"]} predictions{ignored} '
+        f'(matched {d["matched_predictions"]}, unmatched {d["unmatched_predictions"]})'
+    ]
+    c = d['categories']
+    lines.append(
+        f'  categories @{_fmt(PRIMARY_TOLERANCE, 2)}s: correct {c["correct"]}, wrong team '
+        f'{c["wrong_team"]} (unknown {c["wrong_team_unknown"]}), unmatched predictions '
+        f'{c["unmatched_predictions"]}, missed {c["missed"]}'
+    )
+    for src in MARK_SOURCES:
+        s = d['by_source'][src]
+        dt_part = f', median |dt| {_fmt(s["median_abs_dt"])}s' if s['matched'] else ''
+        lines.append(
+            f'  source {src:<16}: {s["marks"]} marks (correct {s["correct"]}, '
+            f'wrong team {s["wrong_team"]}, missed {s["missed"]}{dt_part})'
+        )
+    tk = d['tokens']
+    method = 'log alignment' if name == 'aligned' else 'count order'
+    by_src = ', '.join(
+        f'{src} {tk["by_source"][src]["hit"]}/{tk["by_source"][src]["marked"]}'
+        for src in MARK_SOURCES
+    )
+    lines.append(
+        f'  own tokens ({method}): {tk["hit"]}/{tk["marked"]} within '
+        f'{_fmt(PRIMARY_TOLERANCE, 2)}s = {_fmt(tk["accuracy"])} ({by_src})'
+    )
+    return lines
+
+
+def _format_diagnostic_summary(name, d):
+    if not d['rallies']:
+        return f'  [{name}] 0 rallies'
+    tk = d['tokens']
+    return (
+        f'  [{name}] {d["rallies"]} rallies, {d["human_events"]} marks, '
+        f'{d["predictions"]} pred (matched {d["matched_predictions"]}, '
+        f'unmatched {d["unmatched_predictions"]}); own tokens {tk["hit"]}/{tk["marked"]}'
+    )
+
+
 def format_touch_review_report(report):
-    """Plain-text report: summary, one line per rally, then the skipped and partial lists."""
+    """Plain-text report: provenance, independent/diagnostic sections, per-rally and lists."""
     b = report['buckets']
+    prov = report['provenance']
+    indep = report['independent']
+    independent_mode = prov['mode'] == 'unassisted'
     source = 'corrections merged' if report.get('with_corrections') else 'raw model'
+    schema_label = f'v{prov["schema_version"]}' if prov['schema_version'] is not None else 'v?'
+    ma = prov['marks']['all_valid']
+    mt, sk = ma['total'], ma['skips']
     lines = [
         f'eval-touch-review {report.get("dataset") or ""} {report["match_file"]} ({source})',
         f'review: {report.get("review", "-")}',
@@ -856,15 +1297,44 @@ def format_touch_review_report(report):
         f'(scored {b["scored"]}, no detector output {b["no_detector_output"]}, contacts errors '
         f'{b["contacts_error"]}, no window {b["no_window"]}), complete with unscorable '
         f'skips {b["complete_with_skips"]}, partial {b["partial"]}',
+        f'provenance: {prov["mode"]} (requested {prov["requested_mode"]}, schema {schema_label}); '
+        f'{prov["evidence_note"]}',
+        f'marks (all valid): prefill {mt["prefill"]}, prefill_adjusted {mt["prefill_adjusted"]}, '
+        f'manual {mt["manual"]}; skips not_visible {sk["not_visible"]}, '
+        f'log_mismatch {sk["log_mismatch"]} (rejected proposals not recorded in sidecar)',
     ]
+    if b['scored']:
+        ms = prov['marks']['scored']['total']
+        rp = prov['rallies']['scored']
+        rp_text = ', '.join(f'{k} {rp[k]}' for k in RALLY_PROVENANCES if rp[k])
+        lines.append(
+            f'marks (scored): prefill {ms["prefill"]}, prefill_adjusted {ms["prefill_adjusted"]}, '
+            f'manual {ms["manual"]}'
+        )
+        lines.append(f'scored rallies by provenance: {rp_text}')
     if report['warnings']:
         lines.append(f'R15 warnings: {len(report["warnings"])} (see above)')
-    lines.append('scope clean+gap (gap rallies scored with "don\'t care" zones):')
-    for which in PREDICTION_SETS:
-        lines += _format_metrics(which, report['metrics'][which])
-    lines.append(f'scope clean only (rallies without skips, @{PRIMARY_TOLERANCE:.2f}s):')
-    for which in PREDICTION_SETS:
-        lines.append(_format_summary(which, report['metrics_clean'][which]))
+    if indep['available']:
+        lines.append('independent evaluation (explicitly unassisted rallies):')
+        lines.append('scope clean+gap (gap rallies scored with "don\'t care" zones):')
+        for which in PREDICTION_SETS:
+            lines += _format_metrics(which, report['metrics'][which])
+        lines.append(f'scope clean only (rallies without skips, @{PRIMARY_TOLERANCE:.2f}s):')
+        for which in PREDICTION_SETS:
+            lines.append(_format_summary(which, report['metrics_clean'][which]))
+    else:
+        lines.append(f'independent evaluation: not available ({indep["reason"]})')
+    if report.get('diagnostic') is not None:
+        lines.append(
+            f'{prov["mode"]} diagnostic comparison '
+            '(NOT independent detector P/R/F1; rejections not recorded):'
+        )
+        lines.append('scope clean+gap (gap rallies scored with "don\'t care" zones):')
+        for which in PREDICTION_SETS:
+            lines += _format_diagnostic(which, report['diagnostic'][which])
+        lines.append(f'scope clean only (rallies without skips, @{PRIMARY_TOLERANCE:.2f}s):')
+        for which in PREDICTION_SETS:
+            lines.append(_format_diagnostic_summary(which, report['diagnostic_clean'][which]))
     lines.append(
         f'per rally (@{_fmt(PRIMARY_TOLERANCE, 2)}s; {" | ".join(PREDICTION_SETS)}; '
         'tok = own tokens hit/marked):'
@@ -875,6 +1345,12 @@ def format_touch_review_report(report):
             f'{row["tokens"]} skip {row["own_skipped"]} extra {row["own_extra"]} '
             f'rival {row["rival"]}'
         )
+        if not independent_mode:
+            ms = row['mark_sources']
+            head += (
+                f' [{row["provenance"]} {ms["prefill"]}p/{ms["prefill_adjusted"]}a/'
+                f'{ms["manual"]}m]'
+            )
         if row['bucket'] != 'scored':
             lines.append(f'{head} | {row["bucket"]}')
             continue
@@ -882,9 +1358,13 @@ def format_touch_review_report(report):
         for which in PREDICTION_SETS:
             s = row[which]
             ignored = f' ign {s["ignored"]}' if s['ignored'] else ''
+            if independent_mode:
+                unmatched = f'fd {s["false_detection"]}'
+            else:
+                unmatched = f'unm {s["unmatched_predictions"]}'
             parts.append(
                 f'pred {s["predictions"]} (own {s["pred_own"]}) ok {s["correct"]} '
-                f'team {s["wrong_team"]} fd {s["false_detection"]}{ignored} miss {s["missed"]} '
+                f'team {s["wrong_team"]} {unmatched}{ignored} miss {s["missed"]} '
                 f'count {"=" if s["own_count_equal"] else "!="} '
                 f'order {"ok" if s["order_alignment_correct"] else "no"} '
                 f'tok {s["token_hit"]}/{s["token_marked"]}'

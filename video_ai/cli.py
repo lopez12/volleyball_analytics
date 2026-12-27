@@ -701,6 +701,7 @@ def cmd_eval_touch_review(args):
             work_dir=args.work_dir,
             use_corrections=args.with_corrections,
             manifests_dir=args.manifests_dir,
+            review_mode=args.review_mode,
         )
     except (TouchReviewError, ValueError) as exc:
         partial = getattr(exc, 'report', None)
@@ -1031,6 +1032,16 @@ def build_parser():
     p.add_argument('--review', help='default: teams/<dataset>/video/<match>.touch-review.json')
     p.add_argument('--work-dir', default=str(WORK_DIR))
     p.add_argument('--manifests-dir', default=str(MANIFESTS_DIR))
+    p.add_argument(
+        '--review-mode',
+        choices=('auto', 'unassisted', 'assisted'),
+        default='auto',
+        help=(
+            'auto (default): v2/prefill is assisted, v1 is unverified; '
+            'unassisted: confirm blind review (enables independent P/R/F1); '
+            'assisted: force diagnostic mode even with 0 prefill marks'
+        ),
+    )
     p.add_argument(
         '--with-corrections',
         action='store_true',
