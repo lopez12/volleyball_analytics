@@ -33,6 +33,39 @@ TOUCHES_SCHEMA_VERSION = 1
 TOUCHES_KIND = 'va-touch-times'
 TOUCHES_MAX_BYTES = 100 * 1024
 
+LANDINGS_SCHEMA_VERSION = 1
+LANDINGS_KIND = 'va-landings'
+LANDINGS_MAX_BYTES = 100 * 1024
+LANDING_KINDS = ('floor', 'net', 'not_visible', 'none')
+LANDING_FORBIDDEN_KEYS = ('zone', 'in_out', 'grade', 'outcome')
+LANDING_SET_TAIL_SLACK_S = 60.0
+LANDING_RALLY_PRE_SLACK_S = 10.0
+LANDING_RALLY_POST_SLACK_S = 15.0
+
+TOUCH_REVIEW_KIND = 'va-touch-review'
+TOUCH_REVIEW_SCHEMA_VERSION = 2
+TOUCH_REVIEW_SUPPORTED_SCHEMA_VERSIONS = (1, 2)
+TOUCH_REVIEW_SOURCES = ('human', 'prefill', 'prefill_adjusted')
+TOUCH_REVIEW_MAX_BYTES = 200 * 1024
+TOUCH_REVIEW_SKIPS = ('not_visible', 'log_mismatch')
+TOUCH_REVIEW_STATUSES = ('complete', 'partial')
+TOUCH_REVIEW_FORBIDDEN_KEYS = (
+    'jersey',
+    'team',
+    'action',
+    'grade',
+    'outcome',
+    'zone',
+    'source',
+    'contact_id',
+)
+TOUCH_REVIEW_SET_TAIL_SLACK_S = LANDING_SET_TAIL_SLACK_S
+TOUCH_REVIEW_RALLY_PRE_SLACK_S = LANDING_RALLY_PRE_SLACK_S
+TOUCH_REVIEW_RALLY_POST_SLACK_S = LANDING_RALLY_POST_SLACK_S
+
+TOUCH_PREFILL_KIND = 'va-touch-prefill'
+TOUCH_PREFILL_SCHEMA_VERSION = 1
+
 # Shared grade values and player-rating constants. Derived from the
 # 2026-11-11 analysis (#56) and frozen: never recomputed per dataset.
 # Per-action value of each grade for team and player ratings.
@@ -363,6 +396,948 @@ def _record_assists(tokens, players, team):
 
 def _is_finite_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_point2(value):
+    return (
+        isinstance(value, list)
+        and len(value) == 2
+        and all(_is_finite_number(coord) for coord in value)
+    )
+
+
+def landings_sidecar_path(txt_path):
+    """Return the optional ``video/<stem>.landings.json`` path for a match log."""
+    path = Path(txt_path)
+    return path.parent.parent / 'video' / f'{path.stem}.landings.json'
+
+
+def load_landings_sidecar(path):
+    """Load and minimally validate a ``.landings.json`` sidecar file.
+
+    Returns:
+        tuple[dict | None, list[str]]: ``(document, warnings)``. On failure,
+            ``document`` is ``None`` and ``warnings`` explains why.
+    """
+    try:
+        raw_bytes = Path(path).read_bytes()
+        data = json.loads(raw_bytes.decode('utf-8'))
+    except (OSError, ValueError) as exc:
+        return None, [f'could not read landings sidecar: {exc}']
+    if not isinstance(data, dict):
+        return None, ['landings sidecar must be a JSON object']
+    if type(data.get('schema_version')) is not int or data['schema_version'] != (
+        LANDINGS_SCHEMA_VERSION
+    ):
+        return None, [
+            f'unsupported landings sidecar schema_version {data.get("schema_version")!r} '
+            f'(expected {LANDINGS_SCHEMA_VERSION})'
+        ]
+    if data.get('kind') != LANDINGS_KIND:
+        return None, [
+            f'unexpected landings sidecar kind {data.get("kind")!r} (expected {LANDINGS_KIND!r})'
+        ]
+    if not isinstance(data.get('sets'), list):
+        return None, ['landings sidecar must contain a sets list']
+    warnings = []
+    if len(raw_bytes) > LANDINGS_MAX_BYTES:
+        warnings.append(
+            f'landings sidecar exceeds {LANDINGS_MAX_BYTES // 1024} KB size budget '
+            f'({len(raw_bytes)} bytes)'
+        )
+    return data, warnings
+
+
+def _find_landing_forbidden_keys(obj, path='$'):
+    found = []
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            subpath = f'{path}.{key}'
+            if key in LANDING_FORBIDDEN_KEYS:
+                found.append(subpath)
+            found.extend(_find_landing_forbidden_keys(value, subpath))
+    elif isinstance(obj, list):
+        for idx, value in enumerate(obj):
+            found.extend(_find_landing_forbidden_keys(value, f'{path}[{idx}]'))
+    return found
+
+
+def _check_landing_time(t_val, rally_source, max_ts, tag, warnings):
+    if not _is_finite_number(t_val) or t_val < 0:
+        warnings.append((f'rally {tag} landing time must be a finite number >= 0', tag))
+        return False
+    if max_ts is not None and t_val > max_ts + LANDING_SET_TAIL_SLACK_S:
+        warnings.append(
+            (f'rally {tag} landing time {t_val} exceeds set video range (max @t: {max_ts})', tag)
+        )
+        return False
+    times = rally_source.get('timestamps') or []
+    if (
+        len(times) == 1
+        and times[0].get('end') is not None
+        and _is_finite_number(times[0].get('start'))
+        and _is_finite_number(times[0].get('end'))
+    ):
+        start, end = float(times[0]['start']), float(times[0]['end'])
+        if t_val < start - LANDING_RALLY_PRE_SLACK_S or t_val > end + LANDING_RALLY_POST_SLACK_S:
+            warnings.append(
+                (f'rally {tag} landing time {t_val} is outside rally @t:{start}-{end} window', tag)
+            )
+            return False
+    return True
+
+
+def validate_landings_sidecar(replay, landings_doc, expected_match_file=None):
+    """Validate a ``.landings.json`` document against ``replay`` source sets (WARN only).
+
+    Checks rally indices against ``replay_set['source']['rallies']`` so pass-1
+    segmented logs whose sets are not yet replay-eligible still validate cleanly.
+
+    Returns:
+        tuple[dict[int, dict[int, dict]], list[tuple[str, str]]]:
+            ``(valid_by_set_and_rally, warnings)`` where each warning is
+            ``(message, token)``.
+    """
+    warnings = []
+    valid = {}
+    if not isinstance(landings_doc, dict):
+        return valid, [('landings sidecar must be a JSON object', '')]
+    if type(landings_doc.get('schema_version')) is not int or (
+        landings_doc['schema_version'] != LANDINGS_SCHEMA_VERSION
+    ):
+        return valid, [
+            (
+                f'unsupported landings sidecar schema_version '
+                f'{landings_doc.get("schema_version")!r} (expected {LANDINGS_SCHEMA_VERSION})',
+                '',
+            )
+        ]
+    if landings_doc.get('kind') != LANDINGS_KIND:
+        return valid, [
+            (
+                f'unexpected landings sidecar kind {landings_doc.get("kind")!r} '
+                f'(expected {LANDINGS_KIND!r})',
+                '',
+            )
+        ]
+    dataset = landings_doc.get('dataset')
+    if dataset is not None and (not isinstance(dataset, str) or not dataset.strip()):
+        warnings.append(('landings sidecar dataset must be a non-empty string', ''))
+    match_file = landings_doc.get('match_file')
+    if not isinstance(match_file, str) or not match_file.strip():
+        warnings.append(('landings sidecar match_file must be a non-empty string', ''))
+    elif expected_match_file is not None and match_file != expected_match_file:
+        warnings.append(
+            (
+                f'landings sidecar match_file {match_file!r} does not match '
+                f'log stem {expected_match_file!r}',
+                match_file,
+            )
+        )
+    sets = landings_doc.get('sets')
+    if not isinstance(sets, list):
+        return valid, warnings + [('landings sidecar must contain a sets list', '')]
+
+    replay_by_num = {s['number']: s for s in replay.get('sets', ())}
+    seen_sets = set()
+    for set_entry in sets:
+        if not isinstance(set_entry, dict):
+            warnings.append(('landings set entry must be an object', ''))
+            continue
+        set_index = set_entry.get('set_index')
+        if type(set_index) is not int or set_index < 1:
+            warnings.append((f'invalid set_index {set_index!r} in landings sidecar', ''))
+            continue
+        if set_index in seen_sets:
+            warnings.append(
+                (f'duplicate set_index {set_index} in landings sidecar', f's{set_index}')
+            )
+            continue
+        seen_sets.add(set_index)
+
+        replay_set = replay_by_num.get(set_index)
+        if replay_set is None:
+            warnings.append((f'set {set_index} not found in match log', f's{set_index}'))
+            continue
+
+        image_size = set_entry.get('image_size')
+        valid_image_size = None
+        if image_size is not None:
+            if _is_point2(image_size) and image_size[0] > 0 and image_size[1] > 0:
+                valid_image_size = (float(image_size[0]), float(image_size[1]))
+            else:
+                warnings.append(
+                    (f'set {set_index} has invalid image_size {image_size!r}', f's{set_index}')
+                )
+
+        cal_sha = set_entry.get('calibration_sha256')
+        if cal_sha is not None and (not isinstance(cal_sha, str) or not cal_sha.strip()):
+            warnings.append((f'set {set_index} has invalid calibration_sha256', f's{set_index}'))
+
+        landings = set_entry.get('landings')
+        if not isinstance(landings, list):
+            warnings.append((f'set {set_index} landings must be a list', f's{set_index}'))
+            continue
+
+        source_rallies = (replay_set.get('source') or {}).get('rallies') or []
+        ts_ends = []
+        for sr in source_rallies:
+            for ts in sr.get('timestamps') or []:
+                end_v = ts.get('end') if ts.get('end') is not None else ts.get('start')
+                if _is_finite_number(end_v) and end_v >= 0:
+                    ts_ends.append(float(end_v))
+        max_ts = max(ts_ends) if ts_ends else None
+
+        seen_rallies = set()
+        valid_set = {}
+        for entry in landings:
+            if not isinstance(entry, dict):
+                warnings.append(('landings rally entry must be an object', f's{set_index}'))
+                continue
+            rally_index = entry.get('rally_index')
+            if type(rally_index) is not int or rally_index < 1:
+                warnings.append(
+                    (
+                        f'invalid rally_index {rally_index!r} in set {set_index}',
+                        f's{set_index}',
+                    )
+                )
+                continue
+            tag = f's{set_index}-r{rally_index}'
+            if rally_index in seen_rallies:
+                warnings.append((f'duplicate rally_index {rally_index} in set {set_index}', tag))
+                continue
+            seen_rallies.add(rally_index)
+            if rally_index > len(source_rallies):
+                warnings.append((f'rally {tag} not found in match log', tag))
+                continue
+            rally_source = source_rallies[rally_index - 1]
+
+            forbidden = _find_landing_forbidden_keys(entry, f'${tag}')
+            if forbidden:
+                warnings.append(
+                    (f'rally {tag} contains forbidden field(s): {", ".join(forbidden)}', tag)
+                )
+
+            kind = entry.get('kind')
+            if kind not in LANDING_KINDS:
+                warnings.append((f'rally {tag} has invalid landing kind {kind!r}', tag))
+                continue
+
+            entry_ok = True
+            t_val = entry.get('t')
+            image_px = entry.get('image_px')
+            court_xy = entry.get('court_xy_m')
+
+            if kind == 'floor':
+                if t_val is None:
+                    warnings.append((f'rally {tag} floor landing requires t', tag))
+                    entry_ok = False
+                elif not _check_landing_time(t_val, rally_source, max_ts, tag, warnings):
+                    entry_ok = False
+                if not _is_point2(image_px):
+                    warnings.append((f'rally {tag} floor landing requires image_px [u, v]', tag))
+                    entry_ok = False
+                else:
+                    u, v = float(image_px[0]), float(image_px[1])
+                    if valid_image_size is not None:
+                        w, h = valid_image_size
+                        if not (0.0 <= u <= w and 0.0 <= v <= h):
+                            warnings.append(
+                                (f'rally {tag} image_px {image_px!r} outside image_size', tag)
+                            )
+                            entry_ok = False
+                    else:
+                        if u < 0.0 or v < 0.0:
+                            warnings.append(
+                                (f'rally {tag} image_px {image_px!r} has negative coordinate', tag)
+                            )
+                            entry_ok = False
+                        warnings.append((f'rally {tag} image_size missing for floor landing', tag))
+                if court_xy is not None and not _is_point2(court_xy):
+                    warnings.append((f'rally {tag} court_xy_m must be [x, y] or null', tag))
+                    entry_ok = False
+            else:
+                if image_px is not None:
+                    warnings.append((f'rally {tag} {kind!r} landing must have image_px: null', tag))
+                    entry_ok = False
+                if court_xy is not None:
+                    warnings.append(
+                        (f'rally {tag} {kind!r} landing must have court_xy_m: null', tag)
+                    )
+                    entry_ok = False
+                if t_val is not None and not _check_landing_time(
+                    t_val, rally_source, max_ts, tag, warnings
+                ):
+                    entry_ok = False
+
+            suggestion = entry.get('suggestion')
+            if suggestion is not None:
+                if not isinstance(suggestion, dict):
+                    warnings.append((f'rally {tag} suggestion must be an object or null', tag))
+                else:
+                    sug_t = suggestion.get('t')
+                    if not _is_finite_number(sug_t) or sug_t < 0:
+                        warnings.append(
+                            (f'rally {tag} suggestion.t must be a finite number >= 0', tag)
+                        )
+                    sug_px = suggestion.get('image_px')
+                    if sug_px is not None and not _is_point2(sug_px):
+                        warnings.append(
+                            (f'rally {tag} suggestion.image_px must be [u, v] or null', tag)
+                        )
+                    sug_xy = suggestion.get('court_xy_m')
+                    if sug_xy is not None and not _is_point2(sug_xy):
+                        warnings.append(
+                            (f'rally {tag} suggestion.court_xy_m must be [x, y] or null', tag)
+                        )
+
+            accepted = entry.get('accepted', False)
+            if not isinstance(accepted, bool):
+                warnings.append((f'rally {tag} accepted must be a boolean', tag))
+            elif accepted:
+                if suggestion is None:
+                    warnings.append((f'rally {tag} accepted is true without a suggestion', tag))
+                if kind != 'floor':
+                    warnings.append(
+                        (f'rally {tag} accepted is true for non-floor kind {kind!r}', tag)
+                    )
+                elif isinstance(suggestion, dict):
+                    sug_t = suggestion.get('t')
+                    if (
+                        _is_finite_number(t_val)
+                        and _is_finite_number(sug_t)
+                        and abs(float(t_val) - float(sug_t)) > 0.002
+                    ):
+                        warnings.append(
+                            (f'rally {tag} accepted is true but t differs from suggestion', tag)
+                        )
+                    sug_px = suggestion.get('image_px')
+                    if _is_point2(image_px) and _is_point2(sug_px):
+                        if (
+                            abs(float(image_px[0]) - float(sug_px[0])) > 0.2
+                            or abs(float(image_px[1]) - float(sug_px[1])) > 0.2
+                        ):
+                            warnings.append(
+                                (
+                                    f'rally {tag} accepted is true but image_px differs '
+                                    'from suggestion',
+                                    tag,
+                                )
+                            )
+
+            note = entry.get('note')
+            if note is not None and not isinstance(note, str):
+                warnings.append((f'rally {tag} note must be a string or null', tag))
+
+            if entry_ok:
+                valid_set[rally_index] = entry
+        if valid_set:
+            valid[set_index] = valid_set
+    return valid, warnings
+
+
+def touch_review_sidecar_path(txt_path):
+    """Return the optional ``video/<stem>.touch-review.json`` path for a match log."""
+    path = Path(txt_path)
+    return path.parent.parent / 'video' / f'{path.stem}.touch-review.json'
+
+
+def _check_prefill_keys(obj, expected, path, errors):
+    """Append missing and unsupported object keys for a touch-prefill document."""
+    for key in sorted(expected - obj.keys(), key=str):
+        errors.append(f'{path} is missing required key {key!r}')
+    for key in sorted(obj.keys() - expected, key=str):
+        errors.append(f'{path} has unsupported key {key!r}')
+
+
+def _check_prefill_time(value, path, errors):
+    """Check a touch-prefill timestamp on the log's ``@t:`` time base."""
+    if not _is_finite_number(value) or value < 0:
+        errors.append(f'{path} must be a finite number >= 0')
+
+
+def _check_prefill_contact_id(value, path, errors):
+    """Check the integer identity of a contact in a touch-prefill document."""
+    if type(value) is not int:
+        errors.append(f'{path} must be an integer')
+
+
+def _check_prefill_confidence(value, path, errors):
+    """Check a model confidence in the inclusive range [0, 1]."""
+    if not _is_finite_number(value) or not 0 <= value <= 1:
+        errors.append(f'{path} must be a finite number in [0, 1]')
+
+
+def validate_touch_prefill_document(doc):
+    """Validate the shape of a private ``va-touch-prefill`` v1 document.
+
+    The validator is independent of files, logs, and video, so producers can validate
+    a document before writing it and consumers can validate parsed JSON before import.
+    All ``t`` values are on the log's ``@t:`` / YouTube time base. ``t_offset_s`` is
+    copied as metadata and may be negative; it maps log time to local video time.
+
+    Args:
+        doc (object): Parsed JSON value.
+
+    Returns:
+        list[str]: Validation errors; an empty list means the document is valid.
+    """
+    errors = []
+    if not isinstance(doc, dict):
+        return ['touch prefill must be a JSON object']
+
+    document_keys = {'kind', 'schema_version', 'dataset', 'match_file', 'generator', 'sets'}
+    _check_prefill_keys(doc, document_keys, '$', errors)
+    if doc.get('kind') != TOUCH_PREFILL_KIND:
+        errors.append(f'$.kind must be {TOUCH_PREFILL_KIND!r}')
+    if type(doc.get('schema_version')) is not int or (
+        doc['schema_version'] != TOUCH_PREFILL_SCHEMA_VERSION
+    ):
+        errors.append(f'$.schema_version must be {TOUCH_PREFILL_SCHEMA_VERSION}')
+    for key in ('dataset', 'match_file'):
+        value = doc.get(key)
+        if not isinstance(value, str) or not value.strip():
+            errors.append(f'$.{key} must be a non-empty string')
+
+    generator = doc.get('generator')
+    if not isinstance(generator, dict):
+        errors.append('$.generator must be an object')
+    else:
+        generator_keys = {'aligner', 'aligner_version', 'config_sha'}
+        _check_prefill_keys(generator, generator_keys, '$.generator', errors)
+        for key in ('aligner', 'aligner_version'):
+            value = generator.get(key)
+            if not isinstance(value, str) or not value.strip():
+                errors.append(f'$.generator.{key} must be a non-empty string')
+        config_sha = generator.get('config_sha')
+        if config_sha is not None and (not isinstance(config_sha, str) or not config_sha.strip()):
+            errors.append('$.generator.config_sha must be a non-empty string or null')
+
+    sets = doc.get('sets')
+    if not isinstance(sets, list):
+        errors.append('$.sets must be a list')
+        return errors
+
+    previous_set_index = 0
+    for set_pos, set_entry in enumerate(sets):
+        set_path = f'$.sets[{set_pos}]'
+        if not isinstance(set_entry, dict):
+            errors.append(f'{set_path} must be an object')
+            continue
+        _check_prefill_keys(set_entry, {'set_index', 't_offset_s', 'rallies'}, set_path, errors)
+        set_index = set_entry.get('set_index')
+        if type(set_index) is not int or set_index < 1:
+            errors.append(f'{set_path}.set_index must be an integer >= 1')
+        elif set_index <= previous_set_index:
+            errors.append(f'{set_path}.set_index must be unique and in ascending order')
+        else:
+            previous_set_index = set_index
+
+        if not _is_finite_number(set_entry.get('t_offset_s')):
+            errors.append(f'{set_path}.t_offset_s must be a finite number')
+
+        rallies = set_entry.get('rallies')
+        if not isinstance(rallies, list):
+            errors.append(f'{set_path}.rallies must be a list')
+            continue
+        previous_rally_index = 0
+        for rally_pos, rally in enumerate(rallies):
+            rally_path = f'{set_path}.rallies[{rally_pos}]'
+            if not isinstance(rally, dict):
+                errors.append(f'{rally_path} must be an object')
+                continue
+            _check_prefill_keys(
+                rally, {'rally_index', 'tokens', 'own', 'rival', 'unassigned'}, rally_path, errors
+            )
+            rally_index = rally.get('rally_index')
+            if type(rally_index) is not int or rally_index < 1:
+                errors.append(f'{rally_path}.rally_index must be an integer >= 1')
+            elif rally_index <= previous_rally_index:
+                errors.append(f'{rally_path}.rally_index must be unique and in ascending order')
+            else:
+                previous_rally_index = rally_index
+
+            tokens = rally.get('tokens')
+            if not isinstance(tokens, list) or not all(isinstance(token, str) for token in tokens):
+                errors.append(f'{rally_path}.tokens must be a list of strings')
+                continue
+            own = rally.get('own')
+            if not isinstance(own, list):
+                errors.append(f'{rally_path}.own must be a list')
+            else:
+                if len(own) != len(tokens):
+                    errors.append(
+                        f'{rally_path}.own length must equal tokens length '
+                        f'({len(own)} != {len(tokens)})'
+                    )
+                for own_pos, mark in enumerate(own):
+                    if mark is None:
+                        continue
+                    mark_path = f'{rally_path}.own[{own_pos}]'
+                    if not isinstance(mark, dict):
+                        errors.append(f'{mark_path} must be an object or null')
+                        continue
+                    _check_prefill_keys(mark, {'t', 'contact_id', 'confidence'}, mark_path, errors)
+                    _check_prefill_time(mark.get('t'), f'{mark_path}.t', errors)
+                    _check_prefill_contact_id(
+                        mark.get('contact_id'), f'{mark_path}.contact_id', errors
+                    )
+                    _check_prefill_confidence(
+                        mark.get('confidence'), f'{mark_path}.confidence', errors
+                    )
+
+            for field, expected_keys, has_confidence in (
+                ('rival', {'t', 'contact_id', 'confidence'}, True),
+                ('unassigned', {'t', 'contact_id'}, False),
+            ):
+                marks = rally.get(field)
+                if not isinstance(marks, list):
+                    errors.append(f'{rally_path}.{field} must be a list')
+                    continue
+                for mark_pos, mark in enumerate(marks):
+                    mark_path = f'{rally_path}.{field}[{mark_pos}]'
+                    if not isinstance(mark, dict):
+                        errors.append(f'{mark_path} must be an object')
+                        continue
+                    _check_prefill_keys(mark, expected_keys, mark_path, errors)
+                    _check_prefill_time(mark.get('t'), f'{mark_path}.t', errors)
+                    _check_prefill_contact_id(
+                        mark.get('contact_id'), f'{mark_path}.contact_id', errors
+                    )
+                    if has_confidence:
+                        _check_prefill_confidence(
+                            mark.get('confidence'), f'{mark_path}.confidence', errors
+                        )
+    return errors
+
+
+def load_touch_review_sidecar(path):
+    """Load and minimally validate a ``.touch-review.json`` sidecar file.
+
+    Args:
+        path (str | Path): Sidecar file path.
+
+    Returns:
+        tuple[dict | None, list[str]]: ``(document, warnings)``. On failure,
+            ``document`` is ``None`` and ``warnings`` explains why. A file over
+            the size budget is still returned, with a warning.
+    """
+    try:
+        raw_bytes = Path(path).read_bytes()
+        data = json.loads(raw_bytes.decode('utf-8'))
+    except (OSError, ValueError) as exc:
+        return None, [f'could not read touch review sidecar: {exc}']
+    if not isinstance(data, dict):
+        return None, ['touch review sidecar must be a JSON object']
+    if type(data.get('schema_version')) is not int or data['schema_version'] not in (
+        TOUCH_REVIEW_SUPPORTED_SCHEMA_VERSIONS
+    ):
+        return None, [
+            f'unsupported touch review sidecar schema_version {data.get("schema_version")!r} '
+            f'(expected one of {TOUCH_REVIEW_SUPPORTED_SCHEMA_VERSIONS})'
+        ]
+    if data.get('kind') != TOUCH_REVIEW_KIND:
+        return None, [
+            f'unexpected touch review sidecar kind {data.get("kind")!r} '
+            f'(expected {TOUCH_REVIEW_KIND!r})'
+        ]
+    if not isinstance(data.get('sets'), list):
+        return None, ['touch review sidecar must contain a sets list']
+    warnings = []
+    if len(raw_bytes) > TOUCH_REVIEW_MAX_BYTES:
+        warnings.append(
+            f'touch review sidecar exceeds {TOUCH_REVIEW_MAX_BYTES // 1024} KB size budget '
+            f'({len(raw_bytes)} bytes)'
+        )
+    return data, warnings
+
+
+def _find_touch_review_forbidden_keys(obj, path='$', skip=(), allow_keys=()):
+    """Return JSON paths of ``TOUCH_REVIEW_FORBIDDEN_KEYS`` found in ``obj``.
+
+    Keys listed in ``skip`` are not descended into. ``allow_keys`` suppresses a key
+    only at this level while still scanning its value for forbidden nested fields.
+    """
+    found = []
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key in skip:
+                continue
+            subpath = f'{path}.{key}'
+            if key in TOUCH_REVIEW_FORBIDDEN_KEYS and key not in allow_keys:
+                found.append(subpath)
+            found.extend(_find_touch_review_forbidden_keys(value, subpath))
+    elif isinstance(obj, list):
+        for idx, value in enumerate(obj):
+            found.extend(_find_touch_review_forbidden_keys(value, f'{path}[{idx}]'))
+    return found
+
+
+def _check_touch_review_mark_metadata(mark, field, idx, tag, warnings):
+    """Warn on unsupported v2 source metadata without affecting mark validity."""
+    label = f'{field}[{idx}]'
+    source = mark.get('source', 'human')
+    if source not in TOUCH_REVIEW_SOURCES:
+        warnings.append((f'rally {tag} {label} has unknown source {source!r}', tag))
+    if source == 'human':
+        if 'contact_id' in mark:
+            warnings.append((f'rally {tag} {label} human mark cannot have contact_id', tag))
+        return
+    if 'contact_id' not in mark:
+        if source in ('prefill', 'prefill_adjusted'):
+            warnings.append((f'rally {tag} {label} source {source!r} requires contact_id', tag))
+    elif type(mark['contact_id']) is not int:
+        warnings.append((f'rally {tag} {label} contact_id must be an integer', tag))
+
+
+def _check_touch_review_time(t_val, rally_source, max_ts, tag, label, warnings):
+    """Check one touch-review time against the set range and the rally ``@t:`` window.
+
+    Every ``t`` in a touch-review sidecar is on the log's ``@t:`` / YouTube time
+    base, so it is compared directly with ``@t:start-end``. The set's
+    ``t_offset_s`` only maps those times onto a local video file
+    (``t_local = t_youtube + t_offset_s``); it is never applied here.
+    """
+    if not _is_finite_number(t_val) or t_val < 0:
+        warnings.append((f'rally {tag} {label} time must be a finite number >= 0', tag))
+        return False
+    times = rally_source.get('timestamps') or []
+    if (
+        len(times) == 1
+        and times[0].get('end') is not None
+        and _is_finite_number(times[0].get('start'))
+        and _is_finite_number(times[0].get('end'))
+    ):
+        start, end = float(times[0]['start']), float(times[0]['end'])
+        if (
+            t_val < start - TOUCH_REVIEW_RALLY_PRE_SLACK_S
+            or t_val > end + TOUCH_REVIEW_RALLY_POST_SLACK_S
+        ):
+            warnings.append(
+                (
+                    f'rally {tag} {label} time {t_val} is outside rally @t:{start}-{end} window',
+                    tag,
+                )
+            )
+            return False
+    elif max_ts is not None and t_val > max_ts + TOUCH_REVIEW_SET_TAIL_SLACK_S:
+        warnings.append(
+            (f'rally {tag} {label} time {t_val} exceeds set video range (max @t: {max_ts})', tag)
+        )
+        return False
+    return True
+
+
+def _check_touch_review_marks(marks, field, rally_source, max_ts, tag, warnings, schema_version):
+    """Validate an ``own_extra`` / ``rival`` list of ``{"t": <num>}`` marks (sorted).
+
+    A ``skip`` key is meaningless on these marks: it only warns (the rally is kept
+    when its time is valid).
+    """
+    if not isinstance(marks, list):
+        warnings.append((f'rally {tag} {field} must be a list', tag))
+        return False
+    ok = True
+    previous = None
+    for idx, mark in enumerate(marks):
+        label = f'{field}[{idx}]'
+        if not isinstance(mark, dict):
+            warnings.append((f'rally {tag} {label} must be an object', tag))
+            ok = False
+            continue
+        if schema_version == 2:
+            _check_touch_review_mark_metadata(mark, field, idx, tag, warnings)
+        if 'skip' in mark:
+            warnings.append(
+                (f'rally {tag} {label} has unexpected skip (only own marks can skip)', tag)
+            )
+        t_val = mark.get('t')
+        if not _check_touch_review_time(t_val, rally_source, max_ts, tag, label, warnings):
+            ok = False
+            continue
+        if previous is not None and t_val < previous[1]:
+            warnings.append(
+                (
+                    f'rally {tag} {field} times must be sorted non-decreasing '
+                    f'({label}={t_val} < {field}[{previous[0]}]={previous[1]})',
+                    tag,
+                )
+            )
+            ok = False
+        previous = (idx, t_val)
+    return ok
+
+
+def _check_touch_review_own(
+    entry, tokens, status, rally_source, max_ts, tag, warnings, schema_version
+):
+    """Validate the positional ``own`` list against the rally's token snapshot."""
+    own = entry.get('own')
+    if not isinstance(own, list):
+        warnings.append((f'rally {tag} own must be a list', tag))
+        return False
+    if len(own) != len(tokens):
+        warnings.append(
+            (
+                f'rally {tag} own has {len(own)} entries but the rally has {len(tokens)} token(s)',
+                tag,
+            )
+        )
+        return False
+    ok = True
+    previous = None
+    for idx, mark in enumerate(own):
+        label = f'own[{idx}]'
+        if not isinstance(mark, dict):
+            warnings.append((f'rally {tag} {label} must be an object', tag))
+            ok = False
+            continue
+        if schema_version == 2:
+            _check_touch_review_mark_metadata(mark, 'own', idx, tag, warnings)
+        if 't' not in mark:
+            # Pending and skip marks must still carry an explicit "t": null.
+            warnings.append((f'rally {tag} {label} is missing the t key', tag))
+            ok = False
+            continue
+        t_val = mark['t']
+        skip = mark.get('skip')
+        if t_val is None:
+            if skip is None:
+                if status != 'partial':
+                    warnings.append(
+                        (f'rally {tag} {label} is pending but status is {status!r}', tag)
+                    )
+                    ok = False
+            elif skip not in TOUCH_REVIEW_SKIPS:
+                warnings.append((f'rally {tag} {label} has invalid skip {skip!r}', tag))
+                ok = False
+            continue
+        if skip is not None:
+            warnings.append((f'rally {tag} {label} cannot have both t and skip', tag))
+            ok = False
+        if not _check_touch_review_time(t_val, rally_source, max_ts, tag, label, warnings):
+            ok = False
+            continue
+        if previous is not None and t_val < previous[1]:
+            warnings.append(
+                (
+                    f'rally {tag} own times must be non-decreasing in token order '
+                    f'({label}={t_val} < own[{previous[0]}]={previous[1]})',
+                    tag,
+                )
+            )
+            ok = False
+        previous = (idx, t_val)
+    return ok
+
+
+def validate_touch_review_sidecar(replay, doc, expected_match_file=None):
+    """Validate a ``.touch-review.json`` document against ``replay`` source sets (WARN only).
+
+    Rally indices are checked against ``replay_set['source']['rallies']``, so pass-1
+    and replay-ineligible sets validate too. A rally with a time, own-length,
+    ordering, stale-token or status/pending problem is excluded from ``valid``; a
+    forbidden key or a bad ``note`` only warns. Structurally valid ``partial``
+    rallies stay in ``valid`` so a review can be resumed; scorers such as
+    ``eval-touch-review`` use only ``complete`` rallies.
+
+    Time base: every ``t`` (``own``, ``own_extra``, ``rival``) is on the log's
+    ``@t:`` / YouTube time base. A set's ``t_offset_s`` maps it onto a local
+    video file as ``t_local = t_youtube + t_offset_s`` (negative offsets allowed).
+
+    Forbidden-field paths use ``$`` for the document, ``$.sN`` for a set and
+    ``$.sN.rM`` for a rally.
+
+    Args:
+        replay (dict): ``parse_log(text)['replay']``.
+        doc (dict): Parsed ``va-touch-review`` document.
+        expected_match_file (str | None): Log stem the sidecar must name.
+
+    Returns:
+        tuple[dict[int, dict[int, dict]], list[tuple[str, str]]]:
+            ``(valid_by_set_and_rally, warnings)`` where each warning is
+            ``(message, token)`` with token ``''``, ``sN`` or ``sN-rM``.
+    """
+    warnings = []
+    valid = {}
+    if not isinstance(doc, dict):
+        return valid, [('touch review sidecar must be a JSON object', '')]
+    schema_version = doc.get('schema_version')
+    if type(schema_version) is not int or (
+        schema_version not in TOUCH_REVIEW_SUPPORTED_SCHEMA_VERSIONS
+    ):
+        return valid, [
+            (
+                f'unsupported touch review sidecar schema_version '
+                f'{schema_version!r} (expected one of '
+                f'{TOUCH_REVIEW_SUPPORTED_SCHEMA_VERSIONS})',
+                '',
+            )
+        ]
+    if doc.get('kind') != TOUCH_REVIEW_KIND:
+        return valid, [
+            (
+                f'unexpected touch review sidecar kind {doc.get("kind")!r} '
+                f'(expected {TOUCH_REVIEW_KIND!r})',
+                '',
+            )
+        ]
+    dataset = doc.get('dataset')
+    if dataset is not None and (not isinstance(dataset, str) or not dataset.strip()):
+        warnings.append(('touch review sidecar dataset must be a non-empty string', ''))
+    match_file = doc.get('match_file')
+    if not isinstance(match_file, str) or not match_file.strip():
+        warnings.append(('touch review sidecar match_file must be a non-empty string', ''))
+    elif expected_match_file is not None and match_file != expected_match_file:
+        warnings.append(
+            (
+                f'touch review sidecar match_file {match_file!r} does not match '
+                f'log stem {expected_match_file!r}',
+                match_file,
+            )
+        )
+    forbidden = _find_touch_review_forbidden_keys(doc, '$', skip=('sets',))
+    if forbidden:
+        warnings.append(
+            (f'touch review sidecar contains forbidden field(s): {", ".join(forbidden)}', '')
+        )
+    sets = doc.get('sets')
+    if not isinstance(sets, list):
+        return valid, warnings + [('touch review sidecar must contain a sets list', '')]
+
+    replay_by_num = {s['number']: s for s in replay.get('sets', ())}
+    seen_sets = set()
+    for set_entry in sets:
+        if not isinstance(set_entry, dict):
+            warnings.append(('touch review set entry must be an object', ''))
+            continue
+        set_index = set_entry.get('set_index')
+        if type(set_index) is not int or set_index < 1:
+            warnings.append((f'invalid set_index {set_index!r} in touch review sidecar', ''))
+            continue
+        set_tag = f's{set_index}'
+        if set_index in seen_sets:
+            warnings.append((f'duplicate set_index {set_index} in touch review sidecar', set_tag))
+            continue
+        seen_sets.add(set_index)
+
+        replay_set = replay_by_num.get(set_index)
+        if replay_set is None:
+            warnings.append((f'set {set_index} not found in match log', set_tag))
+            continue
+
+        forbidden = _find_touch_review_forbidden_keys(set_entry, f'$.s{set_index}', ('rallies',))
+        if forbidden:
+            warnings.append(
+                (f'set {set_index} contains forbidden field(s): {", ".join(forbidden)}', set_tag)
+            )
+
+        fps = set_entry.get('fps')
+        if fps is not None and (not _is_finite_number(fps) or fps <= 0):
+            warnings.append((f'set {set_index} fps must be a number > 0 or null', set_tag))
+
+        if not _is_finite_number(set_entry.get('t_offset_s')):
+            warnings.append((f'set {set_index} t_offset_s must be a finite number', set_tag))
+            continue
+
+        rallies = set_entry.get('rallies')
+        if not isinstance(rallies, list):
+            warnings.append((f'set {set_index} rallies must be a list', set_tag))
+            continue
+
+        source_rallies = (replay_set.get('source') or {}).get('rallies') or []
+        ts_ends = []
+        for sr in source_rallies:
+            for ts in sr.get('timestamps') or []:
+                end_v = ts.get('end') if ts.get('end') is not None else ts.get('start')
+                if _is_finite_number(end_v) and end_v >= 0:
+                    ts_ends.append(float(end_v))
+        max_ts = max(ts_ends) if ts_ends else None
+
+        seen_rallies = set()
+        valid_set = {}
+        for entry in rallies:
+            if not isinstance(entry, dict):
+                warnings.append(('touch review rally entry must be an object', set_tag))
+                continue
+            rally_index = entry.get('rally_index')
+            if type(rally_index) is not int or rally_index < 1:
+                warnings.append(
+                    (f'invalid rally_index {rally_index!r} in set {set_index}', set_tag)
+                )
+                continue
+            tag = f's{set_index}-r{rally_index}'
+            if rally_index in seen_rallies:
+                warnings.append((f'duplicate rally_index {rally_index} in set {set_index}', tag))
+                continue
+            seen_rallies.add(rally_index)
+            if rally_index > len(source_rallies):
+                warnings.append((f'rally {tag} not found in match log', tag))
+                continue
+            rally_source = source_rallies[rally_index - 1]
+
+            rally_skip = ('own', 'own_extra', 'rival') if schema_version == 2 else ()
+            forbidden = _find_touch_review_forbidden_keys(
+                entry, f'$.s{set_index}.r{rally_index}', skip=rally_skip
+            )
+            if schema_version == 2:
+                for field in ('own', 'own_extra', 'rival'):
+                    marks = entry.get(field)
+                    field_path = f'$.s{set_index}.r{rally_index}.{field}'
+                    if isinstance(marks, list):
+                        for idx, mark in enumerate(marks):
+                            forbidden.extend(
+                                _find_touch_review_forbidden_keys(
+                                    mark,
+                                    f'{field_path}[{idx}]',
+                                    allow_keys=('source', 'contact_id'),
+                                )
+                            )
+                    else:
+                        forbidden.extend(_find_touch_review_forbidden_keys(marks, field_path))
+            if forbidden:
+                warnings.append(
+                    (f'rally {tag} contains forbidden field(s): {", ".join(forbidden)}', tag)
+                )
+
+            note = entry.get('note')
+            if note is not None and not isinstance(note, str):
+                warnings.append((f'rally {tag} note must be a string or null', tag))
+
+            tokens = entry.get('tokens')
+            if not isinstance(tokens, list) or not all(isinstance(t, str) for t in tokens):
+                warnings.append((f'rally {tag} tokens must be a list of strings', tag))
+                continue
+            if tokens != list(rally_source.get('tokens') or []):
+                warnings.append((f'rally {tag} is stale: tokens differ from the match log', tag))
+                continue
+
+            status = entry.get('status')
+            if status not in TOUCH_REVIEW_STATUSES:
+                warnings.append((f'rally {tag} has invalid status {status!r}', tag))
+                continue
+
+            entry_ok = _check_touch_review_own(
+                entry, tokens, status, rally_source, max_ts, tag, warnings, schema_version
+            )
+            for field in ('own_extra', 'rival'):
+                if not _check_touch_review_marks(
+                    entry.get(field),
+                    field,
+                    rally_source,
+                    max_ts,
+                    tag,
+                    warnings,
+                    schema_version,
+                ):
+                    entry_ok = False
+
+            if entry_ok:
+                valid_set[rally_index] = entry
+        if valid_set:
+            valid[set_index] = valid_set
+    return valid, warnings
 
 
 def touches_sidecar_path(txt_path):
