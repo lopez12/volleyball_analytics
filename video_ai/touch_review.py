@@ -114,29 +114,44 @@ def _mark_source(mark):
     return 'manual'
 
 
+def _has_human_corrections(contacts_doc):
+    """True when a contacts document carries human corrections or added/edited contacts."""
+    if contacts_doc.get('corrections_applied') or contacts_doc.get('deleted_contacts'):
+        return True
+    return any(
+        isinstance(c, dict) and c.get('source') == 'human'
+        for c in (contacts_doc.get('contacts') or ())
+    )
+
+
 def _scan_review_prefill_evidence(review_doc):
     """Inspect a review document for schema v2 / prefill metadata without mutating it."""
     raw_version = review_doc.get('schema_version')
     schema_version = raw_version if type(raw_version) is int else None
     has_prefill_marks = False
     has_contact_ids = False
-    for set_entry in review_doc.get('sets') or ():
-        if not isinstance(set_entry, dict):
-            continue
-        for rally in set_entry.get('rallies') or ():
-            if not isinstance(rally, dict):
+    sets = review_doc.get('sets')
+    if isinstance(sets, list):
+        for set_entry in sets:
+            if not isinstance(set_entry, dict):
                 continue
-            for field in ('own', 'own_extra', 'rival'):
-                marks = rally.get(field)
-                if not isinstance(marks, list):
+            rallies = set_entry.get('rallies')
+            if not isinstance(rallies, list):
+                continue
+            for rally in rallies:
+                if not isinstance(rally, dict):
                     continue
-                for mark in marks:
-                    if not isinstance(mark, dict):
+                for field in ('own', 'own_extra', 'rival'):
+                    marks = rally.get(field)
+                    if not isinstance(marks, list):
                         continue
-                    if mark.get('source') in ('prefill', 'prefill_adjusted'):
-                        has_prefill_marks = True
-                    if mark.get('contact_id') is not None:
-                        has_contact_ids = True
+                    for mark in marks:
+                        if not isinstance(mark, dict):
+                            continue
+                        if mark.get('source') in ('prefill', 'prefill_adjusted'):
+                            has_prefill_marks = True
+                        if mark.get('contact_id') is not None:
+                            has_contact_ids = True
     prefill_evidence = (
         (schema_version is not None and schema_version >= 2) or has_prefill_marks or has_contact_ids
     )
@@ -775,6 +790,7 @@ def evaluate_touch_review(
     match_file=None,
     dataset=None,
     review_mode='auto',
+    with_corrections=False,
 ):
     """Score detector contacts against a validated touch review.
 
@@ -791,6 +807,8 @@ def evaluate_touch_review(
         dataset (str | None): Dataset the sidecar must name when its ``dataset`` is not null.
         review_mode (str): ``'auto'`` (default), ``'unassisted'`` (caller confirms blind
             review), or ``'assisted'`` (caller confirms prefill session).
+        with_corrections (bool): True when ``*.corrections.json`` were merged into the
+            predictions (withholds independent raw-detector P/R/F1).
 
     Returns:
         dict: The report (see ``video_ai/README.md``).
@@ -811,7 +829,6 @@ def evaluate_touch_review(
             f'touch review sidecar is for dataset {review_dataset!r}, not {dataset!r}'
         )
     session_mode, evidence, evidence_note = _resolve_review_provenance(review_doc, review_mode)
-    independent_mode = session_mode == 'unassisted'
     valid, warnings = validate_touch_review_sidecar(
         replay, review_doc, expected_match_file=match_file
     )
@@ -819,9 +836,11 @@ def evaluate_touch_review(
     replay_sets = {s['number']: s for s in replay.get('sets', ())}
     # First entry per set_index wins, as in analytics.validate_touch_review_sidecar.
     set_meta = {}
-    for s in review_doc.get('sets', ()):
-        if isinstance(s, dict) and type(s.get('set_index')) is int:
-            set_meta.setdefault(s['set_index'], s)
+    sets_raw = review_doc.get('sets')
+    if isinstance(sets_raw, list):
+        for s in sets_raw:
+            if isinstance(s, dict) and type(s.get('set_index')) is int:
+                set_meta.setdefault(s['set_index'], s)
     rally_prov_all = dict.fromkeys(RALLY_PROVENANCES, 0)
     rally_prov_scored = dict.fromkeys(RALLY_PROVENANCES, 0)
     marks_all = _empty_mark_counts()
@@ -855,6 +874,7 @@ def evaluate_touch_review(
     }
     scored = {scope: {which: [] for which in PREDICTION_SETS} for scope in SCOPES}
     events_out = {which: [] for which in PREDICTION_SETS}
+    scored_items = []
     buckets, lists = report['buckets'], report['lists']
     for set_index in sorted(valid):
         meta = set_meta[set_index]
@@ -946,51 +966,89 @@ def evaluate_touch_review(
                     [lo if math.isfinite(lo) else None, hi if math.isfinite(hi) else None]
                     for lo, hi in zones
                 ]
-            rally_source = source_rallies[rally_index - 1]
-            for which in PREDICTION_SETS:
-                if which == 'aligned':
-                    preds = aligned_predictions(contacts_doc, manifest_offset, rally_source)
-                else:
-                    preds = predictions(contacts_doc, manifest_offset, window, which)
-                result = score_rally(events, preds, zones)
-                ignored = result['ignored'][f'{PRIMARY_TOLERANCE:.2f}']
-                method = 'log_align' if which == 'aligned' else 'count_order'
-                result['tokens'] = token_hits(entry, preds, method)
-                result['tokens_by_source'] = _token_hits_by_source(entry, preds, method)
-                scored['clean+gap'][which].append((events, preds, result, fps))
-                if kind == 'clean':
-                    scored['clean'][which].append((events, preds, result, fps))
-                if independent_mode:
-                    counts_out = dict(result['counts'])
-                else:
-                    counts_out = {
-                        'correct': result['counts']['correct'],
-                        'wrong_team': result['counts']['wrong_team'],
-                        'unmatched_predictions': result['counts']['false_detection'],
-                        'missed': result['counts']['missed'],
-                        'by_source': _rally_by_source(result),
-                    }
-                row[which] = {
-                    'predictions': len(preds) - len(ignored),
-                    'pred_own': result['pred_own'],
-                    'human_own': result['human_own'],
-                    **counts_out,
-                    'own_count_equal': result['own_count_equal'],
-                    'order_alignment_correct': result['order_alignment_correct'],
-                    'ignored': len(ignored),
-                    'token_hit': result['tokens'][0],
-                    'token_marked': result['tokens'][1],
+            scored_items.append(
+                {
+                    'row': row,
+                    'entry': entry,
+                    'rally_source': source_rallies[rally_index - 1],
+                    'events': events,
+                    'window': window,
+                    'zones': zones,
+                    'contacts_doc': contacts_doc,
+                    'manifest_offset': manifest_offset,
+                    'fps': fps,
+                    'kind': kind,
+                    'rally_id': rally_id,
+                    'set_index': set_index,
+                    'rally_index': rally_index,
                 }
-                events_out[which] += [
-                    _event_row(rally_id, set_index, rally_index, r, independent=independent_mode)
-                    for r in result['rows']
-                ]
+            )
+    corrections_merged = bool(with_corrections) or any(
+        _has_human_corrections(item['contacts_doc']) for item in scored_items
+    )
+    prediction_source = 'corrections_merged' if corrections_merged else 'raw_model'
+    independent_eligible = (session_mode == 'unassisted') and not corrections_merged
+    for item in scored_items:
+        row = item['row']
+        entry = item['entry']
+        events = item['events']
+        zones = item['zones']
+        for which in PREDICTION_SETS:
+            if which == 'aligned':
+                preds = aligned_predictions(
+                    item['contacts_doc'], item['manifest_offset'], item['rally_source']
+                )
+            else:
+                preds = predictions(
+                    item['contacts_doc'], item['manifest_offset'], item['window'], which
+                )
+            result = score_rally(events, preds, zones)
+            ignored = result['ignored'][f'{PRIMARY_TOLERANCE:.2f}']
+            method = 'log_align' if which == 'aligned' else 'count_order'
+            result['tokens'] = token_hits(entry, preds, method)
+            result['tokens_by_source'] = _token_hits_by_source(entry, preds, method)
+            scored['clean+gap'][which].append((events, preds, result, item['fps']))
+            if item['kind'] == 'clean':
+                scored['clean'][which].append((events, preds, result, item['fps']))
+            if independent_eligible:
+                counts_out = dict(result['counts'])
+            else:
+                counts_out = {
+                    'correct': result['counts']['correct'],
+                    'wrong_team': result['counts']['wrong_team'],
+                    'unmatched_predictions': result['counts']['false_detection'],
+                    'missed': result['counts']['missed'],
+                    'by_source': _rally_by_source(result),
+                }
+            row[which] = {
+                'predictions': len(preds) - len(ignored),
+                'pred_own': result['pred_own'],
+                'human_own': result['human_own'],
+                **counts_out,
+                'own_count_equal': result['own_count_equal'],
+                'order_alignment_correct': result['order_alignment_correct'],
+                'ignored': len(ignored),
+                'token_hit': result['tokens'][0],
+                'token_marked': result['tokens'][1],
+            }
+            events_out[which] += [
+                _event_row(
+                    item['rally_id'],
+                    item['set_index'],
+                    item['rally_index'],
+                    r,
+                    independent=independent_eligible,
+                )
+                for r in result['rows']
+            ]
     clean_scored = len(scored['clean']['all'])
+    report['with_corrections'] = corrections_merged
     report['provenance'] = {
         'requested_mode': review_mode,
         'mode': session_mode,
+        'prediction_source': prediction_source,
         'schema_version': evidence['schema_version'],
-        'independent_eligible': independent_mode,
+        'independent_eligible': independent_eligible,
         'rejections_recorded': False,
         'evidence_note': evidence_note,
         'rallies': {
@@ -1002,7 +1060,7 @@ def evaluate_touch_review(
             'scored': marks_scored,
         },
     }
-    if independent_mode and buckets['scored'] > 0:
+    if independent_eligible and buckets['scored'] > 0:
         report['independent'] = {
             'available': True,
             'rallies': buckets['scored'],
@@ -1018,11 +1076,16 @@ def evaluate_touch_review(
         report['diagnostic'] = None
         report['diagnostic_clean'] = None
     else:
-        if not independent_mode:
+        if corrections_merged:
             reason = (
-                'assisted review session; independent P/R/F1 withheld'
-                if session_mode == 'assisted'
-                else 'unverified review provenance; pass --review-mode unassisted only if '
+                'corrections merged (--with-corrections / human-sourced contacts); '
+                'independent raw-detector P/R/F1 withheld'
+            )
+        elif session_mode == 'assisted':
+            reason = 'assisted review session; independent P/R/F1 withheld'
+        elif session_mode == 'unverified':
+            reason = (
+                'unverified review provenance; pass --review-mode unassisted only if '
                 'confirmed marked without prefill'
             )
         else:
@@ -1035,7 +1098,7 @@ def evaluate_touch_review(
         }
         report['metrics'] = None
         report['metrics_clean'] = None
-        if not independent_mode and buckets['scored'] > 0:
+        if not independent_eligible and buckets['scored'] > 0:
             report['diagnostic'] = {
                 which: _aggregate_diagnostic(scored['clean+gap'][which])
                 for which in PREDICTION_SETS
@@ -1154,10 +1217,11 @@ def run_touch_review(
         match_file,
         dataset,
         review_mode=review_mode,
+        with_corrections=use_corrections,
     )
     report['dataset'] = dataset
     report['review'] = str(review_path)
-    report['with_corrections'] = bool(use_corrections)
+    report['with_corrections'] = bool(use_corrections or report.get('with_corrections'))
     report['warnings'] = [[msg, ''] for msg in load_warnings] + report['warnings']
     if not report['buckets']['scored']:
         raise TouchReviewError(
@@ -1283,7 +1347,7 @@ def format_touch_review_report(report):
     b = report['buckets']
     prov = report['provenance']
     indep = report['independent']
-    independent_mode = prov['mode'] == 'unassisted'
+    independent_eval = prov['independent_eligible']
     source = 'corrections merged' if report.get('with_corrections') else 'raw model'
     schema_label = f'v{prov["schema_version"]}' if prov['schema_version'] is not None else 'v?'
     ma = prov['marks']['all_valid']
@@ -1295,7 +1359,8 @@ def format_touch_review_report(report):
         f'(scored {b["scored"]}, no detector output {b["no_detector_output"]}, contacts errors '
         f'{b["contacts_error"]}, no window {b["no_window"]}), complete with unscorable '
         f'skips {b["complete_with_skips"]}, partial {b["partial"]}',
-        f'provenance: {prov["mode"]} (requested {prov["requested_mode"]}, schema {schema_label}); '
+        f'provenance: {prov["mode"]} (requested {prov["requested_mode"]}, '
+        f'predictions {prov["prediction_source"]}, schema {schema_label}); '
         f'{prov["evidence_note"]}',
         f'marks (all valid): prefill {mt["prefill"]}, prefill_adjusted {mt["prefill_adjusted"]}, '
         f'manual {mt["manual"]}; skips not_visible {sk["not_visible"]}, '
@@ -1323,10 +1388,22 @@ def format_touch_review_report(report):
     else:
         lines.append(f'independent evaluation: not available ({indep["reason"]})')
     if report.get('diagnostic') is not None:
-        lines.append(
-            f'{prov["mode"]} diagnostic comparison '
-            '(NOT independent detector P/R/F1; rejections not recorded):'
-        )
+        if prov['mode'] == 'unassisted' and prov['prediction_source'] == 'corrections_merged':
+            heading = (
+                'corrections-merged diagnostic comparison '
+                '(NOT independent detector P/R/F1; rejections not recorded):'
+            )
+        elif prov['prediction_source'] == 'corrections_merged':
+            heading = (
+                f'{prov["mode"]} (corrections-merged) diagnostic comparison '
+                '(NOT independent detector P/R/F1; rejections not recorded):'
+            )
+        else:
+            heading = (
+                f'{prov["mode"]} diagnostic comparison '
+                '(NOT independent detector P/R/F1; rejections not recorded):'
+            )
+        lines.append(heading)
         lines.append('scope clean+gap (gap rallies scored with "don\'t care" zones):')
         for which in PREDICTION_SETS:
             lines += _format_diagnostic(which, report['diagnostic'][which])
@@ -1343,7 +1420,7 @@ def format_touch_review_report(report):
             f'{row["tokens"]} skip {row["own_skipped"]} extra {row["own_extra"]} '
             f'rival {row["rival"]}'
         )
-        if not independent_mode:
+        if not independent_eval:
             ms = row['mark_sources']
             head += (
                 f' [{row["provenance"]} {ms["prefill"]}p/{ms["prefill_adjusted"]}a/{ms["manual"]}m]'
@@ -1355,7 +1432,7 @@ def format_touch_review_report(report):
         for which in PREDICTION_SETS:
             s = row[which]
             ignored = f' ign {s["ignored"]}' if s['ignored'] else ''
-            if independent_mode:
+            if independent_eval:
                 unmatched = f'fd {s["false_detection"]}'
             else:
                 unmatched = f'unm {s["unmatched_predictions"]}'

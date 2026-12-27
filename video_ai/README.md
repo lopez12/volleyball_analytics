@@ -519,14 +519,20 @@ python -m video_ai eval-touch-review --dataset nova/atlas-chapalita-cup-2026 --m
 ```
 
 - **Provenance and independent metrics (`--review-mode`).** Independent detector P/R/F1 is
-  reported **only** when `--review-mode unassisted` is passed and the sidecar carries no prefill
-  evidence (schema v1, no `prefill` / `prefill_adjusted` marks, no `contact_id`). In `auto`
-  mode (the default), schema v2 / prefill sidecars are classified `assisted`, and schema v1
-  sidecars are classified `unverified` — because the Match Logger emits v1 whenever zero
-  proposals are accepted, absence of prefill metadata does not prove a blind review. Passing
-  `--review-mode unassisted` on a sidecar with prefill evidence fails (exit 1); passing
-  `--review-mode assisted` forces diagnostic mode even when a session had zero accepted
-  proposals. In both `assisted` and `unverified` modes, `metrics` / `metrics_clean` are `null`,
+  reported **only** when `--review-mode unassisted` is passed, the sidecar carries no prefill
+  evidence (schema v1, no `prefill` / `prefill_adjusted` marks, no `contact_id`), **and** the
+  predictions are raw model output (not `--with-corrections` and no scored contacts file with
+  `source: "human"`, `corrections_applied`, or `deleted_contacts`). In `auto` mode (the default),
+  schema v2 / prefill sidecars are classified `assisted`, and schema v1 sidecars are classified
+  `unverified` — because the Match Logger emits v1 whenever zero proposals are accepted, absence
+  of prefill metadata does not prove a blind review. Passing `--review-mode unassisted` on a
+  sidecar with prefill evidence fails (exit 1); passing `--review-mode assisted` forces
+  diagnostic mode even when a session had zero accepted proposals. Passing `--with-corrections`
+  (or scoring any contacts file with human corrections) sets
+  `provenance.prediction_source = "corrections_merged"`, keeps `independent.available = false`,
+  withholds `metrics` / `metrics_clean`, and routes output to the non-independent `diagnostic`
+  comparison even when `--review-mode unassisted` is given. In both `assisted`, `unverified`,
+  and `corrections_merged` runs, `metrics` / `metrics_clean` are `null`,
   `independent.available` is `false`, and `diagnostic` / `diagnostic_clean` report only
   non-independent counts at 0.15 s broken down by mark source (`prefill`, `prefill_adjusted`,
   `manual`) with unmatched predictions labelled `unmatched_prediction` rather than

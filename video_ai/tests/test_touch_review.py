@@ -331,12 +331,22 @@ def test_with_corrections_toggle(setup, dataset):
             'corrections': [{'id': 4, 'team': 'own', 'jersey': '8'}, {'id': 5, 'delete': True}],
         },
     )
-    raw = _row(_run(setup), '01_alpha:s1-r3')['all']
+    raw_report = _run(setup)
+    raw = _row(raw_report, '01_alpha:s1-r3')['all']
     assert (raw['correct'], raw['wrong_team'], raw['false_detection']) == (2, 2, 1)
+    assert raw_report['independent']['available'] is True
+    assert raw_report['provenance']['prediction_source'] == 'raw_model'
+
     fixed_report = _run(setup, use_corrections=True)
     fixed = _row(fixed_report, '01_alpha:s1-r3')['all']
-    assert (fixed['correct'], fixed['wrong_team'], fixed['false_detection']) == (3, 1, 0)
+    assert (fixed['correct'], fixed['wrong_team'], fixed['unmatched_predictions']) == (3, 1, 0)
     assert fixed_report['with_corrections'] is True
+    assert fixed_report['provenance']['prediction_source'] == 'corrections_merged'
+    assert fixed_report['provenance']['independent_eligible'] is False
+    assert fixed_report['independent']['available'] is False
+    assert fixed_report['metrics'] is None
+    assert fixed_report['metrics_clean'] is None
+    _assert_no_prf(fixed_report['diagnostic']['all'])
 
 
 def _evaluate(review, offsets, shift=0.0, review_mode='unassisted'):
@@ -1277,3 +1287,88 @@ def test_committed_arcano_and_cuervas_sidecars_provenance():
             '04_cuervas',
             review_mode='unassisted',
         )
+
+
+def test_malformed_nested_rallies_warns_and_preserves_valid_sets(setup):
+    review = _review()
+    review['sets'][1]['rallies'] = 42
+    write_json(setup['review'], review)
+
+    for mode in ('unassisted', 'auto'):
+        report = _run(setup, review_mode=mode)
+        assert any('set 2 rallies must be a list' in msg for msg, _ in report['warnings'])
+        assert report['buckets']['scored'] == 3
+
+    bad_sets = _review()
+    bad_sets['sets'] = 42
+    report = _evaluate(bad_sets, {}, review_mode='auto')
+    assert report['buckets']['valid'] == 0
+    assert report['buckets']['scored'] == 0
+    assert report['warnings']
+
+
+def test_with_corrections_empty_raw_plus_human_add_is_not_independent(
+    setup, dataset, tmp_path, monkeypatch
+):
+    monkeypatch.setattr('video_ai.common.TEAMS_DIR', setup['teams'])
+    # One-rally unassisted review with empty raw detector output (raw F1 = 0.0).
+    review = _review()
+    review['sets'] = [review['sets'][0]]
+    review['sets'][0]['rallies'] = [review['sets'][0]['rallies'][0]]  # s1-r1: 2S# @ 1.6s
+    write_json(setup['review'], review)
+    contacts_path = rally_contacts_path(dataset, f'{MATCH}:s1-r1', setup['work'])
+    write_json(contacts_path, _contacts_doc(f'{MATCH}:s1-r1', []))
+
+    raw_report = _run(setup, review_mode='unassisted', use_corrections=False)
+    assert raw_report['independent']['available'] is True
+    assert raw_report['provenance']['prediction_source'] == 'raw_model'
+    assert raw_report['metrics']['all']['detection']['0.15']['f1'] == 0.0
+
+    # Add the exact missing contact via valid corrections sidecar.
+    write_json(
+        corrections_path(contacts_path),
+        {
+            'schema_version': 1,
+            'corrections': [{'add': {'t': 1.6, 'team': 'own', 'jersey': '2'}}],
+        },
+    )
+    corr_report = _run(setup, review_mode='unassisted', use_corrections=True)
+    assert corr_report['with_corrections'] is True
+    assert corr_report['provenance']['mode'] == 'unassisted'
+    assert corr_report['provenance']['prediction_source'] == 'corrections_merged'
+    assert corr_report['provenance']['independent_eligible'] is False
+    assert corr_report['independent']['available'] is False
+    assert corr_report['independent']['rallies'] == 0
+    assert corr_report['metrics'] is None
+    assert corr_report['metrics_clean'] is None
+    assert corr_report['diagnostic']['all']['matched_predictions'] == 1
+    _assert_no_prf(corr_report['diagnostic']['all'])
+
+    json_path = tmp_path / 'corr.json'
+    code, out, err = _cli(
+        setup, '--review-mode', 'unassisted', '--with-corrections', '--json', str(json_path)
+    )
+    assert code == 0, err
+    assert 'independent evaluation: not available' in out
+    assert 'corrections-merged diagnostic comparison' in out
+    assert 'F1 1.000' not in out
+    data = json.loads(json_path.read_text(encoding='utf-8'))
+    assert data['independent']['available'] is False
+    assert data['provenance']['prediction_source'] == 'corrections_merged'
+    assert data['metrics'] is None
+
+    # Direct evaluate_touch_review without with_corrections still catches source == 'human'.
+    mixed_review = _review()
+    mixed_review['sets'] = [mixed_review['sets'][0]]
+    mixed_review['sets'][0]['rallies'] = mixed_review['sets'][0]['rallies'][:2]
+    human_contact = {**_contact(9, 11.0, 'own', '2'), 'source': 'human'}
+    docs = {
+        (1, 1): _contacts_doc(f'{MATCH}:s1-r1', CONTACTS[(1, 1)]),
+        (1, 2): _contacts_doc(f'{MATCH}:s1-r2', [human_contact]),
+    }
+    direct = _evaluate_with(mixed_review, docs, review_mode='unassisted')
+    assert direct['with_corrections'] is True
+    assert direct['provenance']['prediction_source'] == 'corrections_merged'
+    assert direct['independent']['available'] is False
+    assert direct['metrics'] is None
+    assert 'false_detection' not in [e['category'] for e in direct['events']['all']]
