@@ -1217,13 +1217,13 @@ def test_committed_arcano_and_cuervas_sidecars_provenance():
         pytest.skip('committed tournament sidecars unavailable')
 
     arcano_doc = json.loads(arcano_path.read_text(encoding='utf-8'))
-    arcano_replay = parse_log(
-        (ds_dir / 'matches' / '03_arcano.txt').read_text(encoding='utf-8')
-    )['replay']
+    arcano_replay = parse_log((ds_dir / 'matches' / '03_arcano.txt').read_text(encoding='utf-8'))[
+        'replay'
+    ]
     cuervas_doc = json.loads(cuervas_path.read_text(encoding='utf-8'))
-    cuervas_replay = parse_log(
-        (ds_dir / 'matches' / '04_cuervas.txt').read_text(encoding='utf-8')
-    )['replay']
+    cuervas_replay = parse_log((ds_dir / 'matches' / '04_cuervas.txt').read_text(encoding='utf-8'))[
+        'replay'
+    ]
 
     # Arcano (v1, unassisted): auto -> unverified; unassisted -> independent.
     arcano_auto = evaluate_touch_review(

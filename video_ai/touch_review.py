@@ -138,9 +138,7 @@ def _scan_review_prefill_evidence(review_doc):
                     if mark.get('contact_id') is not None:
                         has_contact_ids = True
     prefill_evidence = (
-        (schema_version is not None and schema_version >= 2)
-        or has_prefill_marks
-        or has_contact_ids
+        (schema_version is not None and schema_version >= 2) or has_prefill_marks or has_contact_ids
     )
     return {
         'schema_version': schema_version,
@@ -1348,8 +1346,7 @@ def format_touch_review_report(report):
         if not independent_mode:
             ms = row['mark_sources']
             head += (
-                f' [{row["provenance"]} {ms["prefill"]}p/{ms["prefill_adjusted"]}a/'
-                f'{ms["manual"]}m]'
+                f' [{row["provenance"]} {ms["prefill"]}p/{ms["prefill_adjusted"]}a/{ms["manual"]}m]'
             )
         if row['bucket'] != 'scored':
             lines.append(f'{head} | {row["bucket"]}')
