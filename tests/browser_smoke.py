@@ -123,7 +123,19 @@ def main():
                         't0': 30,
                         'end': 38,
                         'players': [],
-                        'ball': [],
+                        'ball': [
+                            {
+                                'from_t': 30.2,
+                                'to_t': 31.0,
+                                'needs_review': True,
+                                'fit': {
+                                    't0': 30.2,
+                                    'p0_m': [2, 4, 2.5],
+                                    'v0_mps': [2, 6, 5],
+                                    'g_mps2': 9.81,
+                                },
+                            }
+                        ],
                         'touches': [
                             {
                                 't': 31,
@@ -190,7 +202,9 @@ def main():
                                         'source': 'review',
                                     }
                                 ],
-                                'net_crossings': [{'t': 10.45, 'x_m': 5}],
+                                'net_crossings': [
+                                    {'t': 10.45, 'x_m': 5, 'height_above_tape_m': 0.65}
+                                ],
                                 'landing': {'source': 'human', 't': 10.8, 'court_xy_m': [4, 17]},
                             }
                         ]

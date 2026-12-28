@@ -297,4 +297,35 @@ assertDroppedTouchEvents(function (bad) {
     bad.sets[0].touch_events[0][0].players[0].number = '99';
 });
 assertDroppedTouchEvents(function (bad) { bad.sets[0].touch_events[0][0].team.rating = 11; });
-console.log('Viewer tests passed: boundaries, rewind, zero-duration, navigation, first-play seeks, unavailable clocks, readiness, buffering, set resets, validation, touch events and failure.');
+// Pseudo-3D projection and height evaluation (#78 M3).
+var nearL = viewer.project3d(0, 0, 0);
+var nearR = viewer.project3d(9, 0, 0);
+var farL = viewer.project3d(0, 18, 0);
+var farR = viewer.project3d(9, 18, 0);
+assert(Math.abs(viewer.project3d(4.5, 9, 0).u - 4.5) < 1e-6);
+assert(nearR.u - nearL.u > farR.u - farL.u); // perspective foreshortening
+assert(nearL.v > farL.v); // near baseline below far baseline
+var lowMid = viewer.project3d(4.5, 9, 0);
+var highMid = viewer.project3d(4.5, 9, 4);
+assert(highMid.v < lowMid.v); // higher z projects higher (smaller SVG y)
+assert(viewer.project3d(4.5, -100, 0).depth >= 2); // clamped safe depth
+var trustedFlight = {
+    from_t: 10.0, to_t: 11.0, needs_review: false,
+    fit: {t0: 10.0, p0_m: [1, 2, 2], v0_mps: [3, 5, 6], g_mps2: 9.81}
+};
+var apexPt = viewer.ballPoint3d(trustedFlight, 10.5);
+assert.strictEqual(apexPt.flat, false);
+assert(Math.abs(apexPt.x - 2.5) < 1e-6 && Math.abs(apexPt.y - 4.5) < 1e-6);
+assert(apexPt.z > 3.7 && apexPt.z < 3.8);
+var groundClamp = viewer.ballPoint3d(trustedFlight, 12.0);
+assert.strictEqual(groundClamp.flat, false);
+assert.strictEqual(groundClamp.z, 0);
+var reviewFlight = {
+    from_t: 10.0, to_t: 11.0, needs_review: true,
+    fit: {t0: 10.0, p0_m: [1, 2, 2], v0_mps: [3, 5, 6], g_mps2: 9.81}
+};
+var flatPt = viewer.ballPoint3d(reviewFlight, 10.5);
+assert.strictEqual(flatPt.flat, true);
+assert.strictEqual(flatPt.z, 0);
+assert(Math.abs(flatPt.x - 2.5) < 1e-6 && Math.abs(flatPt.y - 4.5) < 1e-6);
+console.log('Viewer tests passed: boundaries, rewind, zero-duration, navigation, first-play seeks, unavailable clocks, readiness, buffering, set resets, validation, touch events, pseudo-3D and failure.');

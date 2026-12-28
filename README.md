@@ -628,7 +628,11 @@ Every touch marker carries its `source` (`review` from a complete human touch re
 `log_aligned` from log-guided alignment, or `model` fallback). All sources are shown (model
 markers are drawn hollow/dashed as uncertain, never hidden). Jersey labels on `review` and
 `log_aligned` touches come from the log tokens without leaking action letters, grades, or
-rally outcomes.
+rally outcomes. A **`2D | 3D`** toggle (starting in `2D`, persisted in `localStorage`) switches
+to a pure-SVG pseudo-3D perspective view labelled **Reconstrucción aproximada**: the net plane,
+upright player markers, net crossings, floor shadow, vertical drop line, and 3D parabolic ball
+trail appear only for trusted ballistic fits (`needs_review` segments are drawn flat on the
+floor with a dashed cue). No WebGL, external libraries, or `court.json` schema changes are used.
 
 Eligibility is strict and **per set**, not a new log-validation requirement:
 

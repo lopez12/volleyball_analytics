@@ -158,6 +158,45 @@
             document.getElementById('replay-court-touch').textContent.includes(
                 '#7 · alineado al registro'),
             'Post-rally summary did not show latest aligned touch');
+        // Pseudo-3D mode toggle and height rendering (#78 M3).
+        var mode2d = panel.querySelector('[data-court-mode="2d"]');
+        var mode3d = panel.querySelector('[data-court-mode="3d"]');
+        var art = document.getElementById('replay-court-art');
+        var legend3d = panel.querySelector('.replay-court-legend-3d');
+        assert(mode2d.getAttribute('aria-pressed') === 'true' &&
+            mode3d.getAttribute('aria-pressed') === 'false' &&
+            legend3d.hidden &&
+            mode2d.getBoundingClientRect().height >= 44 &&
+            mode3d.getBoundingClientRect().height >= 44,
+            'Default 2D mode toggle state, legend, or target height invalid');
+        mode3d.click();
+        assert(localStorage.getItem('va-court-mode') === '3d' &&
+            mode3d.getAttribute('aria-pressed') === 'true' &&
+            mode2d.getAttribute('aria-pressed') === 'false' &&
+            !legend3d.hidden &&
+            art.getAttribute('aria-label').includes('3D'),
+            'Switching to 3D did not update toggle state, storage, legend, or aria-label');
+        seek(10.35);
+        assert(mark('net-plane') && mark('shadow') && mark('drop') && mark('ball'),
+            '3D mode did not draw net plane, shadow, drop line, and elevated ball');
+        assert(Number(mark('ball').getAttribute('cy')) < Number(mark('shadow').getAttribute('cy')),
+            'Elevated 3D ball is not visually above its floor shadow');
+        assert(Boolean(mark('trail')) !== reduced,
+            '3D ball trail disagrees with reduced-motion preference');
+        seek(30.4);
+        assert(mark('ball-flat') && !mark('shadow') && !mark('drop') &&
+            status.textContent.includes('(plano)'),
+            'needs_review flight did not render flat without height cues in 3D');
+        assert(Boolean(mark('trail-flat')) !== reduced,
+            '3D flat ball trail disagrees with reduced-motion preference');
+        assert(document.documentElement.scrollWidth <= innerWidth,
+            '3D mode causes horizontal overflow');
+        mode2d.click();
+        assert(localStorage.getItem('va-court-mode') === '2d' &&
+            mode2d.getAttribute('aria-pressed') === 'true' &&
+            legend3d.hidden &&
+            art.getAttribute('aria-label') === 'Cancha vista desde arriba',
+            'Switching back to 2D did not restore 2D mode UI');
         summary.click();
         await waitFor(function () { return !panel.open && !mark('floor-human'); }, 'Closing did not clear the court');
         clock = 10.05;
