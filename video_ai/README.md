@@ -348,30 +348,40 @@ Phase 2 is checked on the rallies already used to tune Phase 1, so no new detect
    `compare-landings` to measure landing suggestions on labeled development rallies before
    considering another tuning round.
 
-### Export a sampled court replay (#78 M2)
+### Resolve touches and export a sampled court replay (#78 M2 rework)
 
-After running Phase 1 and Phase 2 on a development rally sample:
+Resolve each cached rally to the best available whole-rally touch source (`review` from a complete
+`video/<match>.touch-review.json`, else `log_aligned` from `log_align.align_rally`, else raw
+`model` fallback), re-run Phase 2 on the resolved contacts, and export `<match>.court.json`:
 
 ```shell
-python -m video_ai export-court --dataset nova/atlas-chapalita-cup-2026 --match 03_arcano
+python -m video_ai resolve-touches --dataset nova/atlas-chapalita-cup-2026 --match 03_arcano --force
+python -m video_ai trajectories --dataset nova/atlas-chapalita-cup-2026 --match 03_arcano --resolved --no-svg
+python -m video_ai export-court --dataset nova/atlas-chapalita-cup-2026 --match 03_arcano --force
 ```
 
-The command uses the cached detections, camera registration, corrected contacts and trajectories.
-It does not load a model or access video. By default it writes `<match>.court.json` in the
-match's cache directory; `--work-dir` locates another cache and `--out` sets the output path.
-Check the warnings for skipped rallies, and use `--force` to replace an earlier export.
+`resolve-touches` writes sibling `sN-rM.resolved.json` files (and `trajectories --resolved`
+writes `sN-rM.resolved.trajectories.json`), leaving raw `sN-rM.contacts.json`,
+`*.corrections.json`, `sN-rM.trajectories.json`, and `eval-touch-review` independent scoring
+untouched. `export-court` prefers resolved files when present (`--raw` forces raw model output),
+does not load a model or access video, and writes `<match>.court.json` in the match's cache
+directory (`--work-dir` locates another cache, `--out` sets the output path).
 
 - `va-court` v1 is sparse: only cached rallies in watch-eligible sets are exported. Each set
   identifies its YouTube video and has a `hz: 5` sample rate. Each rally names its source
-  `rally_id`, and `t0` is its recorded `@t:` start. A touch before that start is not moved
-  into the replay.
+  `rally_id`; `t0` starts at the recorded `@t:` start or earlier (up to 10 s pre-roll, never
+  before the previous rally's end) when a resolved serve/touch precedes `@t:`.
+- Every touch carries `source: "review" | "log_aligned" | "model"`. `review` and `log_aligned`
+  touches bypass the 0.6 confidence filter and take own jersey numbers from log tokens; `model`
+  touches remain the fallback. Unlinked touches fall back to the ball position from adjacent
+  usable ballistic fits when available.
 - The court uses metres with our team at the bottom, including after side switches. Player
   `xy_dm` entries are integer decimetres at `t0 + i / hz`; `null` and omitted trailing samples
-  are gaps. Own jerseys require a confirmed contact that agrees with the rebuilt track.
+  are gaps. Own player dots link jerseys from corroborated same-team touches.
 - Ball pieces include `from_t`, `to_t` and `fit: {p0_m, v0_mps, t0, g_mps2}`. They end at
   supported evidence, not the last-segment time cap. Legacy caches without `last_inlier_t`
-  omit unresolved final flights; rerun `trajectories` on that sample to recover supported
-  portions. `--min-flight-confidence` can require more evidence for displayed flights.
+  omit unresolved final flights; rerun `trajectories` to recover supported portions.
+  `--min-flight-confidence` can require more evidence for displayed flights.
 - A human mark in `video/<match>.landings.json` takes precedence over a model landing and is
   reprojected from its raw image click. Explicit `net`, `not_visible` and `none` labels
   suppress model landings. No grades, outcomes, image pixels, or cache paths are exported.
@@ -380,7 +390,7 @@ For local watch-page preview, place the reviewed export at
 `teams/<team>/<tournament>/video/<match>.court.json`, validate it with `python validate_logs.py`,
 and run `python generate.py`. Open **Vista de cancha** on the match's watch page over HTTP(S).
 The build publishes one compact JSON per usable set, without needing the cache or footage.
-Check 10 seeded random rallies against the footage before exporting a whole match.
+Do not commit `.court.json` until the owner signs off on the 10-rally check.
 
 ## How Phase 1 works
 

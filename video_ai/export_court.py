@@ -6,8 +6,8 @@ from bisect import bisect_left
 from collections import defaultdict
 from pathlib import Path
 
-from analytics import parse_log, youtube_video_id
-from replay_court import COURT_HZ
+from analytics import parse_log, touch_review_sidecar_path, youtube_video_id
+from replay_court import COURT_HZ, COURT_MAX_PREROLL_S
 from video_ai.ballistics import GRAVITY_MPS2
 from video_ai.camera import drifted_calibration_from_record, record_matches
 from video_ai.common import (
@@ -244,7 +244,16 @@ def _confirmed_jersey(contact, threshold):
     return None
 
 
-def build_players(detections, court, contacts_doc, segments, window, own_side, offset_s=0.0):
+def build_players(
+    detections,
+    court,
+    contacts_doc,
+    segments,
+    window,
+    own_side,
+    offset_s=0.0,
+    resolution_source='model',
+):
     """Ground and sample checked tracks; label only corroborated, consistent own identities."""
     frames = [dict(record) for record in detections['frames']]
     fps, step = detections['fps'], detections['frame_step']
@@ -259,6 +268,7 @@ def build_players(detections, court, contacts_doc, segments, window, own_side, o
         if contact['track_id'] is not None and _time(contact['t'], offset_s) <= window[1]:
             by_track[contact['track_id']].append(contact)
 
+    resolved_labels = resolution_source in ('review', 'log_aligned')
     players = []
     marker_points = {}
     for track in tracks:
@@ -283,15 +293,22 @@ def build_players(detections, court, contacts_doc, segments, window, own_side, o
                 )
                 if index is None or not from_i <= index <= to_i:
                     continue
-                jersey = _confirmed_jersey(c, contacts_doc['review_threshold'])
+                jersey = (
+                    c.get('jersey')
+                    if (resolved_labels and c['team'] == 'own')
+                    else _confirmed_jersey(c, contacts_doc['review_threshold'])
+                )
                 if jersey is not None:
                     claims.add(jersey)
                 segment = segments_by_id.get(c['id'])
-                if index not in points or not segment or c['team'] != team:
+                if index not in points or c['team'] != team:
                     continue
                 point = points[index][0]
-                reference = segment['origin'].get('court_xy_m')
-                if reference is not None and math.dist(point, reference) <= 0.02:
+                if segment is not None:
+                    reference = segment['origin'].get('court_xy_m')
+                    if reference is not None and math.dist(point, reference) <= 0.02:
+                        matches.append((c['id'], jersey, _xy(point, own_side)))
+                elif resolved_labels:
                     matches.append((c['id'], jersey, _xy(point, own_side)))
 
             jersey = None
@@ -396,17 +413,69 @@ def _read_segments(path, contacts_path, contacts_doc, detections_path, camera_pa
     return doc['segments']
 
 
-def _touch_markers(doc, marker_points, window, offset):
+def _ball_xy_at(contact_id, t_replay, segments, own_side, offset, min_flight_confidence):
+    """Estimate ball ``[x, y]`` (team frame) at ``t_replay`` from usable adjacent flights."""
+
+    def _eval(seg):
+        if seg is None or seg.get('fit') is None:
+            return None
+        if seg['confidence'] < min_flight_confidence:
+            return None
+        if _UNUSABLE_FLIGHT_REASONS.intersection(seg.get('review_reasons') or ()):
+            return None
+        fit = _flight_fit(seg['fit'], own_side, offset)
+        dt = float(t_replay) - float(fit['t0'])
+        x = fit['p0_m'][0] + fit['v0_mps'][0] * dt
+        y = fit['p0_m'][1] + fit['v0_mps'][1] * dt
+        if math.isfinite(x) and math.isfinite(y) and -5.0 <= x <= 14.0 and -5.0 <= y <= 23.0:
+            return [round(x, 2), round(y, 2)]
+        return None
+
+    outgoing = next((s for s in segments if s['contact_id'] == contact_id), None)
+    point = _eval(outgoing)
+    if point is not None:
+        return point
+    incoming = next(
+        (
+            s
+            for s in segments
+            if (s.get('destination') or {}).get('kind') == 'next_contact'
+            and (s.get('destination') or {}).get('contact_id') == contact_id
+        ),
+        None,
+    )
+    return _eval(incoming)
+
+
+def _touch_markers(
+    doc,
+    marker_points,
+    window,
+    offset,
+    *,
+    touch_source='model',
+    segments=(),
+    own_side='near',
+    min_flight_confidence=0.0,
+):
     markers = []
     for contact in doc['contacts']:
         t = _time(contact['t'], offset)
         if not window[0] <= t <= window[1]:
             continue
-        if contact['source'] != 'human' and contact['contact_confidence'] < doc['review_threshold']:
+        if (
+            touch_source == 'model'
+            and contact['source'] != 'human'
+            and contact['contact_confidence'] < doc['review_threshold']
+        ):
             continue
         point, jersey = marker_points.get(contact['id'], (None, None))
-        if contact['source'] == 'human':
+        if touch_source in ('review', 'log_aligned'):
+            jersey = contact['jersey'] if contact['team'] == 'own' else None
+        elif contact['source'] == 'human':
             jersey = _confirmed_jersey(contact, doc['review_threshold'])
+        if point is None:
+            point = _ball_xy_at(contact['id'], t, segments, own_side, offset, min_flight_confidence)
         markers.append(
             {
                 't': t,
@@ -414,18 +483,31 @@ def _touch_markers(doc, marker_points, window, offset):
                 'jersey': jersey,
                 'court_xy_m': point,
                 'segment_contact_id': contact['id'],
+                'source': touch_source,
             }
         )
     return markers
 
 
 def _export_rally(
-    rally, contacts_path, entry, identity, landings, teams_dir, min_flight_confidence, log
+    rally,
+    contacts_path,
+    entry,
+    identity,
+    landings,
+    teams_dir,
+    min_flight_confidence,
+    log,
+    *,
+    prev_end=0.0,
+    is_resolved=False,
 ):
     dataset, match, set_index = identity
     local_id = rally['id']
     rally_id = f'{match}:{local_id}'
-    contacts_doc, issues = load_contacts(contacts_path, use_corrections=True, teams_dir=teams_dir)
+    contacts_doc, issues = load_contacts(
+        contacts_path, use_corrections=not is_resolved, teams_dir=teams_dir
+    )
     if contacts_doc is None or has_errors(issues):
         raise ValueError('\n'.join(format_issues(contacts_path.name, issues)))
     if (
@@ -434,6 +516,14 @@ def _export_rally(
         contacts_doc['set_index'],
     ) != identity or (contacts_doc.get('rally') or {}).get('rally_id') != rally_id:
         raise ValueError(f'{contacts_path.name}: contacts belong to a different match or rally')
+
+    resolution = contacts_doc.get('resolution') if is_resolved else None
+    touch_source = (
+        resolution.get('source', 'model')
+        if isinstance(resolution, dict)
+        and resolution.get('source') in ('review', 'log_aligned', 'model')
+        else 'model'
+    )
 
     calibration = entry['court_calibration']
     video_name = Path(entry['video_file']).name
@@ -448,9 +538,12 @@ def _export_rally(
     detections_path = cache / f'{local_id}.json.gz'
     detections = read_detections(detections_path)
     _check_detections(detections, contacts_doc, video_name, court.image_size)
+    traj_name = (
+        f'{local_id}.resolved.trajectories.json' if is_resolved else f'{local_id}.trajectories.json'
+    )
     try:
         segments = _read_segments(
-            contacts_path.with_name(f'{local_id}.trajectories.json'),
+            contacts_path.with_name(traj_name),
             contacts_path,
             contacts_doc,
             detections_path,
@@ -487,24 +580,81 @@ def _export_rally(
             log(f'[WARN] {rally_id}: human mark outside @t: window; model landing suppressed')
         elif human['kind'] in ('floor', 'net'):
             window_end = human_t
-    display_window = (window[0], window_end)
+
+    rw = (contacts_doc.get('rally') or {}).get('run_window') or [window[0], window[1]]
+    min_t0 = max(
+        0.0, float(prev_end), float(window[0]) - COURT_MAX_PREROLL_S, float(rw[0]) - offset
+    )
+    kept_times = []
+    for c in contacts_doc['contacts']:
+        ct = _time(c['t'], offset)
+        if not min_t0 <= ct <= window_end:
+            continue
+        if (
+            touch_source == 'model'
+            and c['source'] != 'human'
+            and c['contact_confidence'] < contacts_doc['review_threshold']
+        ):
+            continue
+        kept_times.append(ct)
+    rally_t0 = round(min(float(window[0]), min(kept_times)), 3) if kept_times else float(window[0])
+    display_window = (rally_t0, window_end)
+
     players, marker_points = build_players(
-        detections, court, contacts_doc, segments, display_window, own_side, offset
+        detections,
+        court,
+        contacts_doc,
+        segments,
+        display_window,
+        own_side,
+        offset,
+        resolution_source=touch_source,
     )
     return {
         'rally_id': local_id,
-        't0': window[0],
+        't0': rally_t0,
         'players': players,
-        'touches': _touch_markers(contacts_doc, marker_points, display_window, offset),
+        'touches': _touch_markers(
+            contacts_doc,
+            marker_points,
+            display_window,
+            offset,
+            touch_source=touch_source,
+            segments=segments,
+            own_side=own_side,
+            min_flight_confidence=min_flight_confidence,
+        ),
         **build_ball_timeline(
             segments,
-            window,
+            display_window,
             own_side,
             offset_s=offset,
             human_landing=human,
             min_confidence=min_flight_confidence,
         ),
     }
+
+
+def _stale_resolved_reason(resolved_path, raw_path, review_sha, offset_s):
+    """Return a short staleness reason when ``resolved_path`` no longer matches its inputs."""
+    try:
+        doc = read_json(resolved_path)
+    except (OSError, ValueError):
+        return 'unreadable resolved file'
+    resolution = doc.get('resolution') if isinstance(doc, dict) else None
+    if not isinstance(resolution, dict):
+        return 'missing resolution metadata'
+    if not raw_path.is_file():
+        return f'missing {raw_path.name}'
+    if resolution.get('contacts_sha256') != file_sha256(raw_path):
+        return 'contacts.json changed'
+    if resolution.get('source') == 'review' or 'review_sha256' in resolution:
+        if review_sha is None or resolution.get('review_sha256') != review_sha:
+            return 'touch-review.json changed'
+    res_offset = resolution.get('t_offset_s')
+    if not is_number(res_offset) or abs(float(res_offset) - float(offset_s)) > 1e-6:
+        return 'set t_offset_s changed'
+    return None
 
 
 def export_court(
@@ -515,11 +665,14 @@ def export_court(
     teams_dir=None,
     manifests_dir=None,
     min_flight_confidence=0.0,
+    use_resolved=True,
     log=print,
 ):
     """Build a win/outcome-free court sidecar; skip unusable caches with a diagnostic.
 
-    Only watch-eligible sets with checked data are exported. No cache or video is written.
+    Prefers sibling ``sN-rM.resolved.json`` (and paired ``.resolved.trajectories.json``) when
+    ``use_resolved`` is true; falls back to raw ``sN-rM.contacts.json``. Only watch-eligible
+    sets with checked data are exported. No cache or video is written.
     """
     if not is_confidence(min_flight_confidence):
         raise ValueError('min_flight_confidence must be between 0 and 1')
@@ -541,6 +694,8 @@ def export_court(
         if landings['match_file'] != match_file or landings.get('dataset') not in (None, dataset):
             raise ValueError(f'{landings_path.name}: labels belong to a different match or dataset')
 
+    review_path = touch_review_sidecar_path(log_path)
+    review_sha = file_sha256(review_path) if review_path.is_file() else None
     cache = Path(work_dir or WORK_DIR, *dataset.split('/'), match_file, 'rallies')
     out_sets = []
     for replay_set in replay_sets:
@@ -548,10 +703,16 @@ def export_court(
         if not replay_set['eligible']:
             log(f'[WARN] set {number}: the match log is not eligible for watch playback')
             continue
-        candidates = [
-            (rally, cache / f'{rally["id"]}.contacts.json') for rally in replay_set['rallies']
-        ]
-        cached_rallies = [(rally, path) for rally, path in candidates if path.is_file()]
+        prev_end = 0.0
+        cached_rallies = []
+        for rally in replay_set['rallies']:
+            resolved_path = cache / f'{rally["id"]}.resolved.json'
+            raw_path = cache / f'{rally["id"]}.contacts.json'
+            if use_resolved and resolved_path.is_file():
+                cached_rallies.append((rally, resolved_path, prev_end, True))
+            elif raw_path.is_file():
+                cached_rallies.append((rally, raw_path, prev_end, False))
+            prev_end = rally['end']
         if not cached_rallies:
             continue
         entry = get_set(manifest, number)
@@ -569,7 +730,26 @@ def export_court(
             if switch is not None:
                 entry = {**entry, 'side_changes': [switch]}
         rallies = []
-        for rally, path in cached_rallies:
+        for rally, path, p_end, is_resolved in cached_rallies:
+            if is_resolved:
+                raw_path = cache / f'{rally["id"]}.contacts.json'
+                stale = _stale_resolved_reason(
+                    path, raw_path, review_sha, entry.get('t_offset_s', 0.0)
+                )
+                if stale is not None:
+                    if raw_path.is_file():
+                        log(
+                            f'[WARN] {rally["id"]}: resolved touches are stale '
+                            f'({stale}; re-run resolve-touches); falling back to raw contacts'
+                        )
+                        path = raw_path
+                        is_resolved = False
+                    else:
+                        log(
+                            f'[WARN] {rally["id"]}: resolved touches are stale '
+                            f'({stale}; re-run resolve-touches); skipping rally'
+                        )
+                        continue
             try:
                 item = _export_rally(
                     rally,
@@ -580,6 +760,8 @@ def export_court(
                     teams_dir,
                     min_flight_confidence,
                     log,
+                    prev_end=p_end,
+                    is_resolved=is_resolved,
                 )
             except (OSError, EOFError, ValueError, zlib.error) as exc:
                 log(f'[WARN] {rally["id"]}: skipping unusable rally evidence: {exc}')

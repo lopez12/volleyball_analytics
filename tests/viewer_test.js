@@ -25,53 +25,25 @@ assert.strictEqual(viewer.repeatRally(set, 32).start, 30);
 assert.strictEqual(viewer.snapshotIndex({rallies: [{start: 0, end: 0}, {start: 0, end: 0}]}, 0), 2);
 assert.strictEqual(viewer.validatePayload({sets: [], names: {}}), false);
 
-var loggedRally = {tokens: ['5R#', '12E#', '8A-'], outcome: {result: 'lost', cause: null}};
-var alignedTouches = [
-    {team: 'own'}, {team: 'opponent'}, {team: 'own'}, {team: 'own'}
-];
-var comparison = viewer.reconcileCourtTouches(alignedTouches, loggedRally);
-assert.strictEqual(comparison.aligned, true);
-assert.deepStrictEqual(comparison.labels, loggedRally.tokens);
-assert.deepStrictEqual(comparison.counts, {own: 3, opponent: 1, unknown: 0});
-[
-    [{team: 'own'}, {team: 'own'}], // missed own-side contact
-    [{team: 'own'}, {team: 'own'}, {team: 'own'}, {team: 'own'}], // extra own-side contact
-    [{team: 'own'}, {team: 'opponent'}, {team: 'unknown'}, {team: 'own'}], // uncertain side
-    [{team: 'own'}, {team: 'opponent'}, {team: 'opponent'}, {team: 'own'}] // wrong side
-].forEach(function (markers) {
-    comparison = viewer.reconcileCourtTouches(markers, loggedRally);
-    assert.strictEqual(comparison.aligned, false);
-    assert.deepStrictEqual(comparison.labels, []);
+// Court asset validation requires touch source ('review' | 'log_aligned' | 'model').
+var courtSet = {rallies: [{id: 's1-r1', start: 10, end: 15}, {id: 's1-r2', start: 30, end: 38}]};
+function validCourtData(source, t0) {
+    return {
+        kind: 'va-court-set', schema_version: 1, video_id: undefined, hz: 5,
+        rallies: [{
+            rally_id: 's1-r1', t0: t0 === undefined ? 8.5 : t0, end: 15,
+            players: [], ball: [], net_crossings: [], landing: null,
+            touches: [{t: 8.7, team: 'own', jersey: '7', court_xy_m: [3, 4], source: source}]
+        }]
+    };
+}
+['review', 'log_aligned', 'model'].forEach(function (src) {
+    var parsed = viewer.courtAsset(validCourtData(src), courtSet);
+    assert.strictEqual(parsed.get('s1-r1').item.touches[0].source, src);
 });
-comparison = viewer.reconcileCourtTouches(
-    [{team: 'opponent'}],
-    {tokens: [], outcome: {result: 'won', cause: 'se'}}
-);
-assert.strictEqual(comparison.aligned, false);
-assert.strictEqual(comparison.consistent, true);
-assert.strictEqual(comparison.serveError, true);
-assert.strictEqual(comparison.expected, 0);
-comparison = viewer.reconcileCourtTouches(
-    [{team: 'own'}],
-    {tokens: [], outcome: {result: 'won', cause: 'se'}}
-);
-assert.strictEqual(comparison.consistent, false);
-comparison = viewer.reconcileCourtTouches(
-    [{team: 'own'}, {team: 'opponent'}, {team: 'other'}, {team: 'own'}],
-    loggedRally
-);
-assert.strictEqual(comparison.aligned, false);
-assert.strictEqual(comparison.counts.unknown, 1);
-comparison = viewer.reconcileCourtTouches(
-    [{team: 'opponent'}],
-    {tokens: null, outcome: {result: 'won', cause: 'se'}}
-);
-assert.strictEqual(comparison.available, false);
-assert.strictEqual(comparison.consistent, false);
-assert.strictEqual(comparison.aligned, false);
-comparison = viewer.reconcileCourtTouches([], {tokens: [], outcome: {result: 'lost'}});
-assert.strictEqual(comparison.consistent, true);
-assert.strictEqual(comparison.aligned, false);
+assert.throws(function () { viewer.courtAsset(validCourtData('invalid'), courtSet); });
+assert.throws(function () { viewer.courtAsset(validCourtData(undefined), courtSet); });
+assert.throws(function () { viewer.courtAsset(validCourtData('review', 11), courtSet); });
 
 var invalid = JSON.parse(JSON.stringify(payload));
 invalid.sets[0].rallies[0].end = Infinity;
@@ -325,4 +297,35 @@ assertDroppedTouchEvents(function (bad) {
     bad.sets[0].touch_events[0][0].players[0].number = '99';
 });
 assertDroppedTouchEvents(function (bad) { bad.sets[0].touch_events[0][0].team.rating = 11; });
-console.log('Viewer tests passed: boundaries, rewind, zero-duration, navigation, first-play seeks, unavailable clocks, readiness, buffering, set resets, validation, touch events and failure.');
+// Pseudo-3D projection and height evaluation (#78 M3).
+var nearL = viewer.project3d(0, 0, 0);
+var nearR = viewer.project3d(9, 0, 0);
+var farL = viewer.project3d(0, 18, 0);
+var farR = viewer.project3d(9, 18, 0);
+assert(Math.abs(viewer.project3d(4.5, 9, 0).u - 4.5) < 1e-6);
+assert(nearR.u - nearL.u > farR.u - farL.u); // perspective foreshortening
+assert(nearL.v > farL.v); // near baseline below far baseline
+var lowMid = viewer.project3d(4.5, 9, 0);
+var highMid = viewer.project3d(4.5, 9, 4);
+assert(highMid.v < lowMid.v); // higher z projects higher (smaller SVG y)
+assert(viewer.project3d(4.5, -100, 0).depth >= 2); // clamped safe depth
+var trustedFlight = {
+    from_t: 10.0, to_t: 11.0, needs_review: false,
+    fit: {t0: 10.0, p0_m: [1, 2, 2], v0_mps: [3, 5, 6], g_mps2: 9.81}
+};
+var apexPt = viewer.ballPoint3d(trustedFlight, 10.5);
+assert.strictEqual(apexPt.flat, false);
+assert(Math.abs(apexPt.x - 2.5) < 1e-6 && Math.abs(apexPt.y - 4.5) < 1e-6);
+assert(apexPt.z > 3.7 && apexPt.z < 3.8);
+var groundClamp = viewer.ballPoint3d(trustedFlight, 12.0);
+assert.strictEqual(groundClamp.flat, false);
+assert.strictEqual(groundClamp.z, 0);
+var reviewFlight = {
+    from_t: 10.0, to_t: 11.0, needs_review: true,
+    fit: {t0: 10.0, p0_m: [1, 2, 2], v0_mps: [3, 5, 6], g_mps2: 9.81}
+};
+var flatPt = viewer.ballPoint3d(reviewFlight, 10.5);
+assert.strictEqual(flatPt.flat, true);
+assert.strictEqual(flatPt.z, 0);
+assert(Math.abs(flatPt.x - 2.5) < 1e-6 && Math.abs(flatPt.y - 4.5) < 1e-6);
+console.log('Viewer tests passed: boundaries, rewind, zero-duration, navigation, first-play seeks, unavailable clocks, readiness, buffering, set resets, validation, touch events, pseudo-3D and failure.');

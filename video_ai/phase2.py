@@ -54,6 +54,14 @@ def trajectories_path(dataset, rally_id, work_dir=None):
     return contacts.with_name(contacts.name.replace('.contacts.json', '.trajectories.json'))
 
 
+def resolved_trajectories_path(dataset, rally_id, work_dir=None):
+    """Return the resolved trajectories file beside ``sN-rM.resolved.json``."""
+    contacts = rally_contacts_path(dataset, rally_id, work_dir)
+    return contacts.with_name(
+        contacts.name.replace('.contacts.json', '.resolved.trajectories.json')
+    )
+
+
 def topdown_path(dataset, rally_id, work_dir=None):
     """Return the top-down SVG beside the rally's trajectories file."""
     path = trajectories_path(dataset, rally_id, work_dir)
@@ -287,6 +295,7 @@ def run_rally(
     teams_dir=None,
     focal=None,
     strip=False,
+    resolved=False,
 ):
     """Fit, validate and write one rally's trajectories.
 
@@ -295,6 +304,8 @@ def run_rally(
             warning logged) here when not given.
         strip (bool): Also draw the landing/net overlay strip (``<sN-rM>.landing.jpg``); needs
             the video and the OpenCV extras.
+        resolved (bool): Read ``<sN-rM>.resolved.json`` (without corrections) and write
+            ``<sN-rM>.resolved.trajectories.json`` so raw Phase 2 caches stay untouched.
 
     Returns:
         dict: ``{'rally_id', 'doc', 'path', 'seconds'}``.
@@ -304,10 +315,19 @@ def run_rally(
     started = time.perf_counter()
     dataset = context.dataset
     rally_id = rally['rally_id']
-    contacts_file = rally_contacts_path(dataset, rally_id, work_dir)
+    raw_contacts_file = rally_contacts_path(dataset, rally_id, work_dir)
+    if resolved:
+        contacts_file = raw_contacts_file.with_name(
+            raw_contacts_file.name.replace('.contacts.json', '.resolved.json')
+        )
+        effective_corrections = False
+    else:
+        contacts_file = raw_contacts_file
+        effective_corrections = use_corrections
     if not contacts_file.is_file():
-        raise FileNotFoundError(f'{rally_id}: no {contacts_file.name}; run run-rallies first')
-    contacts_doc, issues = load_contacts(contacts_file, use_corrections, teams_dir)
+        hint = 'resolve-touches' if resolved else 'run-rallies'
+        raise FileNotFoundError(f'{rally_id}: no {contacts_file.name}; run {hint} first')
+    contacts_doc, issues = load_contacts(contacts_file, effective_corrections, teams_dir)
     if contacts_doc is None or has_errors(issues):
         raise ValueError('\n'.join(format_issues(str(contacts_file), issues)))
     detections_file = detections_path(dataset, rally_id, work_dir)
@@ -341,7 +361,7 @@ def run_rally(
 
     base = contacts_file.parent.parent
     corrections = corrections_path(contacts_file)
-    use_file = use_corrections and corrections.is_file()
+    use_file = effective_corrections and corrections.is_file()
     inputs = {
         'contacts': _relative(contacts_file, base),
         'contacts_sha256': file_sha256(contacts_file),
@@ -373,12 +393,21 @@ def run_rally(
     )
     if has_errors(issues):
         raise ValueError('\n'.join(format_issues(rally_id, issues)))
-    path = trajectories_path(dataset, rally_id, work_dir)
+    path = (
+        resolved_trajectories_path(dataset, rally_id, work_dir)
+        if resolved
+        else trajectories_path(dataset, rally_id, work_dir)
+    )
     write_json(path, doc)
     if svg:
         from video_ai.topdown import render_rally
 
-        write_text(topdown_path(dataset, rally_id, work_dir), render_rally(doc, contacts_doc))
+        svg_path = (
+            path.with_name(path.name.replace('.trajectories.json', '.topdown.svg'))
+            if resolved
+            else topdown_path(dataset, rally_id, work_dir)
+        )
+        write_text(svg_path, render_rally(doc, contacts_doc))
     if strip:
         from video_ai.review import render_sheet
 
@@ -408,6 +437,7 @@ def run_sample(
     teams_dir=None,
     log=print,
     strip=False,
+    resolved=False,
 ):
     """Run Phase 2 on every rally of a sample that has Phase 1 contacts (or only ``only``).
 
@@ -429,8 +459,15 @@ def run_sample(
     for rally in sample['rallies']:
         if only and rally['rally_id'] not in only:
             continue
-        if not only and not rally_contacts_path(dataset, rally['rally_id'], work_dir).is_file():
-            log(f'[SKIP] {rally["rally_id"]}: no contacts (run run-rallies first)')
+        raw_path = rally_contacts_path(dataset, rally['rally_id'], work_dir)
+        check_path = (
+            raw_path.with_name(raw_path.name.replace('.contacts.json', '.resolved.json'))
+            if resolved
+            else raw_path
+        )
+        if not only and not check_path.is_file():
+            hint = 'resolve-touches' if resolved else 'run-rallies'
+            log(f'[SKIP] {rally["rally_id"]}: no {check_path.name} (run {hint} first)')
             continue
         match_file = rally['match_file']
         if match_file not in contexts:
@@ -450,11 +487,93 @@ def run_sample(
             teams_dir,
             focals[match_file],
             strip,
+            resolved=resolved,
         )
         segments = result['doc']['segments']
         summary = ' '.join(_short(s) for s in segments)
         flagged = sum(s['needs_review'] for s in segments)
         log(f'{rally["rally_id"]}: {summary or "(none)"}  [{flagged} flagged]')
+        results.append(result)
+    return results
+
+
+def run_match(
+    dataset,
+    match_file,
+    *,
+    resolved=False,
+    only=None,
+    params=None,
+    use_corrections=True,
+    refresh_camera=False,
+    svg=False,
+    work_dir=None,
+    teams_dir=None,
+    log=print,
+):
+    """Run Phase 2 across all cached rallies of ``dataset`` / ``match_file``."""
+    from analytics import parse_log
+    from video_ai.common import WORK_DIR, match_log_path
+
+    rallies_dir = Path(work_dir or WORK_DIR, *dataset.split('/'), match_file, 'rallies')
+    suffix = '.resolved.json' if resolved else '.contacts.json'
+    files = sorted(rallies_dir.glob(f's*-r*{suffix}'))
+    if not files:
+        hint = 'resolve-touches' if resolved else 'run-rallies'
+        raise FileNotFoundError(f'no *{suffix} in {rallies_dir}; run {hint} first')
+
+    log_path = match_log_path(dataset, match_file, teams_dir)
+    replay_sets = parse_log(log_path.read_text(encoding='utf-8'))['replay']['sets']
+    by_local = {r['id']: (s['number'], r) for s in replay_sets for r in s['rallies']}
+    context = MatchContext(dataset, match_file, teams_dir)
+    focal = resolve_focal(context.manifest)
+    if focal['warning']:
+        log(f'[WARN] {match_file}: {focal["warning"]}')
+
+    results = []
+    for path in files:
+        local_id = path.name[: -len(suffix)]
+        rid = f'{match_file}:{local_id}'
+        if only and rid not in only and local_id not in only:
+            continue
+        if local_id not in by_local:
+            log(f'[SKIP] {rid}: not found in match log')
+            continue
+        if not only:
+            if not detections_path(dataset, rid, work_dir).is_file():
+                log(f'[SKIP] {rid}: no cached detections')
+                continue
+            if not refresh_camera and not camera_record_path(dataset, rid, work_dir).is_file():
+                log(f'[SKIP] {rid}: no cached camera sidecar (rerun with --refresh-camera)')
+                continue
+        s_num, r_obj = by_local[local_id]
+        rally = {
+            'rally_id': rid,
+            'match_file': match_file,
+            'set': s_num,
+            'rally': r_obj['number'],
+            'start': r_obj['start'],
+            'end': r_obj['end'],
+            'human_tokens': list(r_obj.get('tokens') or []),
+        }
+        result = run_rally(
+            context,
+            rally,
+            params,
+            use_corrections,
+            refresh_camera,
+            svg,
+            work_dir,
+            log,
+            teams_dir,
+            focal,
+            False,
+            resolved=resolved,
+        )
+        segments = result['doc']['segments']
+        summary = ' '.join(_short(s) for s in segments)
+        flagged = sum(s['needs_review'] for s in segments)
+        log(f'{rid}: {summary or "(none)"}  [{flagged} flagged]')
         results.append(result)
     return results
 

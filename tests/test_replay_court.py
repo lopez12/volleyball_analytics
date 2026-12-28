@@ -49,7 +49,7 @@ def test_bad_rally_is_omitted_without_losing_valid_neighbor(tmp_path, bad_eviden
     doc = _court_doc()
     rallies = doc['sets'][0]['rallies']
     if bad_evidence == 'stale_start':
-        rallies[0]['t0'] = 9
+        rallies[0]['t0'] = 11
     elif bad_evidence == 'future_landing':
         rallies[0]['landing']['t'] = 16
     elif bad_evidence == 'opponent_id':
@@ -127,3 +127,64 @@ def test_unexpected_keys_emit_r14_warnings_at_all_levels(tmp_path):
     assert 'won' in joined
     assert 1 in sets
     assert 'won' not in sets[1]['rallies'][0]
+
+
+def test_r14_validates_touch_source_and_preroll_t0(tmp_path):
+    sidecar = tmp_path / '01_test.court.json'
+    doc = _court_doc()
+    doc['sets'][0]['rallies'][0]['t0'] = 8.5  # valid pre-@t: serve (start=10, prev_end=0)
+    doc['sets'][0]['rallies'][0]['touches'] = [
+        {
+            't': 8.7,
+            'team': 'own',
+            'jersey': '7',
+            'court_xy_m': [4.5, 2.0],
+            'segment_contact_id': 1,
+            'source': 'review',
+        },
+        {
+            't': 11.0,
+            'team': 'opponent',
+            'jersey': None,
+            'court_xy_m': [4.5, 14.0],
+            'segment_contact_id': 2,
+            'source': 'log_aligned',
+        },
+        {
+            't': 12.0,
+            'team': 'own',
+            'jersey': None,
+            'court_xy_m': None,
+            'segment_contact_id': 3,
+            'source': 'model',
+        },
+    ]
+    sidecar.write_text(court_json(doc), encoding='utf-8')
+    replay = parse_log(LOG)['replay']
+    sets, warnings = load_court_sidecar(sidecar, replay, '01_test', {'7'})
+    assert warnings == [] and len(sets[1]['rallies']) == 2
+
+    # Invalid source rejected
+    bad = _court_doc()
+    bad['sets'][0]['rallies'][0]['touches'] = [
+        {
+            't': 11.0,
+            'team': 'own',
+            'jersey': '7',
+            'court_xy_m': [4.0, 5.0],
+            'segment_contact_id': 1,
+            'source': 'guess',
+        }
+    ]
+    sidecar.write_text(court_json(bad), encoding='utf-8')
+    sets_bad, warn_bad = load_court_sidecar(sidecar, replay, '01_test', {'7'})
+    assert [r['rally_id'] for r in sets_bad[1]['rallies']] == ['s1-r2']
+    assert 'invalid touch marker' in warn_bad[0]
+
+    # Pre-@t: t0 earlier than prev_rally.end rejected
+    bad_t0 = _court_doc()
+    bad_t0['sets'][0]['rallies'][1]['t0'] = 14.0  # prev rally ends at 15
+    sidecar.write_text(court_json(bad_t0), encoding='utf-8')
+    sets_t0, warn_t0 = load_court_sidecar(sidecar, replay, '01_test', {'7'})
+    assert [r['rally_id'] for r in sets_t0[1]['rallies']] == ['s1-r1']
+    assert 't0' in warn_t0[0]

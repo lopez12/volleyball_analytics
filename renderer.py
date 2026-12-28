@@ -1183,17 +1183,24 @@ def render_watch_page(
   <details id="replay-court" class="replay-court">
     <summary>Vista de cancha</summary>
     <div class="replay-court-body">
-      <p class="replay-muted">Reconstrucción aproximada · Nuestro equipo abajo</p>
+      <div class="replay-court-header">
+        <p class="replay-muted">Reconstrucción aproximada · Nuestro equipo abajo</p>
+        <div class="replay-court-modes" role="group" aria-label="Modo de vista de cancha">
+          <button type="button" class="replay-court-mode" data-court-mode="2d" aria-pressed="true">2D</button>
+          <button type="button" class="replay-court-mode" data-court-mode="3d" aria-pressed="false">3D</button>
+        </div>
+      </div>
       <div id="replay-court-status" class="replay-muted" role="status"></div>
       <svg id="replay-court-art" class="replay-court-art" viewBox="-2 -2 13 22"
            role="img" aria-label="Cancha vista desde arriba">
-        <rect class="replay-court-floor" x="0" y="0" width="9" height="18"/>
-        <path class="replay-court-lines" d="M0 6H9 M0 12H9"/>
-        <path class="replay-court-net" d="M-0.4 9H9.4"/>
+        <g id="replay-court-bg" aria-hidden="true">
+          <rect class="replay-court-floor" x="0" y="0" width="9" height="18"/>
+          <path class="replay-court-lines" d="M0 6H9 M0 12H9"/>
+          <path class="replay-court-net" d="M-0.4 9H9.4"/>
+        </g>
         <g id="replay-court-marks" aria-hidden="true"></g>
       </svg>
-      <p id="replay-court-touch" class="replay-muted replay-court-touch"></p>
-      <p class="replay-muted replay-court-legend"><span>● Equipo</span><span>○ Rival</span><span>◯ Toque</span><span>◇ Cruce de red</span><span>× Caída</span></p>
+      <p class="replay-muted replay-court-legend"><span>● Equipo</span><span>○ Rival</span><span>◯ Toque</span><span>◌ Estimado</span><span>◇ Red</span><span>× Caída</span><span class="replay-court-legend-3d" hidden>┆ Altura</span><span class="replay-court-legend-3d" hidden>◌ Plano</span></p>
     </div>
   </details>"""
     return f"""<!DOCTYPE html>

@@ -30,39 +30,6 @@
         return active || (index ? set.rallies[index - 1] : null);
     }
 
-    function reconcileCourtTouches(markers, rally) {
-        var counts = {own: 0, opponent: 0, unknown: 0};
-        markers.forEach(function (marker) {
-            if (Object.prototype.hasOwnProperty.call(counts, marker.team)) counts[marker.team]++;
-            else counts.unknown++;
-        });
-        var tokens = rally && Array.isArray(rally.tokens) ? rally.tokens : null;
-        var available = tokens !== null;
-        var outcome = rally && rally.outcome;
-        var serveError = !!(outcome && outcome.result === 'won' && outcome.cause === 'se');
-        var expected = available ? (serveError ? 0 : tokens.length) : null;
-        var consistent = false;
-        if (available) {
-            if (serveError) {
-                consistent = counts.own === 0 && counts.opponent === 1 && counts.unknown === 0;
-            } else if (expected === 0) {
-                consistent = counts.own === 0 && counts.unknown === 0;
-            } else {
-                consistent = counts.own === expected && counts.unknown === 0;
-            }
-        }
-        var aligned = available && !serveError && expected > 0 && consistent;
-        return {
-            aligned: aligned,
-            available: available,
-            serveError: serveError,
-            consistent: consistent,
-            expected: expected,
-            counts: counts,
-            labels: aligned ? tokens.slice() : []
-        };
-    }
-
     function touchEventIndex(events, time) {
         if (!Array.isArray(events) || !events.length || time < events[0].t) return -1;
         var low = 0;
@@ -327,10 +294,20 @@
             return Array.isArray(values) && values.length === size && values.every(finite);
         };
         var result = new Map();
+        var prevEnds = new Map();
+        var runningEnd = 0;
+        set.rallies.forEach(function (rally) {
+            prevEnds.set(rally.id, runningEnd);
+            runningEnd = rally.end;
+        });
         data.rallies.forEach(function (item) {
             var source = item && set.rallies.find(function (rally) { return rally.id === item.rally_id; });
-            function inWindow(t) { return finite(t) && source.start <= t && t <= source.end; }
-            if (!source || result.has(source.id) || item.t0 !== source.start || item.end !== source.end ||
+            var prevEnd = source ? prevEnds.get(source.id) : 0;
+            var minT0 = source ? Math.max(0, prevEnd, source.start - 10) : 0;
+            var validT0 = source && finite(item.t0) &&
+                item.t0 >= minT0 - 1e-8 && item.t0 <= source.start + 1e-8;
+            function inWindow(t) { return finite(t) && item.t0 - 1e-8 <= t && t <= source.end + 1e-8; }
+            if (!source || result.has(source.id) || !validT0 || item.end !== source.end ||
                     !Array.isArray(item.players) || !Array.isArray(item.ball) ||
                     !Array.isArray(item.touches) || !Array.isArray(item.net_crossings) ||
                     !item.players.every(function (player) {
@@ -348,15 +325,42 @@
                             (index === 0 || mark.t >= item.touches[index - 1].t) &&
                             (mark.team === 'own' || mark.team === 'opponent' || mark.team === 'unknown') &&
                             (mark.jersey === null || typeof mark.jersey === 'string') &&
-                            (mark.court_xy_m === null || points(mark.court_xy_m, 2));
+                            (mark.court_xy_m === null || points(mark.court_xy_m, 2)) &&
+                            (mark.source === 'review' || mark.source === 'log_aligned' ||
+                                mark.source === 'model');
                     }) || !item.net_crossings.every(function (mark) {
                         return mark && inWindow(mark.t) && finite(mark.x_m);
                     }) || (item.landing !== null && (!item.landing || !inWindow(item.landing.t) ||
                         !points(item.landing.court_xy_m, 2) ||
                         (item.landing.source !== 'human' && item.landing.source !== 'model')))) throw new Error('Invalid court rally');
-            result.set(source.id, {item: item});
+            result.set(source.id, {item: item, rally: source});
         });
+        result.netHeight = (data.court && finite(data.court.net_height_m) &&
+            data.court.net_height_m > 0) ? data.court.net_height_m : 2.24;
         return result;
+    }
+
+    function project3d(x, y, z) {
+        var dx = x - 4.5;
+        var dy = y + 20.0;
+        var dz = (z || 0) - 14.0;
+        var fy = 0.910151392;
+        var fz = -0.414275806;
+        var depth = Math.max(2, dy * fy + dz * fz);
+        var yc = dy * (-fz) + dz * fy;
+        var scale = 24.0 / depth;
+        return {u: 4.5 + scale * dx, v: 12.0 - scale * yc, scale: scale, depth: depth};
+    }
+
+    function ballPoint3d(piece, time) {
+        var dt = time - piece.fit.t0;
+        var x = piece.fit.p0_m[0] + piece.fit.v0_mps[0] * dt;
+        var y = piece.fit.p0_m[1] + piece.fit.v0_mps[1] * dt;
+        var g = (finite(piece.fit.g_mps2) && piece.fit.g_mps2 > 0) ? piece.fit.g_mps2 : 9.81;
+        var rawZ = piece.fit.p0_m[2] + piece.fit.v0_mps[2] * dt - 0.5 * g * dt * dt;
+        var hasHeight = !piece.needs_review && finite(piece.fit.p0_m[2]) &&
+            finite(piece.fit.v0_mps[2]) && finite(rawZ);
+        return {x: x, y: y, z: hasHeight ? Math.max(0, rawZ) : 0, flat: !hasHeight};
     }
 
     function playerPoint(samples, offset, stepped) {
@@ -378,15 +382,24 @@
     }
 
     function createCourtView(panel, readTime) {
+        var art = document.getElementById('replay-court-art');
+        var bg = document.getElementById('replay-court-bg');
         var marks = document.getElementById('replay-court-marks');
         var status = document.getElementById('replay-court-status');
-        var latestTouch = document.getElementById('replay-court-touch');
+        var modeButtons = Array.prototype.slice.call(panel.querySelectorAll('.replay-court-mode'));
+        var legend3d = Array.prototype.slice.call(panel.querySelectorAll('.replay-court-legend-3d'));
         var reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+        var mode = '2d';
+        try {
+            var savedMode = window.localStorage.getItem('va-court-mode');
+            if (savedMode === '2d' || savedMode === '3d') mode = savedMode;
+        } catch (error) {}
         var cache = new Map();
         var current = null;
         var frame = null;
         var suspended = false;
         var lastTime = null;
+        var lastBgMode = null;
 
         function setText(node, value) {
             if (node.textContent !== value) node.textContent = value;
@@ -394,7 +407,6 @@
         function clear(message) {
             if (marks.firstChild) marks.replaceChildren();
             setText(status, message);
-            setText(latestTouch, '');
             lastTime = null;
         }
         function svg(group, tag, klass, attrs, value) {
@@ -409,121 +421,323 @@
                 svg(group, 'circle', klass, {cx: point[0], cy: 18 - point[1], r: radius, opacity: opacity});
             }
         }
-        function comparisonMessage(comparison, rally, time, latestOwnTouchIndex) {
-            if (!comparison.available) return 'Toques detectados sin comparar con el registro.';
-            if (comparison.serveError) {
-                if (time <= rally.end) {
-                    return 'Comparación con el registro disponible al terminar la jugada.';
-                }
-                if (comparison.consistent) {
-                    return 'Saque errado rival: un contacto rival detectado; sin toque propio.';
-                }
-                return 'Diferencia: saque errado rival, se esperaba 1 contacto rival y 0 propios; detección ' +
-                    comparison.counts.own + ' equipo, ' + comparison.counts.opponent +
-                    ' rival, ' + comparison.counts.unknown + ' sin identificar. Revisar.';
+        function ptsAttr(coords) {
+            return coords.map(function (pt) {
+                return pt.u.toFixed(2) + ',' + pt.v.toFixed(2);
+            }).join(' ');
+        }
+        function paintBackground() {
+            if (!bg || lastBgMode === mode) return;
+            lastBgMode = mode;
+            var group = document.createDocumentFragment();
+            if (mode === '3d') {
+                var floorPts = [
+                    project3d(0, 0, 0), project3d(9, 0, 0),
+                    project3d(9, 18, 0), project3d(0, 18, 0)
+                ];
+                svg(group, 'polygon', 'replay-court-floor', {points: ptsAttr(floorPts)});
+                var lineSegs = [
+                    [0, 6, 9, 6], [0, 9, 9, 9], [0, 12, 9, 12]
+                ].map(function (seg) {
+                    var a = project3d(seg[0], seg[1], 0);
+                    var b = project3d(seg[2], seg[3], 0);
+                    return 'M' + a.u.toFixed(2) + ' ' + a.v.toFixed(2) +
+                        'L' + b.u.toFixed(2) + ' ' + b.v.toFixed(2);
+                }).join(' ');
+                svg(group, 'path', 'replay-court-lines', {d: lineSegs});
+            } else {
+                svg(group, 'rect', 'replay-court-floor', {x: 0, y: 0, width: 9, height: 18});
+                svg(group, 'path', 'replay-court-lines', {d: 'M0 6H9 M0 12H9'});
+                svg(group, 'path', 'replay-court-net', {d: 'M-0.4 9H9.4'});
             }
-            if (comparison.aligned) {
-                if (latestOwnTouchIndex >= 0) {
-                    return 'Último toque: ' + comparison.labels[latestOwnTouchIndex] +
-                        ' · alineado por orden, sin verificar visualmente.';
+            bg.replaceChildren(group);
+        }
+        function applyModeUI() {
+            modeButtons.forEach(function (button) {
+                button.setAttribute('aria-pressed', String(button.dataset.courtMode === mode));
+            });
+            legend3d.forEach(function (node) { node.hidden = mode !== '3d'; });
+            if (art) {
+                art.setAttribute('aria-label', mode === '3d' ?
+                    'Cancha en perspectiva 3D aproximada' : 'Cancha vista desde arriba');
+                art.setAttribute('viewBox', mode === '3d' ? '-1.6 4.2 12.2 14' : '-2 -2 13 22');
+                art.classList.toggle('replay-court-art--3d', mode === '3d');
+            }
+            paintBackground();
+        }
+        function courtEntryAt(asset, set, time) {
+            var active = repeatRally(set, time);
+            var entry = active && asset.get(active.id);
+            if (entry && entry.item.t0 <= time && time <= active.end + 1) {
+                return {rally: active, item: entry.item};
+            }
+            var found = null;
+            asset.forEach(function (val) {
+                if (val.item.t0 <= time && time < val.rally.start) {
+                    if (!found || val.item.t0 > found.item.t0) found = val;
                 }
-                return 'Etiquetas del registro alineadas por orden; falta confirmación visual.';
+            });
+            if (found) return found;
+            return active ? {rally: active, item: entry ? entry.item : null} : null;
+        }
+        function drawPlayer3d(group, item) {
+            var foot = project3d(item.x, item.y, 0);
+            var head = project3d(item.x, item.y, 1.35);
+            var r = Math.max(0.24, 0.42 * head.scale);
+            svg(group, 'ellipse', 'replay-court-player-foot', {
+                cx: foot.u, cy: foot.v, rx: r * 0.8, ry: r * 0.35, opacity: item.opacity
+            });
+            svg(group, 'circle', 'replay-court-' + item.team, {
+                cx: head.u, cy: head.v, r: r, opacity: item.opacity
+            });
+            if (item.team === 'own' && typeof item.jersey === 'string') {
+                svg(group, 'text', 'replay-court-jersey', {
+                    x: head.u, y: head.v, opacity: item.opacity,
+                    'font-size': Math.max(0.36, 0.56 * head.scale).toFixed(2)
+                }, item.jersey);
             }
-            if (time > rally.end) {
-                var expectedLabel = comparison.expected === 1 ? '1 toque propio' :
-                    comparison.expected + ' toques propios';
-                return 'Diferencia: registro ' + expectedLabel +
-                    '; detección ' + comparison.counts.own + ' equipo, ' +
-                    comparison.counts.opponent + ' rival, ' + comparison.counts.unknown +
-                    ' sin identificar. Revisar; no se asignan jugadores.';
+        }
+        function drawTouch3d(group, mark) {
+            var p = project3d(mark.court_xy_m[0], mark.court_xy_m[1], 0);
+            var klass = 'replay-court-contact replay-court-contact-' + mark.team +
+                ' replay-court-contact-src-' + mark.source;
+            var r = Math.max(0.14, 0.22 * p.scale);
+            svg(group, 'ellipse', klass, {cx: p.u, cy: p.v, rx: r * 1.15, ry: r * 0.65});
+            if (mark.team === 'own' && typeof mark.jersey === 'string') {
+                svg(group, 'text', 'replay-court-contact-label', {
+                    x: p.u + r * 1.4, y: p.v - r * 1.1,
+                    'font-size': Math.max(0.36, 0.52 * p.scale).toFixed(2)
+                }, mark.jersey);
             }
-            return 'Comparación con el registro pendiente; no se infieren jugadores.';
+        }
+        function drawLanding3d(group, landing) {
+            var p = project3d(landing.court_xy_m[0], landing.court_xy_m[1], 0);
+            var klass = landing.source === 'human' ? 'replay-court-floor-human' :
+                'replay-court-floor-model';
+            svg(group, 'text', klass, {
+                x: p.u, y: p.v, 'font-size': Math.max(0.7, 1.05 * p.scale).toFixed(2)
+            }, '×');
+        }
+        function drawNet3d(group, netH, crossings, time) {
+            var bl = project3d(-0.3, 9, 0);
+            var br = project3d(9.3, 9, 0);
+            var tr = project3d(9.3, 9, netH);
+            var tl = project3d(-0.3, 9, netH);
+            var midL = project3d(-0.3, 9, netH * 0.55);
+            var midR = project3d(9.3, 9, netH * 0.55);
+            svg(group, 'polygon', 'replay-court-net-plane', {points: ptsAttr([bl, br, tr, tl])});
+            svg(group, 'line', 'replay-court-net-mesh', {
+                x1: midL.u, y1: midL.v, x2: midR.u, y2: midR.v
+            });
+            svg(group, 'line', 'replay-court-net-post', {x1: bl.u, y1: bl.v, x2: tl.u, y2: tl.v});
+            svg(group, 'line', 'replay-court-net-post', {x1: br.u, y1: br.v, x2: tr.u, y2: tr.v});
+            svg(group, 'line', 'replay-court-net', {x1: tl.u, y1: tl.v, x2: tr.u, y2: tr.v});
+            [0, 9].forEach(function (ax) {
+                var a0 = project3d(ax, 9, netH);
+                var a1 = project3d(ax, 9, netH + 0.8);
+                svg(group, 'line', 'replay-court-net-antenna', {
+                    x1: a0.u, y1: a0.v, x2: a1.u, y2: a1.v
+                });
+            });
+            crossings.forEach(function (mark) {
+                if (mark.t > time) return;
+                var zCross = finite(mark.height_above_tape_m) ?
+                    netH + mark.height_above_tape_m : netH;
+                var p = project3d(mark.x_m, 9, Math.max(0, zCross));
+                var size = Math.max(0.24, 0.34 * p.scale);
+                svg(group, 'rect', 'replay-court-crossing', {
+                    x: p.u - size / 2, y: p.v - size / 2, width: size, height: size,
+                    transform: 'rotate(45 ' + p.u.toFixed(2) + ' ' + p.v.toFixed(2) + ')'
+                });
+            });
+        }
+        function paint3d(group, item, active, time, stepped, netH) {
+            var farPlayers = [];
+            var nearPlayers = [];
+            item.players.forEach(function (player) {
+                var point = playerPoint(player.xy_dm, (time - item.t0) * 5, stepped);
+                if (!point || !point.every(finite)) return;
+                var rec = {
+                    team: player.team, jersey: player.jersey,
+                    x: point[0], y: point[1], opacity: point[2]
+                };
+                if (rec.y >= 9) farPlayers.push(rec);
+                else nearPlayers.push(rec);
+            });
+            farPlayers.sort(function (a, b) { return b.y - a.y; });
+            nearPlayers.sort(function (a, b) { return b.y - a.y; });
+
+            var landingVisible = item.landing && item.landing.t <= time;
+            if (landingVisible && item.landing.court_xy_m[1] >= 9) {
+                drawLanding3d(group, item.landing);
+            }
+            item.touches.forEach(function (mark) {
+                if (mark.t <= time && mark.court_xy_m && mark.court_xy_m[1] >= 9) {
+                    drawTouch3d(group, mark);
+                }
+            });
+            farPlayers.forEach(function (p) { drawPlayer3d(group, p); });
+
+            drawNet3d(group, netH, item.net_crossings, time);
+
+            if (landingVisible && item.landing.court_xy_m[1] < 9) {
+                drawLanding3d(group, item.landing);
+            }
+            item.touches.forEach(function (mark) {
+                if (mark.t <= time && mark.court_xy_m && mark.court_xy_m[1] < 9) {
+                    drawTouch3d(group, mark);
+                }
+            });
+            nearPlayers.forEach(function (p) { drawPlayer3d(group, p); });
+
+            var piece = item.ball.find(function (flight) {
+                return flight.from_t <= time && time < flight.to_t;
+            });
+            var flatBall = false;
+            if (piece) {
+                var b = ballPoint3d(piece, time);
+                flatBall = b.flat;
+                if (!b.flat) {
+                    var sh = project3d(b.x, b.y, 0);
+                    var bp = project3d(b.x, b.y, b.z);
+                    var sr = Math.max(0.14, 0.24 * sh.scale * Math.max(0.55, 1 - b.z / 12));
+                    svg(group, 'ellipse', 'replay-court-shadow', {
+                        cx: sh.u, cy: sh.v, rx: sr * 1.2, ry: sr * 0.65
+                    });
+                    if (b.z > 0.15) {
+                        svg(group, 'line', 'replay-court-drop', {
+                            x1: sh.u, y1: sh.v, x2: bp.u, y2: bp.v
+                        });
+                    }
+                    if (!stepped) {
+                        var tStart = Math.max(piece.from_t, time - 0.45);
+                        if (time > tStart) {
+                            var trail = [];
+                            for (var step = 0; step <= 8; step++) {
+                                var ts = tStart + (time - tStart) * (step / 8);
+                                var ps = ballPoint3d(piece, ts);
+                                trail.push(project3d(ps.x, ps.y, ps.z));
+                            }
+                            svg(group, 'polyline', 'replay-court-trail', {
+                                fill: 'none', points: ptsAttr(trail)
+                            });
+                        }
+                    }
+                    svg(group, 'circle', 'replay-court-ball', {
+                        cx: bp.u, cy: bp.v, r: Math.max(0.15, 0.26 * bp.scale)
+                    });
+                } else {
+                    var fp = project3d(b.x, b.y, 0);
+                    if (!stepped) {
+                        var ftStart = Math.max(piece.from_t, time - 0.45);
+                        if (time > ftStart) {
+                            var fTrail = [];
+                            for (var fStep = 0; fStep <= 8; fStep++) {
+                                var fts = ftStart + (time - ftStart) * (fStep / 8);
+                                var fps = ballPoint3d(piece, fts);
+                                fTrail.push(project3d(fps.x, fps.y, 0));
+                            }
+                            svg(group, 'polyline', 'replay-court-trail replay-court-trail-flat', {
+                                fill: 'none', points: ptsAttr(fTrail), opacity: 0.7
+                            });
+                        }
+                    }
+                    svg(group, 'circle', 'replay-court-ball replay-court-ball-flat', {
+                        cx: fp.u, cy: fp.v, r: Math.max(0.15, 0.24 * fp.scale), opacity: 0.75
+                    });
+                }
+            }
+            return flatBall;
         }
         function paint(asset, time) {
             if (time === lastTime) return;
-            var active = repeatRally(current.set, time);
-            var entry = active && asset.get(active.id);
-            if (!entry) {
+            paintBackground();
+            var hit = courtEntryAt(asset, current.set, time);
+            var active = hit && hit.rally;
+            var item = hit && hit.item;
+            if (!item) {
                 clear(active ? 'Sin datos de cancha para Jugada ' + active.number + '.' :
                     'Sin reconstrucción para este momento.');
                 return;
             }
             lastTime = time;
-            var item = entry.item;
-            var comparison = reconcileCourtTouches(item.touches, active);
             if (time > active.end + 1) {
                 clear('Jugada ' + active.number + ' · reproducción finalizada.');
-                setText(latestTouch, comparisonMessage(comparison, active, time, -1));
                 lastTime = time;
                 return;
             }
-            setText(status, 'Jugada ' + active.number);
+            var statusMsg = 'Jugada ' + active.number;
             var group = document.createDocumentFragment();
+            var flatBall = false;
             if (time <= active.end) {
                 var stepped = reduced.matches;
-                item.players.forEach(function (player) {
-                    var point = playerPoint(player.xy_dm, (time - item.t0) * 5, stepped);
-                    if (!point) return;
-                    circle(group, 'replay-court-' + player.team, point.slice(0, 2), 0.38, point[2]);
-                    if (comparison.aligned && player.team === 'own' && typeof player.jersey === 'string') {
-                        svg(group, 'text', 'replay-court-jersey',
-                            {x: point[0], y: 18 - point[1], opacity: point[2]}, player.jersey);
-                    }
-                });
-                item.net_crossings.forEach(function (mark) {
-                    if (mark.t > time) return;
-                    svg(group, 'rect', 'replay-court-crossing', {
-                        x: mark.x_m - 0.16, y: 8.84, width: 0.32, height: 0.32,
-                        transform: 'rotate(45 ' + mark.x_m + ' 9)'
-                    });
-                });
-                var ownTouchIndex = 0;
-                var latestOwnTouchIndex = -1;
-                item.touches.forEach(function (mark) {
-                    if (mark.t > time) return;
-                    var touchIndex = mark.team === 'own' ? ownTouchIndex++ : -1;
-                    if (touchIndex >= 0) latestOwnTouchIndex = touchIndex;
-                    if (!mark.court_xy_m) return;
-                    var klass = 'replay-court-contact replay-court-contact-' + mark.team;
-                    if (comparison.available && !comparison.consistent) klass += ' replay-court-contact-review';
-                    else if (comparison.aligned && touchIndex >= 0) klass += ' replay-court-contact-aligned';
-                    circle(group, klass, mark.court_xy_m, 0.18, 1);
-                    if (comparison.aligned && touchIndex >= 0) {
-                        svg(group, 'text', 'replay-court-contact-label', {
-                            x: mark.court_xy_m[0] + 0.24, y: 18 - mark.court_xy_m[1] - 0.24
-                        }, comparison.labels[touchIndex]);
-                    }
-                });
-                setText(latestTouch, comparisonMessage(comparison, active, time, latestOwnTouchIndex));
-                var piece = item.ball.find(function (flight) {
-                    return flight.from_t <= time && time < flight.to_t;
-                });
-                if (piece) {
-                    var point = ballPoint(piece, time);
-                    var faded = piece.needs_review ? 0.55 : 1;
-                    if (!stepped) {
-                        var tail = ballPoint(piece, Math.max(piece.from_t, time - 0.45));
-                        if (tail.every(finite) && point.every(finite) &&
-                                (tail[0] !== point[0] || tail[1] !== point[1])) {
-                            svg(group, 'line', 'replay-court-trail', {
-                                x1: tail[0], y1: 18 - tail[1], x2: point[0], y2: 18 - point[1],
-                                opacity: faded
-                            });
+                if (mode === '3d') {
+                    flatBall = paint3d(group, item, active, time, stepped, asset.netHeight || 2.24);
+                } else {
+                    item.players.forEach(function (player) {
+                        var point = playerPoint(player.xy_dm, (time - item.t0) * 5, stepped);
+                        if (!point) return;
+                        circle(group, 'replay-court-' + player.team, point.slice(0, 2), 0.38, point[2]);
+                        if (player.team === 'own' && typeof player.jersey === 'string') {
+                            svg(group, 'text', 'replay-court-jersey',
+                                {x: point[0], y: 18 - point[1], opacity: point[2]}, player.jersey);
                         }
+                    });
+                    item.net_crossings.forEach(function (mark) {
+                        if (mark.t > time) return;
+                        svg(group, 'rect', 'replay-court-crossing', {
+                            x: mark.x_m - 0.16, y: 8.84, width: 0.32, height: 0.32,
+                            transform: 'rotate(45 ' + mark.x_m + ' 9)'
+                        });
+                    });
+                    item.touches.forEach(function (mark) {
+                        if (mark.t > time || !mark.court_xy_m) return;
+                        var klass = 'replay-court-contact replay-court-contact-' + mark.team +
+                            ' replay-court-contact-src-' + mark.source;
+                        circle(group, klass, mark.court_xy_m, 0.18, 1);
+                        if (mark.team === 'own' && typeof mark.jersey === 'string') {
+                            svg(group, 'text', 'replay-court-contact-label', {
+                                x: mark.court_xy_m[0] + 0.24, y: 18 - mark.court_xy_m[1] - 0.24
+                            }, mark.jersey);
+                        }
+                    });
+                    var piece = item.ball.find(function (flight) {
+                        return flight.from_t <= time && time < flight.to_t;
+                    });
+                    if (piece) {
+                        var point = ballPoint(piece, time);
+                        var faded = piece.needs_review ? 0.55 : 1;
+                        if (!stepped) {
+                            var tail = ballPoint(piece, Math.max(piece.from_t, time - 0.45));
+                            if (tail.every(finite) && point.every(finite) &&
+                                    (tail[0] !== point[0] || tail[1] !== point[1])) {
+                                svg(group, 'line', 'replay-court-trail', {
+                                    x1: tail[0], y1: 18 - tail[1], x2: point[0], y2: 18 - point[1],
+                                    opacity: faded
+                                });
+                            }
+                        }
+                        circle(group, 'replay-court-ball', point, 0.22, faded);
                     }
-                    circle(group, 'replay-court-ball', point, 0.22, faded);
                 }
             } else {
-                setText(latestTouch, comparisonMessage(comparison, active, time, -1));
+                if (mode === '3d' && item.landing && item.landing.t <= time) {
+                    drawLanding3d(group, item.landing);
+                }
             }
             if (item.landing && item.landing.t <= time) {
-                var floor = item.landing.court_xy_m;
-                var klass = item.landing.source === 'human' ? 'replay-court-floor-human' :
-                    'replay-court-floor-model';
-                svg(group, 'text', klass, {x: floor[0], y: 18 - floor[1]}, '×');
-                setText(status, 'Jugada ' + active.number + ' · ' +
-                    (item.landing.source === 'human' ? 'Caída marcada' : 'Caída estimada'));
+                if (mode !== '3d') {
+                    var floor = item.landing.court_xy_m;
+                    var klass = item.landing.source === 'human' ? 'replay-court-floor-human' :
+                        'replay-court-floor-model';
+                    svg(group, 'text', klass, {x: floor[0], y: 18 - floor[1]}, '×');
+                }
+                statusMsg += ' · ' + (item.landing.source === 'human' ?
+                    'Caída marcada' : 'Caída estimada');
+            } else if (flatBall) {
+                statusMsg += ' · altura no disponible (plano)';
             }
+            setText(status, statusMsg);
             marks.replaceChildren(group);
         }
         function stopFrame() {
@@ -575,6 +789,18 @@
             paint(entry.rallies, time);
             schedule(entry.rallies);
         }
+        modeButtons.forEach(function (button) {
+            button.addEventListener('click', function () {
+                var next = button.dataset.courtMode;
+                if ((next !== '2d' && next !== '3d') || next === mode) return;
+                mode = next;
+                try { window.localStorage.setItem('va-court-mode', mode); } catch (error) {}
+                applyModeUI();
+                lastTime = null;
+                refresh();
+            });
+        });
+        applyModeUI();
         panel.addEventListener('toggle', function () {
             if (!panel.open && current) {
                 var url = current.set.court_url;
@@ -597,7 +823,8 @@
 
     var exported = {
         snapshotIndex: snapshotIndex, nextRally: nextRally, repeatRally: repeatRally,
-        touchEventIndex: touchEventIndex, reconcileCourtTouches: reconcileCourtTouches,
+        touchEventIndex: touchEventIndex, courtAsset: courtAsset,
+        project3d: project3d, ballPoint3d: ballPoint3d,
         effectiveSnapshot: effectiveSnapshot,
         validTouchEvents: validTouchEvents, validatePayload: validatePayload,
         Controller: Controller
