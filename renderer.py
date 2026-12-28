@@ -1200,8 +1200,7 @@ def render_watch_page(
         </g>
         <g id="replay-court-marks" aria-hidden="true"></g>
       </svg>
-      <p id="replay-court-touch" class="replay-muted replay-court-touch"></p>
-      <p class="replay-muted replay-court-legend"><span>● Equipo</span><span>○ Rival</span><span>◯ Toque</span><span>◌ Estimado</span><span>◇ Cruce de red</span><span>× Caída</span><span class="replay-court-legend-3d" hidden>┆ Altura aprox.</span><span class="replay-court-legend-3d" hidden>◌ Sin altura (plano)</span></p>
+      <p class="replay-muted replay-court-legend"><span>● Equipo</span><span>○ Rival</span><span>◯ Toque</span><span>◌ Estimado</span><span>◇ Red</span><span>× Caída</span><span class="replay-court-legend-3d" hidden>┆ Altura</span><span class="replay-court-legend-3d" hidden>◌ Plano</span></p>
     </div>
   </details>"""
     return f"""<!DOCTYPE html>

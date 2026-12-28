@@ -386,7 +386,6 @@
         var bg = document.getElementById('replay-court-bg');
         var marks = document.getElementById('replay-court-marks');
         var status = document.getElementById('replay-court-status');
-        var latestTouch = document.getElementById('replay-court-touch');
         var modeButtons = Array.prototype.slice.call(panel.querySelectorAll('.replay-court-mode'));
         var legend3d = Array.prototype.slice.call(panel.querySelectorAll('.replay-court-legend-3d'));
         var reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -408,7 +407,6 @@
         function clear(message) {
             if (marks.firstChild) marks.replaceChildren();
             setText(status, message);
-            setText(latestTouch, '');
             lastTime = null;
         }
         function svg(group, tag, klass, attrs, value) {
@@ -462,25 +460,10 @@
             if (art) {
                 art.setAttribute('aria-label', mode === '3d' ?
                     'Cancha en perspectiva 3D aproximada' : 'Cancha vista desde arriba');
+                art.setAttribute('viewBox', mode === '3d' ? '-1.6 4.2 12.2 14' : '-2 -2 13 22');
+                art.classList.toggle('replay-court-art--3d', mode === '3d');
             }
             paintBackground();
-        }
-        function touchSourceLabel(source) {
-            if (source === 'review') return 'revisado';
-            if (source === 'log_aligned') return 'alineado al registro';
-            return 'estimado';
-        }
-        function touchMessage(mark) {
-            if (!mark) return '';
-            var who;
-            if (mark.team === 'own') {
-                who = typeof mark.jersey === 'string' ? '#' + mark.jersey : 'equipo';
-            } else if (mark.team === 'opponent') {
-                who = 'rival';
-            } else {
-                who = 'sin identificar';
-            }
-            return 'Último toque: ' + who + ' · ' + touchSourceLabel(mark.source) + '.';
         }
         function courtEntryAt(asset, set, time) {
             var active = repeatRally(set, time);
@@ -680,23 +663,16 @@
             lastTime = time;
             if (time > active.end + 1) {
                 clear('Jugada ' + active.number + ' · reproducción finalizada.');
-                var finalMark = item.touches.length ? item.touches[item.touches.length - 1] : null;
-                setText(latestTouch, touchMessage(finalMark));
                 lastTime = time;
                 return;
             }
             var statusMsg = 'Jugada ' + active.number;
             var group = document.createDocumentFragment();
-            var latestMark = null;
-            item.touches.forEach(function (mark) {
-                if (mark.t <= time) latestMark = mark;
-            });
             var flatBall = false;
             if (time <= active.end) {
                 var stepped = reduced.matches;
                 if (mode === '3d') {
                     flatBall = paint3d(group, item, active, time, stepped, asset.netHeight || 2.24);
-                    setText(latestTouch, touchMessage(latestMark));
                 } else {
                     item.players.forEach(function (player) {
                         var point = playerPoint(player.xy_dm, (time - item.t0) * 5, stepped);
@@ -725,7 +701,6 @@
                             }, mark.jersey);
                         }
                     });
-                    setText(latestTouch, touchMessage(latestMark));
                     var piece = item.ball.find(function (flight) {
                         return flight.from_t <= time && time < flight.to_t;
                     });
@@ -746,7 +721,6 @@
                     }
                 }
             } else {
-                setText(latestTouch, touchMessage(latestMark));
                 if (mode === '3d' && item.landing && item.landing.t <= time) {
                     drawLanding3d(group, item.landing);
                 }

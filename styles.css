@@ -264,6 +264,7 @@
     border-radius: 8px;
     background: var(--surface-2);
 }
+.replay-court-art--3d { max-width: 22rem; }
 .replay-court-floor { fill: var(--surface-3); stroke: var(--text-soft); stroke-width: 0.06; }
 .replay-court-lines { stroke: var(--text-soft); stroke-width: 0.06; stroke-dasharray: 0.16 0.12; }
 .replay-court-net { stroke: var(--text-main); stroke-width: 0.1; }
@@ -313,8 +314,16 @@
 .replay-court-trail-flat { stroke: var(--text-soft); stroke-dasharray: 0.16 0.12; }
 .replay-court-player-foot { fill: var(--text-soft); fill-opacity: 0.45; }
 .replay-court-legend-3d[hidden] { display: none; }
-.replay-court-touch { min-height: 1.3em; }
-.replay-court-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; }
+.replay-court-legend {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 2px 10px;
+    margin: 4px 0 0;
+    font-size: 0.75rem;
+    line-height: 1.35;
+}
+.replay-court-legend span { white-space: nowrap; }
 .replay-court-legend span:first-child { color: var(--primary); }
 .general-stats.replay-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .replay-cards .stat-card { margin: 0; width: auto; }
@@ -412,6 +421,7 @@
     .replay-spotlight-values { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .replay-spotlight-control { align-items: stretch; flex-direction: column; gap: 6px; }
     .replay-spotlight-control select { width: 100%; }
+    .replay-court-legend { gap: 2px 8px; font-size: 0.72rem; }
 }
 @media (prefers-reduced-motion: reduce) {
     .replay-value-pulse, .rating-pill.replay-value-pulse { animation: none; }
