@@ -42,7 +42,7 @@ import math
 from video_ai.court import CENTER_Y_M, COURT_LENGTH_M, COURT_WIDTH_M, side_of
 from video_ai.tracking import track_players
 
-DECODER_VERSION = '0.4.2'
+DECODER_VERSION = '0.4.3'
 DEFAULT_PARAMS = {
     # touch peaks
     'smooth_s': 0.17,
@@ -52,6 +52,8 @@ DEFAULT_PARAMS = {
     'min_dt_s': 0.2,
     # grounding and playing area
     'ground_s': 0.5,
+    'ground_jump_ratio': 0.25,
+    'ground_quantile': 0.90,
     'max_off_x_m': 1.5,
     'far_max_off_x_m': 2.5,
     # No far-side ceiling: near the horizon one pixel of foot error moves a far server by
@@ -67,6 +69,11 @@ DEFAULT_PARAMS = {
     'ball_ratio_max': 3.5,
     'ball_floor': 0.15,
     'ball_unseen': 0.8,
+    # ball-width vs calibrated net-plane side check (fixes near-net parallax & track swaps)
+    'ball_side_window_s': 0.15,
+    'ball_side_min_obs': 2,
+    'ball_net_far_ratio': 1.05,
+    'ball_net_near_ratio': 1.18,
     # serve
     'serve_near_max_y': 0.5,
     'serve_far_min_y': 10.5,
@@ -152,6 +159,7 @@ OVERLAP_TOL_M = 0.3
 MISSING_POSITION_COST = 1.0
 EXTRA_TRACK_COST = 1.5
 FORMATION_MAX_PLAYERS = 7
+REBIND_MAX_PX = 180.0
 
 
 def params_with(overrides=None):
@@ -227,8 +235,9 @@ def touch_peaks(frames, tracks, fps, frame_step, params):
 def ground_all(tracks, court, image_height, fps, frame_step, params):
     """Court position of every track's feet at every record it appears in.
 
-    Uses the lowest box bottom within ``ground_s`` of the record (feet on the floor, not
-    mid-jump).
+    Walks outward from each record within ``ground_s``, stopping on sudden box-bottom jumps
+    (``ground_jump_ratio``) that indicate a track-ID swap across the net, then takes the
+    ``ground_quantile`` box bottom (feet on the floor, not mid-jump or a single-frame outlier).
 
     Returns:
         dict: ``(record index, track id) -> ((x, y) or None, clipped)``; ``clipped`` means
@@ -237,17 +246,32 @@ def ground_all(tracks, court, image_height, fps, frame_step, params):
             (the homography would wrap them through infinity), so they map to ``None``.
     """
     reach = _records_for(params['ground_s'], fps, frame_step)
+    jump_ratio = params.get('ground_jump_ratio', 0.25)
+    quantile = params.get('ground_quantile', 0.90)
     grounded = {}
     for track in tracks:
         points = track['frames']
-        lo = 0
+        n = len(points)
         for k, (i, _, _) in enumerate(points):
-            while points[lo][0] < i - reach:
-                lo += 1
+            lo = k
+            while lo > 0 and points[lo - 1][0] >= i - reach:
+                prev_box = points[lo][2]
+                cand_box = points[lo - 1][2]
+                scale = max(prev_box[3] - prev_box[1], cand_box[3] - cand_box[1], 1.0)
+                if jump_ratio > 0 and abs(cand_box[3] - prev_box[3]) > jump_ratio * scale:
+                    break
+                lo -= 1
             hi = k
-            while hi + 1 < len(points) and points[hi + 1][0] <= i + reach:
+            while hi + 1 < n and points[hi + 1][0] <= i + reach:
+                prev_box = points[hi][2]
+                cand_box = points[hi + 1][2]
+                scale = max(prev_box[3] - prev_box[1], cand_box[3] - cand_box[1], 1.0)
+                if jump_ratio > 0 and abs(cand_box[3] - prev_box[3]) > jump_ratio * scale:
+                    break
                 hi += 1
-            best = max((box for _, _, box in points[lo : hi + 1]), key=lambda box: box[3])
+            ordered = sorted((box for _, _, box in points[lo : hi + 1]), key=lambda b: b[3])
+            pick = min(len(ordered) - 1, int(round(quantile * (len(ordered) - 1))))
+            best = ordered[pick]
             clipped = best[3] >= image_height - 3
             foot_u = (best[0] + best[2]) / 2.0
             horizon = court.horizon_y(foot_u)
@@ -309,6 +333,86 @@ def ball_fit(frames, i, tid, fps, frame_step, params):
     return factor, ratio
 
 
+def expected_ball_net_px(court):
+    """Expected apparent diameter (px) of a 0.21 m volleyball at the net plane (y = 9.0 m)."""
+    p0 = court.image_point(0.0, CENTER_Y_M)
+    p1 = court.image_point(COURT_WIDTH_M, CENTER_Y_M)
+    if p0 is None or p1 is None:
+        return None
+    net_px = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+    if net_px <= 0:
+        return None
+    return BALL_DIAMETER_M * net_px / COURT_WIDTH_M
+
+
+def ball_side_at(frames, i, court, fps, frame_step, params, exp_net=None):
+    """Infer court half (``'near'`` / ``'far'`` / ``None``) from median ball width vs net scale.
+
+    Uses detected ball widths (``ball[2] >= ball_min_score``) within ``±ball_side_window_s``.
+    Returns ``(side_or_none, ratio_or_none)``.
+    """
+    if exp_net is None:
+        exp_net = expected_ball_net_px(court)
+    min_obs = params.get('ball_side_min_obs', 2)
+    if exp_net is None or exp_net <= 0 or min_obs <= 0:
+        return None, None
+    reach = _records_for(params.get('ball_side_window_s', 0.15), fps, frame_step)
+    min_score = params['ball_min_score']
+    widths = []
+    for j in range(max(0, i - reach), min(len(frames), i + reach + 1)):
+        ball = frames[j].get('b')
+        if ball and ball[2] >= min_score and ball[3] > 0:
+            widths.append(float(ball[3]))
+    if len(widths) < min_obs:
+        return None, None
+    widths.sort()
+    mid = len(widths) // 2
+    med_w = widths[mid] if len(widths) % 2 == 1 else (widths[mid - 1] + widths[mid]) / 2.0
+    ratio = med_w / exp_net
+    if ratio < params.get('ball_net_far_ratio', 1.05):
+        return 'far', ratio
+    if ratio > params.get('ball_net_near_ratio', 1.18):
+        return 'near', ratio
+    return None, ratio
+
+
+def _nearest_side_track(
+    frames, i, side, grounded, params, fps, frame_step, ref_box, max_px=REBIND_MAX_PX
+):
+    """Find the in-play, non-clipped track on ``side`` closest to the ball (or ``ref_box``).
+
+    Returns ``(tid, pos, box)`` or ``(None, None, None)`` when no track lies within ``max_px``.
+    """
+    reach = _records_for(0.1, fps, frame_step)
+    target = None
+    best_score = -1.0
+    for j in range(max(0, i - reach), min(len(frames), i + reach + 1)):
+        ball = frames[j].get('b')
+        if ball and ball[2] >= params['ball_min_score'] and ball[2] > best_score:
+            best_score = ball[2]
+            target = (ball[0], ball[1])
+    if target is None:
+        target = ((ref_box[0] + ref_box[2]) / 2.0, (ref_box[1] + ref_box[3]) / 2.0)
+
+    record = frames[i]
+    best = None
+    for idx, tid in enumerate(record.get('tid', ())):
+        pos, clipped = grounded.get((i, tid), (None, False))
+        if pos is None or clipped:
+            continue
+        if side_of(pos[1]) != side or not in_play_area(pos, side, params):
+            continue
+        box = record['p'][idx]
+        dx = max(box[0] - target[0], 0.0, target[0] - box[2])
+        dy = max(box[1] - target[1], 0.0, target[1] - box[3])
+        dist = math.hypot(dx, dy)
+        if dist <= max_px and (best is None or dist < best[0]):
+            best = (dist, tid, pos, list(box[:4]))
+    if best is None:
+        return None, None, None
+    return best[1], best[2], best[3]
+
+
 def _side_rank(candidate, frames, grounded, params):
     """Players of the candidate's side who stand deeper (farther from the net) than it."""
     record = frames[candidate['i']]
@@ -338,6 +442,7 @@ def build_candidates(frames, fps, frame_step, court, image_height, own_side, par
     tracks = track_players(frames)
     tracks_by_id = {t['id']: t for t in tracks}
     grounded = ground_all(tracks, court, image_height, fps, frame_step, params)
+    exp_net = expected_ball_net_px(court)
     candidates = []
     for cand in touch_peaks(frames, tracks, fps, frame_step, params):
         pos, clipped = grounded[(cand['i'], cand['tid'])]
@@ -368,6 +473,22 @@ def build_candidates(frames, fps, frame_step, court, image_height, own_side, par
             rank = _side_rank(cand, frames, grounded, params)
             serve_like = rank <= params['serve_far_max_rank']
         cand['serve_like'] = serve_like
+        b_side, b_net_ratio = (
+            ball_side_at(frames, cand['i'], court, fps, frame_step, params, exp_net=exp_net)
+            if not serve_like
+            else (None, None)
+        )
+        cand['ball_net_ratio'] = b_net_ratio
+        if b_side is not None and b_side != side:
+            cand['side'] = b_side
+            cand['team'] = 'own' if b_side == own_side else 'opponent'
+            ntid, npos, nbox = _nearest_side_track(
+                frames, cand['i'], b_side, grounded, params, fps, frame_step, cand['box']
+            )
+            cand['tid'] = ntid
+            cand['pos'] = npos
+            if nbox is not None:
+                cand['box'] = nbox
         # The serving arm makes the box tall and the server's box is often cut off by the
         # image edge, so the ball-size check would punish real serves: ``find_serve`` judges
         # serve-like candidates by their raw ``touch`` and the chosen serve keeps it.
@@ -487,7 +608,7 @@ def decode_sequence(items, serve, params):
                     nc = min(c + 1, 4)
                     if nc > 3:
                         penalty += params['over_three_penalty']
-                    if seq[k]['tid'] == seq[j]['tid']:
+                    if seq[k]['tid'] is not None and seq[k]['tid'] == seq[j]['tid']:
                         penalty += params['same_player_penalty']
                     if serve is not None and j == 0:
                         penalty += params['serve_follow_penalty']

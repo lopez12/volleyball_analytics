@@ -340,3 +340,121 @@ def test_assisted_priors_take_the_server_from_the_previous_outcome():
     assert assisted_priors(rows, 2) == {'serving': 'own', 'server': '13', 'positions': positions}
     first = assisted_priors(rows, 1)
     assert first['serving'] == 'opponent' and first['server'] is None
+
+
+def test_ground_all_continuity_guard_blocks_track_swap_across_net():
+    # Far-side player track suddenly swaps to a near-side box at frame 10 (large bottom jump).
+    far_box = _box(4.5, 13.0, 75)
+    near_box = _box(4.5, 4.0, 165)
+    frames = [{'f': f, 'p': [far_box]} for f in range(5)] + [{'f': 5, 'p': [near_box]}]
+    tracks = [{'id': 0, 'frames': [(i, i, rec['p'][0]) for i, rec in enumerate(frames)]}]
+    grounded = ground_all(tracks, COURT, 720, 30.0, 1, P)
+    pos, _ = grounded[(2, 0)]
+    assert pos is not None and pos[1] > 9.0
+
+
+def test_ground_all_quantile_rejects_single_frame_outlier_bottom():
+    # Ten normal boxes plus one small outlier box (below continuity threshold) pulled lower.
+    normal = _box(4.5, 10.5, 100)
+    outlier = [normal[0], normal[1] + 12, normal[2], normal[3] + 12, 0.9, 0.05]
+    frames = [{'f': f, 'p': [outlier if f == 5 else normal]} for f in range(11)]
+    tracks = [{'id': 0, 'frames': [(i, i, rec['p'][0]) for i, rec in enumerate(frames)]}]
+    grounded_q90 = ground_all(tracks, COURT, 720, 30.0, 1, P)
+    grounded_max = ground_all(
+        tracks, COURT, 720, 30.0, 1, {**P, 'ground_jump_ratio': 0.0, 'ground_quantile': 1.0}
+    )
+    assert grounded_q90[(5, 0)][0][1] > grounded_max[(5, 0)][0][1]
+
+
+def test_expected_ball_net_px_and_ball_side_override():
+    from video_ai.phase1 import ball_side_at, expected_ball_net_px
+
+    exp_net = expected_ball_net_px(COURT)
+    assert exp_net is not None and exp_net > 0
+
+    # Small ball (< ball_net_far_ratio * exp_net) overrides a near-grounded parallax contact.
+    small_w = exp_net * 0.90
+    frames_small = [
+        {'f': f, 'p': [_box(4.5, 4.0, 150, 0.9)], 'b': [640, 300, 0.9, small_w]}
+        for f in range(0, 12, 3)
+    ]
+    assert ball_side_at(frames_small, 2, COURT, 30.0, 3, P, exp_net=exp_net)[0] == 'far'
+    scene_small = build_candidates(frames_small, 30.0, 3, COURT, 720, 'near', P)
+    assert scene_small['candidates'][0]['side'] == 'far'
+    assert scene_small['candidates'][0]['team'] == 'opponent'
+
+    # Large ball (> ball_net_near_ratio * exp_net) overrides a far-grounded net contact to 'near'.
+    big_w = exp_net * 1.35
+    frames_big = [
+        {'f': f, 'p': [_box(4.5, 9.8, 95, 0.9)], 'b': [640, 300, 0.9, big_w]}
+        for f in range(0, 12, 3)
+    ]
+    scene_big = build_candidates(frames_big, 30.0, 3, COURT, 720, 'near', P)
+    assert scene_big['candidates'][0]['side'] == 'near'
+    assert scene_big['candidates'][0]['team'] == 'own'
+
+    # Dead-zone width leaves grounded side untouched.
+    mid_w = exp_net * 1.10
+    frames_mid = [
+        {'f': f, 'p': [_box(4.5, 4.0, 150, 0.9)], 'b': [640, 300, 0.9, mid_w]}
+        for f in range(0, 12, 3)
+    ]
+    assert ball_side_at(frames_mid, 2, COURT, 30.0, 3, P, exp_net=exp_net)[0] is None
+
+    # Fewer than ball_side_min_obs observations leaves grounded side untouched.
+    frames_few = [
+        {'f': 0, 'p': [_box(4.5, 4.0, 150, 0.9)]},
+        {'f': 3, 'p': [_box(4.5, 4.0, 150, 0.9)], 'b': [640, 300, 0.9, small_w]},
+        {'f': 6, 'p': [_box(4.5, 4.0, 150, 0.9)]},
+    ]
+    assert ball_side_at(frames_few, 1, COURT, 30.0, 3, P, exp_net=exp_net)[0] is None
+
+    # Serve-like candidates are never overridden by the net-plane ball-width check.
+    frames_serve = [
+        {'f': f, 'p': [_box(4.5, -0.5, 160, 0.9)], 'b': [640, 300, 0.9, small_w]}
+        for f in range(0, 12, 3)
+    ]
+    scene_serve = build_candidates(frames_serve, 30.0, 3, COURT, 720, 'near', P)
+    assert scene_serve['candidates'][0]['serve_like'] is True
+    assert scene_serve['candidates'][0]['side'] == 'near'
+
+
+def test_ball_side_override_rebinds_track_and_clears_when_none_in_reach():
+    from video_ai.phase1 import expected_ball_net_px
+
+    exp_net = expected_ball_net_px(COURT)
+    small_w = exp_net * 0.90
+    far_box = _box(4.5, 11.5, 90, 0.2)
+    near_box = _box(4.5, 4.0, 150, 0.9)
+    ball_u, ball_v = COURT.image_point(4.5, 11.5)
+    frames_with_far = [
+        {'f': f, 'p': [near_box, far_box], 'b': [ball_u, ball_v - 40, 0.9, small_w]}
+        for f in range(0, 12, 3)
+    ]
+    scene = build_candidates(frames_with_far, 30.0, 3, COURT, 720, 'near', P)
+    (cand,) = scene['candidates']
+    assert (cand['side'], cand['team']) == ('far', 'opponent')
+    assert cand['tid'] == 1
+    assert cand['pos'] is not None and cand['pos'][1] > 9.0
+
+    # No far-side track within reach -> track_id and pos are cleared, never left on near track.
+    frames_no_far = [
+        {'f': f, 'p': [near_box], 'b': [ball_u, ball_v - 40, 0.9, small_w]} for f in range(0, 12, 3)
+    ]
+    scene_none = build_candidates(frames_no_far, 30.0, 3, COURT, 720, 'near', P)
+    (cand_none,) = scene_none['candidates']
+    assert (cand_none['side'], cand_none['team']) == ('far', 'opponent')
+    assert cand_none['tid'] is None and cand_none['pos'] is None
+
+
+def test_decode_sequence_does_not_penalize_two_null_tid_contacts():
+    params = {**P, 'keep_bias': 0.5, 'same_player_penalty': 5.0, 'over_three_penalty': 0.0}
+    c1 = {'t': 1.0, 'tid': None, 'team': 'opponent', 'score': 0.8}
+    c2 = {'t': 1.6, 'tid': None, 'team': 'opponent', 'score': 0.8}
+    path = decode_sequence([c1, c2], None, params)
+    assert len(path) == 2
+
+    # Same non-null tid still triggers same_player_penalty and drops the weaker repeat.
+    t1 = {**c1, 'tid': 3}
+    t2 = {**c2, 'tid': 3}
+    assert len(decode_sequence([t1, t2], None, params)) == 1
