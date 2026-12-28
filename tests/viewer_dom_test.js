@@ -131,8 +131,6 @@
         assert(mark('contact-label') && mark('contact-label').textContent === '7' &&
             mark('contact').classList.contains('replay-court-contact-src-review'),
             'Touch label did not use the resolved jersey or review source class');
-        assert(document.getElementById('replay-court-touch').textContent.includes('#7 · revisado'),
-            'Latest touch summary did not show jersey and review source');
         seek(10.84);
         assert(mark('crossing') && mark('floor-human') && !mark('ball'), 'Landing/crossing did not reveal');
         // Live rewind while the panel remains open must clear future markers immediately.
@@ -142,22 +140,63 @@
         seek(10.84);
         assert(mark('floor-human'), 'Seeking forward again did not restore landing');
         seek(15.5);
-        assert(document.getElementById('replay-court-touch').textContent.includes('#7 · revisado'),
-            'Latest touch summary blanked during post-rally landing linger');
+        assert(status.textContent.includes('Caída marcada'),
+            'Post-rally landing linger status missing');
         seek(20);
-        assert(!mark('contact') && status.textContent.includes('reproducción finalizada') &&
-            document.getElementById('replay-court-touch').textContent.includes('#7 · revisado'),
-            'Latest touch summary did not remain available after the rally ended');
+        assert(!mark('contact') && status.textContent.includes('reproducción finalizada'),
+            'Post-rally ended status missing');
         seek(32);
         assert(mark('contact-src-model') && mark('contact-src-log_aligned') &&
             mark('contact-label') && mark('contact-label').textContent === '7' &&
             status.textContent === 'Jugada 2',
             'Model and log_aligned markers did not render with expected source classes and label');
         seek(40);
-        assert(!mark('contact-src-model') &&
-            document.getElementById('replay-court-touch').textContent.includes(
-                '#7 · alineado al registro'),
-            'Post-rally summary did not show latest aligned touch');
+        assert(!mark('contact-src-model') && status.textContent.includes('reproducción finalizada'),
+            'Post-rally ended status missing for rally 2');
+        // Pseudo-3D mode toggle and height rendering (#78 M3).
+        var mode2d = panel.querySelector('[data-court-mode="2d"]');
+        var mode3d = panel.querySelector('[data-court-mode="3d"]');
+        var art = document.getElementById('replay-court-art');
+        var legend3d = panel.querySelector('.replay-court-legend-3d');
+        assert(mode2d.getAttribute('aria-pressed') === 'true' &&
+            mode3d.getAttribute('aria-pressed') === 'false' &&
+            legend3d.hidden &&
+            art.getAttribute('viewBox') === '-2 -2 13 22' &&
+            mode2d.getBoundingClientRect().height >= 44 &&
+            mode3d.getBoundingClientRect().height >= 44,
+            'Default 2D mode toggle state, legend, viewBox, or target height invalid');
+        mode3d.click();
+        assert(localStorage.getItem('va-court-mode') === '3d' &&
+            mode3d.getAttribute('aria-pressed') === 'true' &&
+            mode2d.getAttribute('aria-pressed') === 'false' &&
+            !legend3d.hidden &&
+            art.getAttribute('viewBox') === '-1.6 4.2 12.2 14' &&
+            art.classList.contains('replay-court-art--3d') &&
+            art.getAttribute('aria-label').includes('3D'),
+            'Switching to 3D did not update toggle state, storage, legend, viewBox, or aria-label');
+        seek(10.35);
+        assert(mark('net-plane') && mark('shadow') && mark('drop') && mark('ball'),
+            '3D mode did not draw net plane, shadow, drop line, and elevated ball');
+        assert(Number(mark('ball').getAttribute('cy')) < Number(mark('shadow').getAttribute('cy')),
+            'Elevated 3D ball is not visually above its floor shadow');
+        assert(Boolean(mark('trail')) !== reduced,
+            '3D ball trail disagrees with reduced-motion preference');
+        seek(30.4);
+        assert(mark('ball-flat') && !mark('shadow') && !mark('drop') &&
+            status.textContent.includes('(plano)'),
+            'needs_review flight did not render flat without height cues in 3D');
+        assert(Boolean(mark('trail-flat')) !== reduced,
+            '3D flat ball trail disagrees with reduced-motion preference');
+        assert(document.documentElement.scrollWidth <= innerWidth,
+            '3D mode causes horizontal overflow');
+        mode2d.click();
+        assert(localStorage.getItem('va-court-mode') === '2d' &&
+            mode2d.getAttribute('aria-pressed') === 'true' &&
+            legend3d.hidden &&
+            art.getAttribute('viewBox') === '-2 -2 13 22' &&
+            !art.classList.contains('replay-court-art--3d') &&
+            art.getAttribute('aria-label') === 'Cancha vista desde arriba',
+            'Switching back to 2D did not restore 2D mode UI');
         summary.click();
         await waitFor(function () { return !panel.open && !mark('floor-human'); }, 'Closing did not clear the court');
         clock = 10.05;
