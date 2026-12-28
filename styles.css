@@ -240,27 +240,21 @@
 .replay-court-header > p { margin: 0; }
 .replay-court-modes {
     display: inline-flex;
-    border: 1px solid var(--text-soft);
-    border-radius: 8px;
-    overflow: hidden;
+    gap: 8px;
 }
-.replay-court-mode {
+.replay-viewer .replay-court-mode {
     min-height: 44px;
     min-width: 44px;
-    padding: 0 12px;
-    border: 0;
-    background: transparent;
-    color: var(--text-main);
+    padding: 0 14px;
+    border-radius: 8px;
     font: inherit;
     font-weight: 600;
-    cursor: pointer;
 }
-.replay-court-mode + .replay-court-mode { border-left: 1px solid var(--text-soft); }
-.replay-court-mode[aria-pressed="true"] {
+.replay-viewer .replay-court-mode[aria-pressed="true"] {
     background: var(--primary);
+    border-color: var(--primary);
     color: var(--card-bg);
 }
-.replay-court-mode:focus-visible { outline-offset: -3px; }
 .replay-court-art {
     display: block;
     width: 100%;
