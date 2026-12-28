@@ -11,7 +11,7 @@ import pytest
 from analytics import parse_log
 from validate_logs import validate_file
 from video_ai import cli, phase3
-from video_ai.common import ERROR, write_json
+from video_ai.common import ERROR, read_json, write_json
 from video_ai.compare import REVIEW_COLUMNS, compare_sample, review_csv
 from video_ai.court import floor_region
 
@@ -975,3 +975,135 @@ def test_compare_rallies_phase3_and_cli_round_trip(tmp_path):
     assert tuple(csv_rows[0].keys()) == REVIEW_COLUMNS
     assert any(r['item'] == 'touch1_grade' and r['phase'] == '3' for r in csv_rows)
     assert any(r['item'] == 'outcome' and r['auto'] == 'match' for r in csv_rows)
+
+
+def test_events_match_resolved_export_and_eval_log_cli(tmp_path):
+    from video_ai import cli
+
+    teams_dir = _write_demo_team(tmp_path)
+    log_path = teams_dir / 'demo' / 'cup' / 'matches' / '01_alpha.txt'
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(
+        '@set: 1-0\n@youtube: https://youtu.be/abcdefghijk\n2R# 12E+ 7A# @won @t:9.5-15.5\n',
+        encoding='utf-8',
+    )
+    work_dir = tmp_path / 'work'
+    rallies_dir = work_dir / 'demo' / 'cup' / '01_alpha' / 'rallies'
+    rallies_dir.mkdir(parents=True)
+
+    c_doc = _contacts_doc(
+        [
+            _make_contact(1, 10.0, 'opponent'),
+            _make_contact(2, 11.4, 'own', '2', id_conf=0.92),
+            _make_contact(3, 12.6, 'own', '12', id_conf=0.9),
+            _make_contact(4, 13.7, 'own', '7', id_conf=0.88),
+        ]
+    )
+    c_doc['resolution'] = {'source': 'review', 'contacts_sha256': '0' * 64, 't_offset_s': 0.0}
+    res_c_path = rallies_dir / 's1-r1.resolved.json'
+    write_json(res_c_path, c_doc)
+    t_doc = _traj_doc(
+        [
+            _make_seg(
+                1,
+                10.0,
+                11.4,
+                origin_xy=(4.5, 18.5),
+                dest_cid=2,
+                net_crossing={
+                    't': 10.7,
+                    'x_m': 4.5,
+                    'height_above_tape_m': 0.5,
+                    'between_antennae': True,
+                },
+            ),
+            _make_seg(
+                2, 11.4, 12.6, origin_xy=(4.5, 2.0), dest_cid=3, dest_xy=(6.0, 8.0), apex_h=4.0
+            ),
+            _make_seg(
+                3, 12.6, 13.7, origin_xy=(6.0, 8.0), dest_cid=4, dest_xy=(1.5, 8.5), apex_h=3.8
+            ),
+            _make_seg(
+                4,
+                13.7,
+                14.5,
+                origin_xy=(1.5, 8.5),
+                dest_kind='floor',
+                dest_xy=(4.5, 14.0),
+                dest_zone=_zone('court', 'far', 'opponent', 6),
+                boundary_margin=4.0,
+                floor_contact={
+                    't': 14.5,
+                    'court_xy_m': [4.5, 14.0],
+                    'sigma_xy_m': [0.1, 0.1],
+                    'extrapolated': False,
+                },
+            ),
+        ],
+        c_doc,
+    )
+    t_doc['inputs']['contacts_sha256'] = phase3.file_sha256(res_c_path)
+    write_json(rallies_dir / 's1-r1.resolved.trajectories.json', t_doc)
+    # Add a second resolved rally lacking trajectories -> skipped in full-match sweep.
+    write_json(
+        rallies_dir / 's1-r2.resolved.json', {**c_doc, 'rally': {'rally_id': '01_alpha:s1-r2'}}
+    )
+
+    assert (
+        cli.main(
+            [
+                'events',
+                '--dataset',
+                'demo/cup',
+                '--match',
+                '01_alpha',
+                '--resolved',
+                '--work-dir',
+                str(work_dir),
+                '--teams-dir',
+                str(teams_dir),
+            ]
+        )
+        == 0
+    )
+    ev_path = rallies_dir / 's1-r1.resolved.events.json'
+    assert ev_path.is_file()
+    assert not (rallies_dir / 's1-r1.events.json').exists()
+    assert read_json(ev_path)['inputs']['resolution_source'] == 'review'
+    assert (
+        cli.main(
+            [
+                'export-log',
+                '--dataset',
+                'demo/cup',
+                '--match',
+                '01_alpha',
+                '--resolved',
+                '--work-dir',
+                str(work_dir),
+                '--teams-dir',
+                str(teams_dir),
+            ]
+        )
+        == 0
+    )
+    draft_path = work_dir / 'demo' / 'cup' / '01_alpha' / '01_alpha.resolved.draft.txt'
+    rev_path = work_dir / 'demo' / 'cup' / '01_alpha' / '01_alpha.resolved.review.json'
+    assert draft_path.is_file() and rev_path.is_file()
+    assert (
+        cli.main(
+            [
+                'eval-log',
+                '--dataset',
+                'demo/cup',
+                '--match',
+                '01_alpha',
+                '--resolved',
+                '--work-dir',
+                str(work_dir),
+                '--teams-dir',
+                str(teams_dir),
+            ]
+        )
+        == 0
+    )

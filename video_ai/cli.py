@@ -932,6 +932,7 @@ def cmd_events(args):
     from video_ai.phase3 import (
         build_events_doc,
         load_rules,
+        run_events_match,
         run_events_sample,
         validate_events,
     )
@@ -942,11 +943,15 @@ def cmd_events(args):
         print(f'events: {exc}', file=sys.stderr)
         return 1
 
-    if args.sample:
+    if args.dataset or args.match:
+        if not (args.dataset and args.match):
+            print('events: pass both --dataset and --match', file=sys.stderr)
+            return 1
         try:
-            sample = read_json(args.sample)
-            results = run_events_sample(
-                sample,
+            results = run_events_match(
+                args.dataset,
+                args.match,
+                resolved=args.resolved,
                 rules=rules,
                 work_dir=args.work_dir,
                 manifests_dir=args.manifests_dir,
@@ -962,11 +967,35 @@ def cmd_events(args):
             return 1
         rallies = sum(len(r['doc']['rallies']) for r in results)
         flagged = sum(rl['needs_review'] for r in results for rl in r['doc']['rallies'])
+        print(f'{len(results)} match file(s), {rallies} rally/rallies, {flagged} flagged')
+        return 0
+
+    if args.sample:
+        try:
+            sample = read_json(args.sample)
+            results = run_events_sample(
+                sample,
+                rules=rules,
+                work_dir=args.work_dir,
+                manifests_dir=args.manifests_dir,
+                teams_dir=args.teams_dir,
+                use_corrections=not args.no_corrections,
+                use_landings=not args.no_landings,
+                only=set(args.rally) if args.rally else None,
+                force=args.force,
+                allow_missing_traj=args.allow_missing_traj,
+                resolved=args.resolved,
+            )
+        except (FileNotFoundError, FileExistsError, OSError, ValueError) as exc:
+            print(f'events: {exc}', file=sys.stderr)
+            return 1
+        rallies = sum(len(r['doc']['rallies']) for r in results)
+        flagged = sum(rl['needs_review'] for r in results for rl in r['doc']['rallies'])
         print(f'{len(results)} sample file(s), {rallies} rally/rallies, {flagged} flagged')
         return 0
 
     if not args.contacts:
-        print('events: provide either --sample or --contacts', file=sys.stderr)
+        print('events: provide --dataset/--match, --sample, or --contacts', file=sys.stderr)
         return 1
     c_doc, c_issues = _load_contacts_or_report(args.contacts, not args.no_corrections)
     if c_doc is None or has_errors(c_issues):
@@ -1057,6 +1086,72 @@ def cmd_export_log(args):
         print(f'export-log: {exc}', file=sys.stderr)
         return 1
 
+    if args.dataset or args.match:
+        if not (args.dataset and args.match):
+            print('export-log: pass both --dataset and --match', file=sys.stderr)
+            return 1
+        from video_ai.phase3 import _rally_sort_key
+
+        rallies_dir = Path(args.work_dir, *args.dataset.split('/'), args.match, 'rallies')
+        if args.resolved:
+            files = sorted(
+                rallies_dir.glob('s*-r*.resolved.events.json'),
+                key=lambda p: _rally_sort_key(p.name[: -len('.resolved.events.json')]),
+            )
+        else:
+            files = sorted(
+                (p for p in rallies_dir.glob('s*-r*.events.json') if '.resolved.' not in p.name),
+                key=lambda p: _rally_sort_key(p.name[: -len('.events.json')]),
+            )
+        if not files:
+            hint = 'events --resolved' if args.resolved else 'events'
+            print(f'export-log: no events in {rallies_dir}; run {hint} first', file=sys.stderr)
+            return 1
+        events_docs = [read_json(p) for p in files]
+        manifest = None
+        if args.manifest:
+            manifest, m_issues = load_manifest(
+                args.manifest, check_video=False, teams_dir=args.teams_dir
+            )
+            if manifest is None or has_errors(m_issues):
+                _print_issues(args.manifest, m_issues)
+                return 1
+        else:
+            m_path = default_manifest_path(args.dataset, args.match, args.manifests_dir)
+            if m_path.is_file():
+                manifest, _ = load_manifest(m_path, check_video=False, teams_dir=args.teams_dir)
+        out_dir = (
+            Path(args.out)
+            if args.out
+            else Path(args.work_dir, *args.dataset.split('/'), args.match)
+        )
+        stem = f'{args.match}.resolved' if args.resolved else args.match
+        rev_name = f'{args.match}.resolved.review.json' if args.resolved else None
+        try:
+            res = export_log(
+                events_docs,
+                out_dir,
+                rules=rules,
+                manifest=manifest,
+                dataset=args.dataset,
+                match_file=args.match,
+                teams_dir=args.teams_dir,
+                mini_draft=args.rallies,
+                stem=stem,
+                review_name=rev_name,
+                force=args.force,
+            )
+        except (ExportValidationError, FileExistsError, OSError, ValueError) as exc:
+            print(f'export-log: {exc}', file=sys.stderr)
+            return 1
+        s = res['review']['summary']
+        print(
+            f'wrote {res["draft_path"]} and {res["review_path"]} '
+            f'({s["rallies"]} rallies, {s["rallies_needing_review"]} flagged, '
+            f'{len(res["warnings"])} validator warnings)'
+        )
+        return 0
+
     if args.sample:
         try:
             sample = read_json(args.sample)
@@ -1066,6 +1161,10 @@ def cmd_export_log(args):
         events_docs = []
         for rally in sample['rallies']:
             ev_path = rally_events_path(sample['dataset'], rally['rally_id'], args.work_dir)
+            if args.resolved:
+                ev_path = ev_path.with_name(
+                    ev_path.name.replace('.events.json', '.resolved.events.json')
+                )
             if not ev_path.is_file():
                 print(f'export-log: missing {ev_path}; run events --sample first', file=sys.stderr)
                 return 1
@@ -1081,7 +1180,7 @@ def cmd_export_log(args):
                 match_file=sample_stem,
                 teams_dir=args.teams_dir,
                 mini_draft=True,
-                stem=sample_stem,
+                stem=f'{sample_stem}.resolved' if args.resolved else sample_stem,
                 force=args.force,
             )
         except (ExportValidationError, FileExistsError, OSError, ValueError) as exc:
@@ -1096,7 +1195,7 @@ def cmd_export_log(args):
         return 0
 
     if not args.events:
-        print('export-log: provide either --sample or --events', file=sys.stderr)
+        print('export-log: provide --dataset/--match, --sample, or --events', file=sys.stderr)
         return 1
     try:
         events_docs = [read_json(p) for p in args.events]
@@ -1145,6 +1244,31 @@ def cmd_export_log(args):
         f'({s["rallies"]} rallies, {s["rallies_needing_review"]} flagged, '
         f'{len(res["warnings"])} validator warnings)'
     )
+    return 0
+
+
+def cmd_eval_log(args):
+    from video_ai.eval_phase3 import format_phase3_eval, run_eval_log
+
+    try:
+        report = run_eval_log(
+            args.dataset,
+            args.match,
+            resolved=args.resolved,
+            draft_path=args.draft,
+            review_path=args.review,
+            rules_path=args.rules,
+            work_dir=args.work_dir,
+            teams_dir=args.teams_dir,
+            allow_held_out=args.allow_held_out,
+        )
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        print(f'eval-log: {exc}', file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_phase3_eval(report))
     return 0
 
 
@@ -1500,6 +1624,9 @@ def build_parser():
     p = sub.add_parser(
         'events', help='Phase 3 action classification, grading & outcomes -> events.json (#74)'
     )
+    p.add_argument('--dataset', help='e.g. nova/atlas-chapalita-cup-2026 (match mode)')
+    p.add_argument('--match', help='log name without .txt, e.g. 03_arcano (match mode)')
+    p.add_argument('--resolved', action='store_true', help='read *.resolved.json inputs')
     p.add_argument('--sample', help='sample JSON written by sample-rallies (per-rally mode)')
     p.add_argument('--contacts', help='single contacts.json file')
     p.add_argument('--traj', help='matching trajectories.json file (optional with --contacts)')
@@ -1530,6 +1657,9 @@ def build_parser():
     p = sub.add_parser(
         'export-log', help='export events.json to validated draft .txt + review.json (#74)'
     )
+    p.add_argument('--dataset', help='e.g. nova/atlas-chapalita-cup-2026 (match mode)')
+    p.add_argument('--match', help='log name without .txt, e.g. 03_arcano (match mode)')
+    p.add_argument('--resolved', action='store_true', help='export *.resolved.events.json inputs')
     p.add_argument('--sample', help='sample JSON (writes a mini draft for development checks)')
     p.add_argument('--events', action='append', help='events.json file (repeatable)')
     p.add_argument('--manifest', help='match manifest.json for headers and reconciliation')
@@ -1541,6 +1671,21 @@ def build_parser():
     p.add_argument('--teams-dir', help='override teams directory')
     p.add_argument('--force', action='store_true')
     p.set_defaults(func=cmd_export_log)
+
+    p = sub.add_parser(
+        'eval-log', help='evaluate a Phase 3 draft log against the canonical human log (#74)'
+    )
+    p.add_argument('--dataset', required=True, help='e.g. nova/atlas-chapalita-cup-2026')
+    p.add_argument('--match', required=True, help='log name without .txt, e.g. 03_arcano')
+    p.add_argument('--resolved', action='store_true', help='evaluate *.resolved.draft.txt')
+    p.add_argument('--draft', help='override draft .txt path')
+    p.add_argument('--review', help='override review.json path')
+    p.add_argument('--rules', help='grading rules JSON (for version/sha metadata)')
+    p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.add_argument('--teams-dir', help='override teams directory')
+    p.add_argument('--allow-held-out', action='store_true', help='allow evaluating held-out match')
+    p.add_argument('--json', action='store_true', help='print JSON report instead of text')
+    p.set_defaults(func=cmd_eval_log)
     return parser
 
 

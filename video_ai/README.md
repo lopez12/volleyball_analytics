@@ -894,10 +894,24 @@ into structured events, a validated draft `.txt` match log, and a `review.json` 
 python -m video_ai events --contacts s1-r5.contacts.json --traj s1-r5.trajectories.json --own-side near --out s1-r5.events.json
 python -m video_ai events --sample video_ai/work/<dataset>/samples/phase1-tune-seed7.json
 python -m video_ai validate-events s1-r5.events.json
+python -m video_ai events --dataset <dataset> --match <match> --resolved
+python -m video_ai export-log --dataset <dataset> --match <match> --resolved
+python -m video_ai eval-log --dataset <dataset> --match <match> --resolved
 python -m video_ai export-log --events s1-r5.events.json --manifest video_ai/manifests/<dataset>/<match>.json --out video_ai/work/<dataset>/<match>/
 python -m video_ai export-log --sample video_ai/work/<dataset>/samples/phase1-tune-seed7.json
 python -m video_ai compare-rallies --sample video_ai/work/<dataset>/samples/phase3-tune-seedreuse.json
 ```
+
+- **Match mode & `--resolved` (`events`, `export-log`, `eval-log`).** Pass `--dataset` + `--match`
+  to sweep all cached rallies of a match (skipping rallies without cached trajectories unless
+  `--rally` is explicit or `--allow-missing-traj` is passed). Add `--resolved` to read
+  `sN-rM.resolved.json` + `.resolved.trajectories.json` and write sibling
+  `sN-rM.resolved.events.json`, `<match>.resolved.draft.txt`, and `<match>.resolved.review.json`
+  without touching raw caches. `eval-log` aligns the draft to the canonical human log by `@t:`
+  window IoU ≥ 0.5 and reports *agreement* (not accuracy): 4-class outcome confusion matrix,
+  action/jersey agreement, exact & ±1 grade agreement, linearly weighted Cohen's kappa,
+  flagging recall, and `analytics.py` engine deltas (team rating, attack efficiency, points).
+  Held-out matches (`video_ai/split.json`) are refused unless `--allow-held-out` is passed.
 
 - **Configurable, versioned rules (`grading_rules.v1.json`).** Thresholds for reception/defense
   target radii and arc windows, attack line uncertainty and `block_touch_out`, serve, block and
