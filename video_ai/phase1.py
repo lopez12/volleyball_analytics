@@ -159,6 +159,7 @@ OVERLAP_TOL_M = 0.3
 MISSING_POSITION_COST = 1.0
 EXTRA_TRACK_COST = 1.5
 FORMATION_MAX_PLAYERS = 7
+REBIND_MAX_PX = 180.0
 
 
 def params_with(overrides=None):
@@ -375,6 +376,43 @@ def ball_side_at(frames, i, court, fps, frame_step, params, exp_net=None):
     return None, ratio
 
 
+def _nearest_side_track(
+    frames, i, side, grounded, params, fps, frame_step, ref_box, max_px=REBIND_MAX_PX
+):
+    """Find the in-play, non-clipped track on ``side`` closest to the ball (or ``ref_box``).
+
+    Returns ``(tid, pos, box)`` or ``(None, None, None)`` when no track lies within ``max_px``.
+    """
+    reach = _records_for(0.1, fps, frame_step)
+    target = None
+    best_score = -1.0
+    for j in range(max(0, i - reach), min(len(frames), i + reach + 1)):
+        ball = frames[j].get('b')
+        if ball and ball[2] >= params['ball_min_score'] and ball[2] > best_score:
+            best_score = ball[2]
+            target = (ball[0], ball[1])
+    if target is None:
+        target = ((ref_box[0] + ref_box[2]) / 2.0, (ref_box[1] + ref_box[3]) / 2.0)
+
+    record = frames[i]
+    best = None
+    for idx, tid in enumerate(record.get('tid', ())):
+        pos, clipped = grounded.get((i, tid), (None, False))
+        if pos is None or clipped:
+            continue
+        if side_of(pos[1]) != side or not in_play_area(pos, side, params):
+            continue
+        box = record['p'][idx]
+        dx = max(box[0] - target[0], 0.0, target[0] - box[2])
+        dy = max(box[1] - target[1], 0.0, target[1] - box[3])
+        dist = math.hypot(dx, dy)
+        if dist <= max_px and (best is None or dist < best[0]):
+            best = (dist, tid, pos, list(box[:4]))
+    if best is None:
+        return None, None, None
+    return best[1], best[2], best[3]
+
+
 def _side_rank(candidate, frames, grounded, params):
     """Players of the candidate's side who stand deeper (farther from the net) than it."""
     record = frames[candidate['i']]
@@ -444,6 +482,13 @@ def build_candidates(frames, fps, frame_step, court, image_height, own_side, par
         if b_side is not None and b_side != side:
             cand['side'] = b_side
             cand['team'] = 'own' if b_side == own_side else 'opponent'
+            ntid, npos, nbox = _nearest_side_track(
+                frames, cand['i'], b_side, grounded, params, fps, frame_step, cand['box']
+            )
+            cand['tid'] = ntid
+            cand['pos'] = npos
+            if nbox is not None:
+                cand['box'] = nbox
         # The serving arm makes the box tall and the server's box is often cut off by the
         # image edge, so the ball-size check would punish real serves: ``find_serve`` judges
         # serve-like candidates by their raw ``touch`` and the chosen serve keeps it.
@@ -563,7 +608,7 @@ def decode_sequence(items, serve, params):
                     nc = min(c + 1, 4)
                     if nc > 3:
                         penalty += params['over_three_penalty']
-                    if seq[k]['tid'] == seq[j]['tid']:
+                    if seq[k]['tid'] is not None and seq[k]['tid'] == seq[j]['tid']:
                         penalty += params['same_player_penalty']
                     if serve is not None and j == 0:
                         penalty += params['serve_follow_penalty']

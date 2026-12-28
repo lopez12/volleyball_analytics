@@ -417,3 +417,44 @@ def test_expected_ball_net_px_and_ball_side_override():
     scene_serve = build_candidates(frames_serve, 30.0, 3, COURT, 720, 'near', P)
     assert scene_serve['candidates'][0]['serve_like'] is True
     assert scene_serve['candidates'][0]['side'] == 'near'
+
+
+def test_ball_side_override_rebinds_track_and_clears_when_none_in_reach():
+    from video_ai.phase1 import expected_ball_net_px
+
+    exp_net = expected_ball_net_px(COURT)
+    small_w = exp_net * 0.90
+    far_box = _box(4.5, 11.5, 90, 0.2)
+    near_box = _box(4.5, 4.0, 150, 0.9)
+    ball_u, ball_v = COURT.image_point(4.5, 11.5)
+    frames_with_far = [
+        {'f': f, 'p': [near_box, far_box], 'b': [ball_u, ball_v - 40, 0.9, small_w]}
+        for f in range(0, 12, 3)
+    ]
+    scene = build_candidates(frames_with_far, 30.0, 3, COURT, 720, 'near', P)
+    (cand,) = scene['candidates']
+    assert (cand['side'], cand['team']) == ('far', 'opponent')
+    assert cand['tid'] == 1
+    assert cand['pos'] is not None and cand['pos'][1] > 9.0
+
+    # No far-side track within reach -> track_id and pos are cleared, never left on near track.
+    frames_no_far = [
+        {'f': f, 'p': [near_box], 'b': [ball_u, ball_v - 40, 0.9, small_w]} for f in range(0, 12, 3)
+    ]
+    scene_none = build_candidates(frames_no_far, 30.0, 3, COURT, 720, 'near', P)
+    (cand_none,) = scene_none['candidates']
+    assert (cand_none['side'], cand_none['team']) == ('far', 'opponent')
+    assert cand_none['tid'] is None and cand_none['pos'] is None
+
+
+def test_decode_sequence_does_not_penalize_two_null_tid_contacts():
+    params = {**P, 'keep_bias': 0.5, 'same_player_penalty': 5.0, 'over_three_penalty': 0.0}
+    c1 = {'t': 1.0, 'tid': None, 'team': 'opponent', 'score': 0.8}
+    c2 = {'t': 1.6, 'tid': None, 'team': 'opponent', 'score': 0.8}
+    path = decode_sequence([c1, c2], None, params)
+    assert len(path) == 2
+
+    # Same non-null tid still triggers same_player_penalty and drops the weaker repeat.
+    t1 = {**c1, 'tid': 3}
+    t2 = {**c2, 'tid': 3}
+    assert len(decode_sequence([t1, t2], None, params)) == 1

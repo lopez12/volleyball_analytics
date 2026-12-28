@@ -402,7 +402,8 @@ Do not commit `.court.json` until the owner signs off on the 10-rally check.
    benches) are dropped, each score is scaled by how well the apparent ball size fits a ball at
    that player's distance, and for non-serve candidates the median ball width against the
    calibrated net-plane scale (`ball_side_at`) corrects near-net side/team mis-assignments caused
-   by foreground parallax or landing/swap grounding errors.
+   by foreground parallax or landing/swap grounding errors, rebinding `track_id`/`pos` to the
+   nearest in-play track on the corrected side (or `null` when none is within reach).
 2. **Serve and sequence.** The serve is the serving team's last touch at its end line before the
    first reply. After it, the decoder keeps the best sequence that follows the rules of play:
    possessions alternate, at most three touches per side, nobody touches twice in a row, and a
