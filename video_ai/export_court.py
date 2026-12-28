@@ -6,7 +6,7 @@ from bisect import bisect_left
 from collections import defaultdict
 from pathlib import Path
 
-from analytics import parse_log, youtube_video_id
+from analytics import parse_log, touch_review_sidecar_path, youtube_video_id
 from replay_court import COURT_HZ, COURT_MAX_PREROLL_S
 from video_ai.ballistics import GRAVITY_MPS2
 from video_ai.camera import drifted_calibration_from_record, record_matches
@@ -635,6 +635,28 @@ def _export_rally(
     }
 
 
+def _stale_resolved_reason(resolved_path, raw_path, review_sha, offset_s):
+    """Return a short staleness reason when ``resolved_path`` no longer matches its inputs."""
+    try:
+        doc = read_json(resolved_path)
+    except (OSError, ValueError):
+        return 'unreadable resolved file'
+    resolution = doc.get('resolution') if isinstance(doc, dict) else None
+    if not isinstance(resolution, dict):
+        return 'missing resolution metadata'
+    if not raw_path.is_file():
+        return f'missing {raw_path.name}'
+    if resolution.get('contacts_sha256') != file_sha256(raw_path):
+        return 'contacts.json changed'
+    if resolution.get('source') == 'review' or 'review_sha256' in resolution:
+        if review_sha is None or resolution.get('review_sha256') != review_sha:
+            return 'touch-review.json changed'
+    res_offset = resolution.get('t_offset_s')
+    if not is_number(res_offset) or abs(float(res_offset) - float(offset_s)) > 1e-6:
+        return 'set t_offset_s changed'
+    return None
+
+
 def export_court(
     dataset,
     match_file,
@@ -672,6 +694,8 @@ def export_court(
         if landings['match_file'] != match_file or landings.get('dataset') not in (None, dataset):
             raise ValueError(f'{landings_path.name}: labels belong to a different match or dataset')
 
+    review_path = touch_review_sidecar_path(log_path)
+    review_sha = file_sha256(review_path) if review_path.is_file() else None
     cache = Path(work_dir or WORK_DIR, *dataset.split('/'), match_file, 'rallies')
     out_sets = []
     for replay_set in replay_sets:
@@ -707,6 +731,25 @@ def export_court(
                 entry = {**entry, 'side_changes': [switch]}
         rallies = []
         for rally, path, p_end, is_resolved in cached_rallies:
+            if is_resolved:
+                raw_path = cache / f'{rally["id"]}.contacts.json'
+                stale = _stale_resolved_reason(
+                    path, raw_path, review_sha, entry.get('t_offset_s', 0.0)
+                )
+                if stale is not None:
+                    if raw_path.is_file():
+                        log(
+                            f'[WARN] {rally["id"]}: resolved touches are stale '
+                            f'({stale}; re-run resolve-touches); falling back to raw contacts'
+                        )
+                        path = raw_path
+                        is_resolved = False
+                    else:
+                        log(
+                            f'[WARN] {rally["id"]}: resolved touches are stale '
+                            f'({stale}; re-run resolve-touches); skipping rally'
+                        )
+                        continue
             try:
                 item = _export_rally(
                     rally,

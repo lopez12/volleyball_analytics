@@ -387,3 +387,180 @@ def test_touch_markers_keep_all_resolved_sources_and_fall_back_to_ball_xy():
         doc, {}, (10.0, 13.0), 0.0, touch_source='model', segments=segs, own_side='near'
     )
     assert raw_markers == []
+
+
+def test_export_falls_back_when_resolved_touches_are_stale(tmp_path, teams_dir, dataset):
+    from video_ai.resolve_touches import resolve_match
+
+    match, local_id, model = '01_alpha', 's1-r2', 'synthetic'
+    rally_id, video_name = f'{match}:{local_id}', 'set1.mp4'
+    manifest = init_manifest(dataset, match, teams_dir)
+    manifest['own_team']['jersey_color'] = '#1f3a93'
+    manifest['opponent']['jersey_color'] = '#c0392b'
+    cal = _calibration()
+    manifest['sets'][0].update(
+        video_file=video_name, own_side_at_start='far', court_calibration=cal
+    )
+    manifest['sets'][1]['own_side_at_start'] = 'near'
+    manifests = tmp_path / 'manifests'
+    write_json(default_manifest_path(dataset, match, manifests), manifest)
+
+    work = tmp_path / 'work'
+    cache = work.joinpath(*dataset.split('/'), match)
+    window = [10.0, 10.6]
+    contacts_path = cache / 'rallies' / f'{local_id}.contacts.json'
+    doc = {
+        'schema_version': 1,
+        'dataset': dataset,
+        'match_file': match,
+        'set_index': 1,
+        'video': {'file': video_name, 'fps': 10.0},
+        'rally': {'rally_id': rally_id, 'run_window': window},
+        'generator': {
+            'name': 'video_ai.phase1',
+            'version': '0.4.2',
+            'mode': 'assisted',
+            'config_sha': 'abc123def456',
+            'models': {'players_ball_touch': model},
+            'params': {},
+        },
+        'review_threshold': 0.6,
+        'contacts': [_contact(1, 104, '2')],
+    }
+    write_json(contacts_path, doc)
+    write_detections(
+        cache / 'detections' / f'{local_id}.json.gz',
+        {
+            'video': video_name,
+            'model': model,
+            'window': window,
+            'image_size': cal['image_size'],
+            'fps': 10.0,
+            'frame_step': 1,
+            'frames': _frames(),
+        },
+    )
+    write_json(
+        cache / 'detections' / f'{local_id}.camera.json',
+        drift_record(rally_id, 10, cal, {'correlation': 0.9}, video=video_name),
+    )
+
+    video_dir = match_log_path(dataset, match, teams_dir).parent.parent / 'video'
+    review_path = video_dir / f'{match}.touch-review.json'
+    review_doc = {
+        'kind': 'va-touch-review',
+        'schema_version': 1,
+        'dataset': dataset,
+        'match_file': match,
+        'sets': [
+            {
+                'set_index': 1,
+                'fps': 10.0,
+                't_offset_s': 0.0,
+                'rallies': [
+                    {
+                        'rally_index': 2,
+                        'status': 'complete',
+                        'tokens': ['2S+', '12D+', '8E#', '2A#'],
+                        'own': [{'t': 10.1}, {'t': 10.2}, {'t': 10.3}, {'t': 10.4}],
+                        'own_extra': [],
+                        'rival': [],
+                    }
+                ],
+            }
+        ],
+    }
+    write_json(review_path, review_doc)
+
+    # 1. Fresh resolved touches from review -> no warnings, 4 review markers.
+    resolve_match(dataset, match, work_dir=work, manifests_dir=manifests, teams_dir=teams_dir)
+    warnings = []
+    out = export_court(
+        dataset,
+        match,
+        work_dir=work,
+        teams_dir=teams_dir,
+        manifests_dir=manifests,
+        log=warnings.append,
+    )
+    touches = out['sets'][0]['rallies'][0]['touches']
+    assert not any('stale' in w for w in warnings)
+    assert len(touches) == 4 and all(t['source'] == 'review' for t in touches)
+
+    # 2. Editing contacts.json without re-resolving -> warns and falls back to raw model.
+    edited = {**doc, 'contacts': [_contact(1, 105, '12')]}
+    write_json(contacts_path, edited)
+    warnings = []
+    out = export_court(
+        dataset,
+        match,
+        work_dir=work,
+        teams_dir=teams_dir,
+        manifests_dir=manifests,
+        log=warnings.append,
+    )
+    touches = out['sets'][0]['rallies'][0]['touches']
+    assert any(
+        'resolved touches are stale' in w and 'contacts.json changed' in w for w in warnings
+    )
+    assert len(touches) == 1
+    assert (touches[0]['source'], touches[0]['t']) == ('model', 10.5)
+
+    # 3. Re-resolve, then edit touch-review.json -> warns and falls back to raw model.
+    resolve_match(
+        dataset, match, work_dir=work, manifests_dir=manifests, teams_dir=teams_dir, force=True
+    )
+    review_doc['sets'][0]['rallies'][0]['own'][3]['t'] = 10.45
+    write_json(review_path, review_doc)
+    warnings = []
+    out = export_court(
+        dataset,
+        match,
+        work_dir=work,
+        teams_dir=teams_dir,
+        manifests_dir=manifests,
+        log=warnings.append,
+    )
+    touches = out['sets'][0]['rallies'][0]['touches']
+    assert any(
+        'resolved touches are stale' in w and 'touch-review.json changed' in w for w in warnings
+    )
+    assert len(touches) == 1
+    assert (touches[0]['source'], touches[0]['t']) == ('model', 10.5)
+
+    # 4. --no-review resolved touches alongside a review sidecar stay fresh (not falsely stale).
+    resolve_match(
+        dataset,
+        match,
+        work_dir=work,
+        manifests_dir=manifests,
+        teams_dir=teams_dir,
+        use_review=False,
+        force=True,
+    )
+    warnings = []
+    out = export_court(
+        dataset,
+        match,
+        work_dir=work,
+        teams_dir=teams_dir,
+        manifests_dir=manifests,
+        log=warnings.append,
+    )
+    touches = out['sets'][0]['rallies'][0]['touches']
+    assert not any('stale' in w for w in warnings)
+    assert touches and all(t['source'] == 'log_aligned' for t in touches)
+
+    # 5. Missing raw contacts.json with dangling resolved.json -> warns and skips rally.
+    contacts_path.unlink()
+    warnings = []
+    with pytest.raises(ValueError, match='no usable court evidence'):
+        export_court(
+            dataset,
+            match,
+            work_dir=work,
+            teams_dir=teams_dir,
+            manifests_dir=manifests,
+            log=warnings.append,
+        )
+    assert any('resolved touches are stale' in w and 'missing' in w for w in warnings)
