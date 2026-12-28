@@ -410,11 +410,12 @@ def evaluate_phase3_log(
 
             if outcome_disagree or action_disagree:
                 disagree_rallies += 1
-                is_flagged = (
-                    ('sr', s_num, d_ral['rally_index']) in flagged_keys
-                    or ('win', s_num, round(d_ral['start'], 1), round(d_ral['end'], 1))
-                    in flagged_keys
-                )
+                is_flagged = ('sr', s_num, d_ral['rally_index']) in flagged_keys or (
+                    'win',
+                    s_num,
+                    round(d_ral['start'], 1),
+                    round(d_ral['end'], 1),
+                ) in flagged_keys
                 if is_flagged:
                     disagree_flagged += 1
 
