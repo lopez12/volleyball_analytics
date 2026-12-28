@@ -500,9 +500,7 @@ def test_export_falls_back_when_resolved_touches_are_stale(tmp_path, teams_dir, 
         log=warnings.append,
     )
     touches = out['sets'][0]['rallies'][0]['touches']
-    assert any(
-        'resolved touches are stale' in w and 'contacts.json changed' in w for w in warnings
-    )
+    assert any('resolved touches are stale' in w and 'contacts.json changed' in w for w in warnings)
     assert len(touches) == 1
     assert (touches[0]['source'], touches[0]['t']) == ('model', 10.5)
 
