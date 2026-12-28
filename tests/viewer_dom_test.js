@@ -128,12 +128,11 @@
         }
         seek(10.4);
         assert(!mark('own') && mark('contact') && !mark('crossing'), 'Gap filled or touch not revealed');
-        assert(mark('contact-label') && mark('contact-label').textContent === '7A#' &&
-            mark('contact').classList.contains('replay-court-contact-aligned') &&
-            !mark('contact').classList.contains('replay-court-contact-review'),
-            'Touch label did not use the rally log or confidence its automatic order match');
-        assert(document.getElementById('replay-court-touch').textContent.includes('sin verificar visualmente'),
-            'Automatic touch alignment was presented as visually verified');
+        assert(mark('contact-label') && mark('contact-label').textContent === '7' &&
+            mark('contact').classList.contains('replay-court-contact-src-review'),
+            'Touch label did not use the resolved jersey or review source class');
+        assert(document.getElementById('replay-court-touch').textContent.includes('#7 · revisado'),
+            'Latest touch summary did not show jersey and review source');
         seek(10.84);
         assert(mark('crossing') && mark('floor-human') && !mark('ball'), 'Landing/crossing did not reveal');
         // Live rewind while the panel remains open must clear future markers immediately.
@@ -143,21 +142,22 @@
         seek(10.84);
         assert(mark('floor-human'), 'Seeking forward again did not restore landing');
         seek(15.5);
-        assert(document.getElementById('replay-court-touch').textContent.includes('falta confirmación visual'),
-            'Court comparison blanked during post-rally landing linger');
+        assert(document.getElementById('replay-court-touch').textContent.includes('#7 · revisado'),
+            'Latest touch summary blanked during post-rally landing linger');
         seek(20);
         assert(!mark('contact') && status.textContent.includes('reproducción finalizada') &&
-            document.getElementById('replay-court-touch').textContent.includes('falta confirmación visual'),
-            'Court comparison did not remain available after the rally ended');
+            document.getElementById('replay-court-touch').textContent.includes('#7 · revisado'),
+            'Latest touch summary did not remain available after the rally ended');
         seek(32);
-        assert(document.querySelectorAll('#replay-court-marks .replay-court-contact-review').length === 2 &&
-            !mark('contact-label') && status.textContent === 'Jugada 2',
-            'Extra detections were labeled instead of flagged for review');
+        assert(mark('contact-src-model') && mark('contact-src-log_aligned') &&
+            mark('contact-label') && mark('contact-label').textContent === '7' &&
+            status.textContent === 'Jugada 2',
+            'Model and log_aligned markers did not render with expected source classes and label');
         seek(40);
-        assert(!mark('contact-review') &&
+        assert(!mark('contact-src-model') &&
             document.getElementById('replay-court-touch').textContent.includes(
-                'Diferencia: registro 1 toque propio; detección 2 equipo'),
-            'Touch-count mismatch was not reported after the rally');
+                '#7 · alineado al registro'),
+            'Post-rally summary did not show latest aligned touch');
         summary.click();
         await waitFor(function () { return !panel.open && !mark('floor-human'); }, 'Closing did not clear the court');
         clock = 10.05;

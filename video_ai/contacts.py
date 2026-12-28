@@ -66,6 +66,7 @@ TOP_LEVEL_FIELDS = (
     'contacts',
     'deleted_contacts',
     'corrections_applied',
+    'resolution',
 )
 CSV_COLUMNS = (
     'id',

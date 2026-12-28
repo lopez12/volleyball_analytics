@@ -541,27 +541,77 @@ def cmd_run_rallies(args):
 
 
 def cmd_trajectories(args):
-    from video_ai.phase2 import run_sample
+    from video_ai.phase2 import run_match, run_sample
     from video_ai.trajectories import params_with_overrides
 
     try:
         params = params_with_overrides(_parse_params(args.param))
-        results = run_sample(
-            args.sample,
-            params=params,
-            only=set(args.rally) if args.rally else None,
-            use_corrections=not args.no_corrections,
-            refresh_camera=args.refresh_camera,
-            svg=not args.no_svg,
-            work_dir=args.work_dir,
-            strip=args.strips,
-        )
+        if args.sample:
+            results = run_sample(
+                args.sample,
+                params=params,
+                only=set(args.rally) if args.rally else None,
+                use_corrections=not args.no_corrections,
+                refresh_camera=args.refresh_camera,
+                svg=not args.no_svg,
+                work_dir=args.work_dir,
+                strip=args.strips,
+                resolved=args.resolved,
+            )
+        elif args.dataset and args.match:
+            results = run_match(
+                args.dataset,
+                args.match,
+                resolved=args.resolved,
+                only=set(args.rally) if args.rally else None,
+                params=params,
+                use_corrections=not args.no_corrections,
+                refresh_camera=args.refresh_camera,
+                svg=not args.no_svg,
+                work_dir=args.work_dir,
+                teams_dir=args.teams_dir,
+            )
+        else:
+            print('trajectories: provide --sample or both --dataset and --match', file=sys.stderr)
+            return 1
     except (ImportError, FileNotFoundError, ValueError) as exc:
         print(f'trajectories: {exc}', file=sys.stderr)
         return 1
     segments = sum(len(r['doc']['segments']) for r in results)
     flagged = sum(s['needs_review'] for r in results for s in r['doc']['segments'])
     print(f'{len(results)} rallies, {segments} segments, {flagged} flagged for review')
+    return 0
+
+
+def cmd_resolve_touches(args):
+    from video_ai.resolve_touches import resolve_match
+
+    try:
+        rows = resolve_match(
+            args.dataset,
+            args.match,
+            review_path=args.review,
+            work_dir=args.work_dir,
+            manifests_dir=args.manifests_dir,
+            teams_dir=args.teams_dir,
+            rallies=args.rally,
+            use_review=not args.no_review,
+            force=args.force,
+        )
+    except (FileExistsError, FileNotFoundError, OSError, ValueError) as exc:
+        print(f'resolve-touches: {exc}', file=sys.stderr)
+        return 1
+    if not rows:
+        print(
+            f'resolve-touches: no *.contacts.json for {args.dataset} {args.match}',
+            file=sys.stderr,
+        )
+        return 1
+    counts = {}
+    for row in rows:
+        counts[row['source']] = counts.get(row['source'], 0) + 1
+    summary = ', '.join(f'{k} {v}' for k, v in sorted(counts.items()))
+    print(f'{len(rows)} rallies resolved ({summary})')
     return 0
 
 
@@ -647,6 +697,7 @@ def cmd_export_court(args):
             args.match,
             work_dir=args.work_dir,
             min_flight_confidence=args.min_flight_confidence,
+            use_resolved=not args.raw,
         )
         for entry in doc['sets']:
             size = len(court_json(entry).encode('utf-8'))
@@ -1279,9 +1330,11 @@ def build_parser():
     p.set_defaults(func=cmd_run_rallies)
 
     p = sub.add_parser(
-        'trajectories', help='Phase 2 ball flights for a rally sample (after run-rallies)'
+        'trajectories', help='Phase 2 ball flights for a rally sample or match (after run-rallies)'
     )
-    p.add_argument('--sample', required=True, help='a sample written by sample-rallies')
+    p.add_argument('--sample', help='a sample written by sample-rallies')
+    p.add_argument('--dataset', help='dataset key (with --match, run all cached rallies)')
+    p.add_argument('--match', help='match file stem (with --dataset)')
     p.add_argument('--rally', action='append', help='only this rally id (repeatable)')
     p.add_argument(
         '--param',
@@ -1289,6 +1342,7 @@ def build_parser():
         metavar='KEY=VALUE',
         help='trajectories parameter override, VALUE as JSON (repeatable), e.g. reach_m=1.5',
     )
+    p.add_argument('--resolved', action='store_true', help='read *.resolved.json contacts (#78)')
     p.add_argument('--no-corrections', action='store_true', help='ignore *.corrections.json')
     p.add_argument(
         '--refresh-camera',
@@ -1302,7 +1356,25 @@ def build_parser():
         help='also draw <sN-rM>.landing.jpg overlay strips (needs the video and video extras)',
     )
     p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.add_argument('--teams-dir', help='override teams directory (match mode)')
     p.set_defaults(func=cmd_trajectories)
+
+    p = sub.add_parser(
+        'resolve-touches',
+        help='resolve per-rally contacts (review > log_aligned > model) -> *.resolved.json (#78)',
+    )
+    p.add_argument('--dataset', required=True, help='e.g. nova/atlas-chapalita-cup-2026')
+    p.add_argument('--match', required=True, help='log name without .txt, e.g. 03_arcano')
+    p.add_argument('--rally', action='append', help='only this rally (sN-rM); repeatable')
+    p.add_argument('--review', help='override *.touch-review.json path')
+    p.add_argument('--work-dir', default=str(WORK_DIR))
+    p.add_argument('--manifests-dir', default=str(MANIFESTS_DIR))
+    p.add_argument('--teams-dir', help='override teams directory')
+    p.add_argument(
+        '--no-review', action='store_true', help='skip human touch review (test aligned)'
+    )
+    p.add_argument('--force', action='store_true', help='overwrite existing *.resolved.json')
+    p.set_defaults(func=cmd_resolve_touches)
 
     p = sub.add_parser('validate-trajectories', help='check a trajectories.json')
     p.add_argument('trajectories', help='path to <sN-rM>.trajectories.json')
@@ -1333,6 +1405,9 @@ def build_parser():
     p.add_argument('--out', help='default: <work>/<dataset>/<match>/<match>.court.json')
     p.add_argument('--force', action='store_true', help='overwrite an existing output file')
     p.add_argument('--min-flight-confidence', type=float, default=0.0, metavar='0..1')
+    p.add_argument(
+        '--raw', action='store_true', help='export raw model contacts instead of resolved'
+    )
     p.set_defaults(func=cmd_export_court)
 
     p = sub.add_parser(

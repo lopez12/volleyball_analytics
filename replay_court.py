@@ -5,6 +5,8 @@ from pathlib import Path
 
 COURT_MAX_SET_BYTES = 300_000
 COURT_HZ = 5
+COURT_TOUCH_SOURCES = ('review', 'log_aligned', 'model')
+COURT_MAX_PREROLL_S = 10.0
 
 
 def court_sidecar_path(match_path):
@@ -38,10 +40,12 @@ def _id(value):
     return type(value) is int and value > 0
 
 
-def _rally_error(item, source, roster):
+def _rally_error(item, source, roster, prev_end=0.0):
     start, end = source['start'], source['end']
-    if not _number(item.get('t0')) or item['t0'] != start:
-        return 't0 does not match the recorded rally start'
+    min_t0 = max(0.0, float(prev_end), start - COURT_MAX_PREROLL_S)
+    t0 = item.get('t0')
+    if not _number(t0) or not (min_t0 - 1e-8 <= t0 <= start + 1e-8):
+        return 't0 must lie within [max(prev_end, start - 10s), start]'
     players = item.get('players')
     if not isinstance(players, list):
         return 'expected a players list'
@@ -56,7 +60,7 @@ def _rally_error(item, source, roster):
         if (
             not isinstance(points, list)
             or not points
-            or start + (len(points) - 1) / COURT_HZ > end + 1e-8
+            or t0 + (len(points) - 1) / COURT_HZ > end + 1e-8
         ):
             return 'player samples do not fit the rally window'
         if any(
@@ -66,12 +70,12 @@ def _rally_error(item, source, roster):
             return 'expected integer decimetre points or null track gaps'
 
     def in_window(t):
-        return _number(t) and start <= t <= end
+        return _number(t) and t0 - 1e-8 <= t <= end + 1e-8
 
     flights = item.get('ball')
     if not isinstance(flights, list):
         return 'expected a ball list'
-    previous_end = start
+    previous_end = t0
     for flight in flights:
         if (
             not isinstance(flight, dict)
@@ -102,7 +106,7 @@ def _rally_error(item, source, roster):
         markers = item.get(key)
         if not isinstance(markers, list):
             return f'expected a {key} list'
-        previous = start
+        previous = t0
         for marker in markers:
             if (
                 not isinstance(marker, dict)
@@ -114,9 +118,11 @@ def _rally_error(item, source, roster):
             previous = marker['t']
             if key == 'touches':
                 if (
-                    marker.keys() != {'t', 'team', 'jersey', 'court_xy_m', 'segment_contact_id'}
+                    marker.keys()
+                    != {'t', 'team', 'jersey', 'court_xy_m', 'segment_contact_id', 'source'}
                     or not _identity(marker, ('own', 'opponent', 'unknown'), roster)
                     or (marker['court_xy_m'] is not None and not _point(marker['court_xy_m']))
+                    or marker['source'] not in COURT_TOUCH_SOURCES
                 ):
                     return 'invalid touch marker'
             elif (
@@ -206,6 +212,11 @@ def load_court_sidecar(path, replay, match_stem, roster):
             )
             continue
         source_rallies = {r['id']: r for r in source['rallies']}
+        prev_ends = {}
+        running_end = 0.0
+        for r in source['rallies']:
+            prev_ends[r['id']] = running_end
+            running_end = r['end']
         rallies, seen_rallies = {}, set()
         for item in entry['rallies']:
             rid = item.get('rally_id') if isinstance(item, dict) else None
@@ -231,7 +242,7 @@ def load_court_sidecar(path, replay, match_stem, roster):
                 warnings.append(
                     f'court rally {rid} has unexpected keys: {", ".join(sorted(rally_extra))}'
                 )
-            error = _rally_error(item, rally, roster)
+            error = _rally_error(item, rally, roster, prev_end=prev_ends[rid])
             if error:
                 warnings.append(f'court rally {rid}: {error}')
                 continue

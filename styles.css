@@ -254,8 +254,9 @@
 .replay-court-contact, .replay-court-crossing { fill: var(--surface-2); stroke: var(--primary); stroke-width: 0.09; }
 .replay-court-contact-opponent { stroke: var(--text-main); }
 .replay-court-contact-unknown { stroke: var(--text-soft); }
-.replay-court-contact-aligned { fill: var(--primary-soft); }
-.replay-court-contact-review { stroke: var(--rating-mid-text); stroke-width: 0.15; stroke-dasharray: 0.08 0.04; }
+.replay-court-contact-src-review { fill: var(--primary-soft); stroke-width: 0.11; }
+.replay-court-contact-src-log_aligned { fill: var(--surface-2); stroke-width: 0.09; }
+.replay-court-contact-src-model { fill: none; stroke-width: 0.1; stroke-dasharray: 0.09 0.06; }
 .replay-court-contact-label {
     fill: var(--text-main);
     stroke: var(--surface-2);
