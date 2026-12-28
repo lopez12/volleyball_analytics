@@ -45,8 +45,8 @@ from video_ai.compare import rally_contacts_path, rally_trajectories_path
 from video_ai.contacts import load_contacts
 from video_ai.court import CENTER_Y_M, COURT_LENGTH_M, COURT_WIDTH_M, floor_region
 from video_ai.landings import landing_for_rally, read_landings
-from video_ai.manifest import default_manifest_path, get_set, load_manifest, net_height
-from video_ai.trajectories import validate_trajectories
+from video_ai.manifest import default_manifest_path, get_set, load_manifest, net_height, own_side_at
+from video_ai.trajectories import file_sha256, validate_trajectories
 
 KIND = 'va-events'
 SCHEMA_VERSION = 1
@@ -1542,7 +1542,9 @@ def build_events_doc(
     rally_index=1,
     t_window=None,
     t_offset_s=0.0,
+    prev_end=None,
     segment_mode=False,
+    resolution_source=None,
 ):
     """Build a complete ``va-events`` v1 document for a rally or whole set."""
     s_index = set_index if set_index is not None else contacts_doc['set_index']
@@ -1552,7 +1554,7 @@ def build_events_doc(
         seg_by_id = {s['contact_id']: s for s in segments if isinstance(s, dict)}
         groups = segment_rallies(contacts, segments, rules)
         rallies = []
-        prev_end = None
+        running_end = prev_end
         for idx, group in enumerate(groups, start=1):
             group_segs = [seg_by_id[c['id']] for c in group if c['id'] in seg_by_id]
             event = build_rally_event(
@@ -1565,12 +1567,12 @@ def build_events_doc(
                 rally_index=idx,
                 t_window=None,
                 t_offset_s=t_offset_s,
-                prev_end=prev_end,
+                prev_end=running_end,
                 contacts_subset=group,
                 segments_subset=group_segs,
             )
             rallies.append(event)
-            prev_end = event['t_end']
+            running_end = event['t_end']
     else:
         rallies = [
             build_rally_event(
@@ -1583,10 +1585,19 @@ def build_events_doc(
                 rally_index=rally_index,
                 t_window=t_window,
                 t_offset_s=t_offset_s,
+                prev_end=prev_end,
             )
         ]
 
-    return {
+    res_block = contacts_doc.get('resolution')
+    eff_source = resolution_source
+    if eff_source is None:
+        eff_source = (
+            res_block.get('source')
+            if isinstance(res_block, dict) and res_block.get('source')
+            else 'raw'
+        )
+    doc = {
         'kind': KIND,
         'schema_version': SCHEMA_VERSION,
         'dataset': contacts_doc.get('dataset'),
@@ -1604,8 +1615,10 @@ def build_events_doc(
                 else None
             ),
         },
+        'inputs': {'resolution_source': eff_source},
         'rallies': rallies,
     }
+    return doc
 
 
 def validate_events(data, rules=None, roster=None):
@@ -1924,6 +1937,7 @@ def export_log(
     teams_dir=None,
     mini_draft=False,
     stem=None,
+    review_name=None,
     force=False,
 ):
     """Export ``events.json`` doc(s) to a validated draft ``.txt`` and ``review.json``."""
@@ -1947,9 +1961,9 @@ def export_log(
     out_root = Path(out_dir)
     base_stem = stem or mf or 'match'
     draft_name = f'{base_stem}.mini.draft.txt' if mini_draft else f'{base_stem}.draft.txt'
-    review_name = f'{base_stem}.review.json' if mini_draft else 'review.json'
+    rev_file = review_name or (f'{base_stem}.review.json' if mini_draft else 'review.json')
     draft_path = out_root / draft_name
-    review_path = out_root / review_name
+    review_path = out_root / rev_file
 
     assert_safe_export_path(draft_path, teams_dir=teams_dir)
     assert_safe_export_path(review_path, teams_dir=teams_dir)
@@ -2025,6 +2039,30 @@ def _load_optional_landings(dataset, match_file, teams_dir=None, work_dir=None):
     return landings_doc, suggestions_doc
 
 
+def resolved_events_path(contacts_path):
+    """Return sibling ``sN-rM.resolved.events.json`` for a rally contacts/resolved path."""
+    path = Path(contacts_path)
+    for suffix in ('.resolved.json', '.contacts.json'):
+        if path.name.endswith(suffix):
+            return path.with_name(path.name[: -len(suffix)] + '.resolved.events.json')
+    return path.with_name(f'{path.stem}.resolved.events.json')
+
+
+def events_output_path(contacts_path, *, resolved=False):
+    """Return sibling ``sN-rM(.resolved).events.json`` for a rally contacts path."""
+    if resolved:
+        return resolved_events_path(contacts_path)
+    path = Path(contacts_path)
+    if path.name.endswith('.contacts.json'):
+        return path.with_name(path.name[: -len('.contacts.json')] + '.events.json')
+    return path.with_name(f'{path.stem}.events.json')
+
+
+def _rally_sort_key(local_id):
+    s_part, r_part = local_id.split('-r', 1)
+    return (int(s_part[1:]), int(r_part))
+
+
 def run_events_sample(
     sample,
     *,
@@ -2037,8 +2075,9 @@ def run_events_sample(
     only=None,
     force=False,
     allow_missing_traj=False,
+    resolved=False,
 ):
-    """Run Phase 3 per rally over a sample JSON and write ``rallies/<sN-rM>.events.json``."""
+    """Run Phase 3 per rally over a sample JSON and write ``sN-rM(.resolved).events.json``."""
     active_rules = rules or load_rules()
     dataset = sample['dataset']
     roster = load_roster(dataset, teams_dir=teams_dir)
@@ -2051,17 +2090,29 @@ def run_events_sample(
         if only and rid not in only:
             continue
         match_file = rally['match_file']
-        c_path = rally_contacts_path(dataset, rid, work_dir)
-        if not c_path.is_file():
-            raise FileNotFoundError(f'{rid}: contacts not found at {c_path}; run run-rallies first')
-        c_doc, c_issues = load_contacts(
-            c_path, use_corrections=use_corrections, teams_dir=teams_dir
+        raw_c_path = rally_contacts_path(dataset, rid, work_dir)
+        c_path = (
+            raw_c_path.with_name(raw_c_path.name.replace('.contacts.json', '.resolved.json'))
+            if resolved
+            else raw_c_path
         )
+        hint = 'resolve-touches' if resolved else 'run-rallies'
+        if not c_path.is_file():
+            raise FileNotFoundError(f'{rid}: contacts not found at {c_path}; run {hint} first')
+        effective_corr = False if resolved else use_corrections
+        c_doc, c_issues = load_contacts(c_path, use_corrections=effective_corr, teams_dir=teams_dir)
         if c_doc is None or any(sev == ERROR for sev, _, _ in c_issues):
             detail = '; '.join(f'{w}: {m}' for s, w, m in c_issues if s == ERROR)
             raise ValueError(f'{rid}: invalid contacts file {c_path}: {detail}')
 
-        t_path = rally_trajectories_path(dataset, rid, work_dir)
+        raw_t_path = rally_trajectories_path(dataset, rid, work_dir)
+        t_path = (
+            raw_t_path.with_name(
+                raw_t_path.name.replace('.trajectories.json', '.resolved.trajectories.json')
+            )
+            if resolved
+            else raw_t_path
+        )
         t_doc = None
         if t_path.is_file():
             t_doc = read_json(t_path)
@@ -2070,8 +2121,9 @@ def run_events_sample(
                 detail = '; '.join(f'{w}: {m}' for s, w, m in t_issues if s == ERROR)
                 raise ValueError(f'{rid}: invalid trajectories file {t_path}: {detail}')
         elif not allow_missing_traj:
+            thint = 'trajectories --resolved' if resolved else 'trajectories'
             raise FileNotFoundError(
-                f'{rid}: trajectories not found at {t_path}; run trajectories first '
+                f'{rid}: trajectories not found at {t_path}; run {thint} first '
                 '(or pass --allow-missing-traj)'
             )
 
@@ -2099,7 +2151,7 @@ def run_events_sample(
                     human_landing = candidate
 
         own_side = rally.get('own_side') or (
-            set_entry.get('own_side_at_start') if set_entry else 'near'
+            own_side_at(set_entry, rally.get('start', 0.0)) if set_entry else 'near'
         )
         t_win = (
             (rally['start'], rally['end'])
@@ -2123,9 +2175,133 @@ def run_events_sample(
         if errs:
             raise ValueError(f'{rid}: events validation failed: ' + '; '.join(errs))
 
-        out_path = c_path.with_name(c_path.name.replace('.contacts.json', '.events.json'))
+        out_path = events_output_path(c_path, resolved=resolved)
         if out_path.exists() and not force:
             raise FileExistsError(f'{out_path} already exists; pass --force to overwrite')
         write_json(out_path, doc)
+        results.append({'rally_id': rid, 'path': out_path, 'doc': doc})
+    return results
+
+
+def run_events_match(
+    dataset,
+    match_file,
+    *,
+    resolved=False,
+    rules=None,
+    work_dir=None,
+    manifests_dir=None,
+    teams_dir=None,
+    use_corrections=True,
+    use_landings=True,
+    only=None,
+    force=False,
+    allow_missing_traj=False,
+    log=print,
+):
+    """Run Phase 3 across all cached rallies of ``dataset`` / ``match_file``."""
+    active_rules = rules or load_rules()
+    roster = load_roster(dataset, teams_dir=teams_dir)
+    rallies_dir = Path(work_dir or WORK_DIR, *dataset.split('/'), match_file, 'rallies')
+    suffix = '.resolved.json' if resolved else '.contacts.json'
+    files = sorted(
+        rallies_dir.glob(f's*-r*{suffix}'),
+        key=lambda p: _rally_sort_key(p.name[: -len(suffix)]),
+    )
+    if not files:
+        hint = 'resolve-touches' if resolved else 'run-rallies'
+        raise FileNotFoundError(f'no *{suffix} in {rallies_dir}; run {hint} first')
+
+    log_path = match_log_path(dataset, match_file, teams_dir)
+    replay_sets = parse_log(log_path.read_text(encoding='utf-8'))['replay']['sets']
+    by_local = {r['id']: (s['number'], r) for s in replay_sets for r in s['rallies']}
+
+    m_path = default_manifest_path(dataset, match_file, manifests_dir)
+    m_doc = None
+    if m_path.is_file():
+        m_doc, _ = load_manifest(m_path, check_video=False, teams_dir=teams_dir)
+    nh = net_height(m_doc) if m_doc else 2.24
+    ldoc, sdoc = (
+        _load_optional_landings(dataset, match_file, teams_dir=teams_dir, work_dir=work_dir)
+        if use_landings
+        else (None, None)
+    )
+
+    wanted = set(only) if only else None
+    effective_corr = False if resolved else use_corrections
+    prev_end_by_set = {}
+    results = []
+    for c_path in files:
+        local_id = c_path.name[: -len(suffix)]
+        rid = f'{match_file}:{local_id}'
+        if wanted is not None and rid not in wanted and local_id not in wanted:
+            continue
+        if local_id not in by_local:
+            log(f'[SKIP] {rid}: not found in match log')
+            continue
+
+        s_idx, r_obj = by_local[local_id]
+        traj_name = (
+            f'{local_id}.resolved.trajectories.json'
+            if resolved
+            else f'{local_id}.trajectories.json'
+        )
+        t_path = c_path.with_name(traj_name)
+        t_doc = None
+        if t_path.is_file():
+            t_doc = read_json(t_path)
+            c_sha = file_sha256(c_path)
+            t_issues = validate_trajectories(t_doc, contacts_sha256=c_sha)
+            if any(sev == ERROR for sev, _, _ in t_issues):
+                detail = '; '.join(f'{w}: {m}' for s, w, m in t_issues if s == ERROR)
+                raise ValueError(f'{rid}: invalid trajectories file {t_path}: {detail}')
+        elif not allow_missing_traj:
+            if wanted is not None:
+                thint = 'trajectories --resolved' if resolved else 'trajectories'
+                raise FileNotFoundError(
+                    f'{rid}: trajectories not found at {t_path}; run {thint} first '
+                    '(or pass --allow-missing-traj)'
+                )
+            log(f'[SKIP] {rid}: no cached {traj_name}')
+            continue
+
+        c_doc, c_issues = load_contacts(c_path, use_corrections=effective_corr, teams_dir=teams_dir)
+        if c_doc is None or any(sev == ERROR for sev, _, _ in c_issues):
+            detail = '; '.join(f'{w}: {m}' for s, w, m in c_issues if s == ERROR)
+            raise ValueError(f'{rid}: invalid contacts file {c_path}: {detail}')
+
+        set_entry = get_set(m_doc, s_idx) if m_doc else None
+        t_off = float(set_entry.get('t_offset_s') or 0.0) if set_entry else 0.0
+        own_side = own_side_at(set_entry, r_obj['start'] + t_off) if set_entry else 'near'
+        human_landing = None
+        if ldoc is not None:
+            candidate = landing_for_rally(ldoc, sdoc, s_idx, r_obj['number'])
+            if candidate is not None and candidate.get('source') == 'human':
+                human_landing = candidate
+
+        doc = build_events_doc(
+            c_doc,
+            t_doc,
+            active_rules,
+            own_side=own_side,
+            net_height_m=nh,
+            human_landing=human_landing,
+            set_index=s_idx,
+            rally_index=r_obj['number'],
+            t_window=(r_obj['start'], r_obj['end']),
+            t_offset_s=t_off,
+            prev_end=prev_end_by_set.get(s_idx),
+        )
+        issues = validate_events(doc, active_rules, roster=roster)
+        errs = [f'{where}: {msg}' for sev, where, msg in issues if sev == ERROR]
+        if errs:
+            raise ValueError(f'{rid}: events validation failed: ' + '; '.join(errs))
+
+        out_path = events_output_path(c_path, resolved=resolved)
+        if out_path.exists() and not force:
+            raise FileExistsError(f'{out_path} already exists; pass --force to overwrite')
+        write_json(out_path, doc)
+        if doc['rallies']:
+            prev_end_by_set[s_idx] = doc['rallies'][-1]['t_end']
         results.append({'rally_id': rid, 'path': out_path, 'doc': doc})
     return results
